@@ -1,0 +1,41 @@
+/** Status sets defined once. DB check constraints and zod schemas derive from these tuples (todo 10 adds the product sets). */
+
+/** API error codes. */
+export const ErrorCode = [
+  'VALIDATION',
+  'UNAUTHENTICATED',
+  'REAUTH_REQUIRED',
+  'FORBIDDEN',
+  'NOT_FOUND',
+  'CONFLICT',
+  'RATE_LIMITED',
+  'PAYMENT_REQUIRED',
+  'INSUFFICIENT_BALANCE',
+  'NO_CAPACITY',
+  'UPSTREAM_UNAVAILABLE',
+  'INSUFFICIENT_LIQUIDITY',
+  'CHAIN_STATE',
+  'INTERNAL',
+  'SESSION_EXHAUSTED',
+  'LIVE_WRITES_DISABLED',
+] as const;
+export type ErrorCode = (typeof ErrorCode)[number];
+
+export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
+  VALIDATION: 400,
+  UNAUTHENTICATED: 401,
+  REAUTH_REQUIRED: 403,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  RATE_LIMITED: 429,
+  PAYMENT_REQUIRED: 402,
+  INSUFFICIENT_BALANCE: 402,
+  NO_CAPACITY: 503,
+  UPSTREAM_UNAVAILABLE: 502,
+  INSUFFICIENT_LIQUIDITY: 409,
+  CHAIN_STATE: 409,
+  INTERNAL: 500,
+  SESSION_EXHAUSTED: 402,
+  LIVE_WRITES_DISABLED: 409,
+};

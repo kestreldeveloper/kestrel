@@ -1,0 +1,196 @@
+# CI for the contracts, the app and the repository checks. GitHub-hosted runners, no secrets, read-only token.
+# Every action is pinned to a full commit SHA (the tag is in the comment); every downloaded tool is pinned to a
+# version (gitleaks is also checked against its published SHA-256). .github/scripts/check-hygiene.py enforces the pins.
+#
+# Every job is skipped on a private repository (a skipped job needs no runner and costs nothing).
+# The private-side CI is .github/scripts/ci-local.sh, which runs these same jobs with the same commands.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FOUNDRY_VERSION: v1.8.4
+  BUN_VERSION: 1.4.5
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  SEMGREP_VERSION: 1.181.0
+  SLITHER_VERSION: 0.11.6
+  NODE_VERSION: 26.14.0
+  PYTHON_VERSION: "3.12.14"
+
+jobs:
+  hygiene:
+    name: hygiene (pins, pragmas, vendored libs, README vs deployments)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/check-hygiene.py
+      - run: python3 .github/scripts/readme-deployments.py --check
+
+  contracts:
+    name: contracts (fmt, build, test, privileged table, invariants doc)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+      - run: python3 -m unittest contracts/script/ci/test_privileged_functions.py contracts/script/ci/test_check_invariants.py
+      - run: forge fmt --check
+        working-directory: contracts
+      - run: forge build
+        working-directory: contracts
+      - run: forge test --no-match-path 'test/fork/*'
+        working-directory: contracts
+      - run: python3 script/ci/privileged-functions.py --check
+        working-directory: contracts
+      - run: python3 script/ci/check-invariants.py
+        working-directory: contracts
+      - run: bash test/script/owner-sh.test.sh
+        working-directory: contracts
+      - run: python3 -I -m unittest discover -s app/scripts/token-ca/test
+
+  app:
+    name: app (install, typecheck, lint, tests)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: kestrel_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+    env:
+      TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/kestrel_test
+      REDIS_URL: redis://127.0.0.1:6379/1
+      RPC_URLS: http://127.0.0.1:1
+      PUBLIC_RPC_URL: http://127.0.0.1:1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+        working-directory: app
+      - run: bunx tsc --noEmit
+        working-directory: app
+      - run: bunx biome check .
+        working-directory: app
+      # scripts/verify-deploy.test.ts deploys both phases on a local anvil through the owner wrapper (todo 08).
+      - uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+      - run: forge build
+        working-directory: contracts
+      # the exported ABIs (src/shared/abi) must match contracts/out; fails on drift
+      - run: bun run abi:check
+        working-directory: app
+      - run: bun test
+        working-directory: app
+
+  web:
+    name: web (install, lint, typecheck, tests, static export)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.nvmrc
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+        working-directory: web
+      - run: bun run lint && bun run typecheck && bun run test && bun run build
+        working-directory: web
+
+  guard:
+    name: guard (public guard and its tests)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .githooks/public-guard.sh
+      - run: bash .github/scripts/guard.test.sh
+      - run: bash app/scripts/server/deploy-local.test.sh
+
+  semgrep:
+    name: semgrep
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python -m pip install --disable-pip-version-check "semgrep==${SEMGREP_VERSION}"
+      - run: bash .github/scripts/semgrep.sh
+
+  gitleaks:
+    name: gitleaks (full history)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          curl -sSfL -o gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum -c -
+          tar -xzf gitleaks.tgz gitleaks
+          ./gitleaks git . --config .github/gitleaks.toml --redact --no-banner
+
+  slither:
+    name: slither (fail on medium or higher)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python -m pip install --disable-pip-version-check "slither-analyzer==${SLITHER_VERSION}"
+      - run: bash .github/scripts/slither.sh

@@ -1,0 +1,3 @@
+# Exact 32-byte hex values the public guard accepts without a same-line marker (one per line, 0x + 64 hex, any case).
+# Only public, verifiable constants belong here; each entry says where it comes from. Never add a pattern or a
+# value that could be a key. A line passes only when EVERY 32-byte hex value on it is listed here.

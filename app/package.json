@@ -1,0 +1,46 @@
+{
+  "name": "@kestrel/app",
+  "version": "0.0.0",
+  "type": "module",
+  "private": true,
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "bun": ">=1.4.5 <1.5"
+  },
+  "scripts": {
+    "dev": "bun --watch src/bin/server.ts",
+
+    "test": "bun test src",
+    "typecheck": "tsc --noEmit -p .",
+    "lint": "biome check .",
+    "contracts:test": "cd ../contracts && forge test",
+    "db:generate": "drizzle-kit generate",
+    "abi:export": "bun scripts/export-abis.ts",
+    "abi:check": "bun scripts/export-abis.ts --check",
+    "test:int": "bun test --path-ignore-patterns='node_modules/**' .int.test",
+    "migrate": "bun src/migrate.ts"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.4.0",
+    "@openzeppelin/merkle-tree": "1.0.8",
+    "@simplewebauthn/server": "14.1.0",
+    "@trpc/server": "11.36.2",
+    "bullmq": "6.4.0",
+    "drizzle-orm": "0.45.4",
+    "hono": "4.13.13",
+    "ioredis": "6.0.0",
+    "mmdb-lib": "3.0.5",
+    "pino": "10.4.0",
+    "postgres": "3.4.9",
+    "viem": "2.57.10",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.2",
+    "@pimlico/alto": "0.0.21",
+    "@types/bun": "1.4.4",
+    "drizzle-kit": "0.31.11",
+    "fast-check": "3.23.2",
+    "typescript": "7.0.2"
+  }
+}

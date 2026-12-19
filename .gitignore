@@ -1,0 +1,26 @@
+node_modules/
+.env*
+!.env.example
+/docs/
+AGENTS.md
+*.keystore
+*.log
+.next/
+.ci-local/
+cache/
+out/
+broadcast/
+contracts/out
+contracts/cache
+contracts/broadcast
+# local fork deployment records stay local; the real <chain>.json files are committed
+app/deployments/*-fork.json
+app/deployments/31337.json
+
+# todo 20: fork environment state, logs, keys and env files (local only)
+.fork/
+
+# Python bytecode (token-ca and CI script tests)
+__pycache__/
+.pytest_cache/
+app/.usage-proof/

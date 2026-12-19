@@ -1,0 +1,33 @@
+# Pinned libraries (installed with `forge install --no-git`, vendored under lib/):
+#   forge-std              foundry-rs/forge-std @ 9964d28dd139cbceb8a7c7c3e182c29cd9888bfd (master HEAD at install, 2026-10-23)
+#   openzeppelin-contracts OpenZeppelin/openzeppelin-contracts @ v5.7.0 (cab19933c33c2ad1d4c7a84864a3601dddfd16f3)
+#   permit2                Uniswap/permit2 @ cc56ad0f3439c502c246fc5cfcc3db92bb8b7219 (main HEAD at install, 2026-10-23)
+#   kernel                 zerodevapp/kernel @ v3.3 (cd697c7e21715d015e0643af22310a99aa17433b), src + LICENSE + test/base/erc4337Util.sol (EntryPoint v0.7 creation code), 2026-12-07
+#   solady                 vectorized/solady @ 3f2f5345261904463f5429c9031c3d2185c0f4fe (kernel v3.3's submodule pin), src + LICENSE
+#   ExcessivelySafeCall    nomad-xyz/ExcessivelySafeCall @ 81cd99ce3e69117d665d7601c330ea03b97acce0 (kernel v3.3's submodule pin), src
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+test = "test"
+script = "script"
+solc = "0.8.28"
+# Robinhood Chain (Arbitrum Orbit): cancun assumed; VERIFY with a TSTORE/MCOPY call on 4663 and 46630 before the first deploy (todo 4).
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 10_000
+# Reproducible builds: no metadata hash in the bytecode, so VerifyDeploy compares like with like.
+bytecode_hash = "none"
+fs_permissions = [{ access = "read-write", path = "../app/deployments" }, { access = "read-write", path = "./config" }, { access = "read", path = "./test/fixtures" }]
+
+[fuzz]
+runs = 512
+
+[invariant]
+# 200 runs x depth 500 = 100,000 calls per suite (audit minimum).
+runs = 200
+depth = 500
+
+[rpc_endpoints]
+robinhood = "${ROBINHOOD_RPC_URL}"
+robinhood_testnet = "${ROBINHOOD_TESTNET_RPC_URL}"

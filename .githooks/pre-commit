@@ -1,0 +1,5 @@
+#!/bin/sh
+# Commits happen only in the private repository, so the private denylist must be there.
+PUBLIC_GUARD_REQUIRE_DENYLIST=1
+export PUBLIC_GUARD_REQUIRE_DENYLIST
+exec "$(git rev-parse --show-toplevel)/.githooks/public-guard.sh"
