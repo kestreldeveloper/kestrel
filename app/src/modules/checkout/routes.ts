@@ -1,8 +1,11 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
+import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
+import { getProvider } from '../provider';
 import { type CheckoutOrder, createCheckout, getCheckout } from './service';
+import { createTopup, getTopup, TOPUP_SOURCES } from './topup';
 
 const QuoteBody = z.object({
   buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
@@ -11,6 +14,13 @@ const QuoteBody = z.object({
   amountUsd: z.string().regex(/^\d{1,6}(\.\d{1,2})?$/),
   recipientEmail: z.string().max(254),
   cardholderName: z.string().max(80).optional(),
+  payWith: z.enum(['USDG', 'ETH']).default('USDG'),
+});
+
+const TopupBody = z.object({
+  buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
+  originChainId: z.number().int(),
+  amountUsd: z.string().regex(/^\d{1,6}(\.\d{1,2})?$/),
 });
 
 const usdToMicros = (s: string) => {
@@ -31,6 +41,8 @@ function view(o: CheckoutOrder) {
       kestrelFeeMicros: o.kestrelFeeMicros,
       totalMicros: o.totalMicros,
     },
+    pay: { asset: o.payWith, amount: o.total, decimals: o.payWith === 'ETH' ? 18 : 6 },
+    ...(o.ethUsdPrice8 ? { ethUsdPrice8: o.ethUsdPrice8 } : {}),
     relayRequestId: o.relayRequestId,
     batchHash: o.batchHash,
     calls: o.calls,
@@ -38,6 +50,43 @@ function view(o: CheckoutOrder) {
 }
 
 export function checkoutRoutes(app: Hono<Env>): void {
+  app.get('/v1/catalog', async (c) => {
+    c.header('cache-control', 'public, max-age=60');
+    const products = await getProvider().catalog();
+    return c.json({
+      products: products.map((p) => ({
+        id: p.id,
+        network: p.network,
+        region: p.region,
+        minUsdMicros: p.minUsdMicros.toString(),
+        maxUsdMicros: p.maxUsdMicros.toString(),
+        feeBps: p.feeBps,
+        feeFlatMicros: p.feeFlatMicros.toString(),
+        applePay: p.applePay,
+        expiryMonths: p.expiryMonths,
+      })),
+      kestrelFeeBps: config.KESTREL_FEE_BPS,
+      payWith: ['USDG', 'ETH'],
+      topupSources: Object.entries(TOPUP_SOURCES).map(([chainId, s]) => ({ chainId: Number(chainId), ...s })),
+    });
+  });
+  app.post('/v1/topup/quote', async (c) => {
+    c.header('cache-control', 'no-store');
+    const parsed = TopupBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new AppError('VALIDATION', 'Invalid top-up request.');
+    const t = await createTopup({
+      buyer: parsed.data.buyer as `0x${string}`,
+      originChainId: parsed.data.originChainId,
+      usdgMicros: usdToMicros(parsed.data.amountUsd),
+    });
+    return c.json(t, 201);
+  });
+  app.get('/v1/topup/:id', async (c) => {
+    c.header('cache-control', 'no-store');
+    const t = await getTopup(c.req.param('id'));
+    if (!t) throw new AppError('NOT_FOUND', 'Top-up not found.');
+    return c.json(t);
+  });
   app.post('/v1/checkout/quote', async (c) => {
     c.header('cache-control', 'no-store');
     const parsed = QuoteBody.safeParse(await c.req.json().catch(() => null));
@@ -49,6 +98,7 @@ export function checkoutRoutes(app: Hono<Env>): void {
       amountMicros: usdToMicros(b.amountUsd),
       recipientEmail: b.recipientEmail,
       cardholderName: b.cardholderName,
+      payWith: b.payWith,
     });
     return c.json(view(order), 201);
   });

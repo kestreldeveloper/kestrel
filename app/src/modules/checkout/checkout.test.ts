@@ -50,12 +50,12 @@ function quoteFor(p: { buyer: string; recipient: string; outUnits: bigint; amoun
 const expectFor = (over: Partial<QuoteExpect> = {}): QuoteExpect => ({
   buyer: BUYER,
   originChainId: 4663,
-  usdg: USDG,
+  originCurrency: USDG,
   recipient: INVOICE_ADDR,
   destChainId: 56,
   destCurrency: BSC_USDT,
   outUnits: 52_250_000_000_000_000_000n,
-  maxInMicros: 53_500_000n,
+  maxIn: 53_500_000n,
   allowedTargets: [DEPOSITORY],
   ...over,
 });
@@ -79,7 +79,7 @@ describe('quote guard on the live 2026-12-19 Relay quote', () => {
     expect(c.requestId).toMatch(/^0x[0-9a-f]{64}$/);
   });
   test('a quote dearer than the cap is refused', () => {
-    refused(() => assertQuoteIsSafe(base(), expectFor({ maxInMicros: 52_000_000n })), 'input above the cap');
+    refused(() => assertQuoteIsSafe(base(), expectFor({ maxIn: 52_000_000n })), 'input above the cap');
   });
   test('another buyer cannot be the depositor', () => {
     refused(
@@ -140,7 +140,7 @@ describe('quote guard on the live 2026-12-19 Relay quote', () => {
       functionName: 'transfer',
       args: [DEPOSITORY, 1n],
     });
-    refused(() => assertQuoteIsSafe(q, expectFor()), 'USDG call other than approve');
+    refused(() => assertQuoteIsSafe(q, expectFor()), 'token call other than approve');
   });
   test('a missing order is refused', () => {
     const q = base() as any;
@@ -310,10 +310,7 @@ describe.if(process.env.RELAY_LIVE === '1')('live Relay (RELAY_LIVE=1)', () => {
       destCurrency: BSC_USDT,
       outUnits: 20_000_000_000_000_000_000n,
     });
-    const c = assertQuoteIsSafe(
-      q,
-      expectFor({ outUnits: 20_000_000_000_000_000_000n, maxInMicros: 22_200_000n }),
-    );
+    const c = assertQuoteIsSafe(q, expectFor({ outUnits: 20_000_000_000_000_000_000n, maxIn: 22_200_000n }));
     expect(c.amountIn > 20_000_000n).toBe(true);
   });
 });

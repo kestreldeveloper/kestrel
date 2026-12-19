@@ -6,6 +6,7 @@ import { decodeFunctionData, erc20Abi, type Hex, parseAbi } from 'viem';
 
 const depositoryAbi = parseAbi([
   'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)',
+  'function depositNative(address depositor, bytes32 id)',
 ]);
 
 export type Call = { to: `0x${string}`; data: Hex; value: bigint };
@@ -19,7 +20,7 @@ export type Allowed = {
 };
 export type DecodedBatch = {
   lines: { kind: 'approve' | 'deposit' | 'fee'; amount: bigint }[];
-  /** USDG that leaves the buyer: the deposit plus the fee. */
+  /** What leaves the buyer, in the batch's unit (USDG micros or wei): the deposit plus the fee. */
   totalOut: bigint;
 };
 
@@ -32,16 +33,48 @@ export class DecodeRefused extends Error {
 
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
-export function decodeCheckoutBatch(calls: Call[], allowed: Allowed, shownTotal: bigint): DecodedBatch {
+/**
+ * `unit` USDG: approve + depositErc20 + USDG fee transfer, no ETH anywhere.
+ * `unit` ETH: depositNative carrying the ETH + a plain ETH transfer of the fee to the fee Safe, no token calls.
+ */
+export function decodeCheckoutBatch(
+  calls: Call[],
+  allowed: Allowed,
+  shownTotal: bigint,
+  unit: 'USDG' | 'ETH' = 'USDG',
+): DecodedBatch {
   const refuse = (why: string): never => {
     throw new DecodeRefused(why);
   };
   if (calls.length === 0 || calls.length > 4) refuse('unexpected number of calls');
+  const isDepository = (a: string) => allowed.depositories.some((x) => eq(x, a));
   const lines: DecodedBatch['lines'] = [];
   let approved = 0n;
   let deposited = 0n;
   let fee = 0n;
   for (const call of calls) {
+    if (unit === 'ETH') {
+      if (eq(call.to, allowed.feeSafe)) {
+        if (call.data !== '0x' || call.value === 0n) refuse('unexpected call to the fee Safe');
+        fee += call.value;
+        lines.push({ kind: 'fee', amount: call.value });
+        continue;
+      }
+      if (!isDepository(call.to)) refuse('call to an unknown contract');
+      let d: ReturnType<typeof decodeFunctionData<typeof depositoryAbi>>;
+      try {
+        d = decodeFunctionData({ abi: depositoryAbi, data: call.data });
+      } catch {
+        return refuse('unknown depository call');
+      }
+      if (d.functionName !== 'depositNative') refuse('not an ETH deposit');
+      const [depositor] = d.args as readonly [string, string];
+      if (!eq(depositor, allowed.buyer)) refuse('deposit for someone else');
+      if (call.value === 0n) refuse('ETH deposit without ETH');
+      deposited += call.value;
+      lines.push({ kind: 'deposit', amount: call.value });
+      continue;
+    }
     if (call.value !== 0n) refuse('sends ETH');
     if (eq(call.to, allowed.usdg)) {
       let d: ReturnType<typeof decodeFunctionData<typeof erc20Abi>>;
@@ -52,10 +85,7 @@ export function decodeCheckoutBatch(calls: Call[], allowed: Allowed, shownTotal:
       }
       if (d.functionName === 'approve') {
         const [spender, amount] = d.args as readonly [string, bigint];
-        if (
-          !allowed.depositories.some((x) => eq(x, spender)) &&
-          !(allowed.checkout && eq(allowed.checkout, spender))
-        )
+        if (!isDepository(spender) && !(allowed.checkout && eq(allowed.checkout, spender)))
           refuse('approval for an unknown spender');
         approved += amount;
         lines.push({ kind: 'approve', amount });
@@ -65,10 +95,12 @@ export function decodeCheckoutBatch(calls: Call[], allowed: Allowed, shownTotal:
         fee += amount;
         lines.push({ kind: 'fee', amount });
       } else refuse(`USDG ${d.functionName} is not allowed`);
-    } else if (allowed.depositories.some((x) => eq(x, call.to))) {
+    } else if (isDepository(call.to)) {
       let args: readonly [string, string, bigint, string];
       try {
-        args = decodeFunctionData({ abi: depositoryAbi, data: call.data }).args as typeof args;
+        const d = decodeFunctionData({ abi: depositoryAbi, data: call.data });
+        if (d.functionName !== 'depositErc20') return refuse('not a USDG deposit');
+        args = d.args as typeof args;
       } catch {
         return refuse('unknown depository call');
       }

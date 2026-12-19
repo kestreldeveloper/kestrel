@@ -88,12 +88,22 @@ const envSchema = z.object({
   /** Never build a payment with less than this left on the Provider invoice (spec: 10 min). */
   MIN_INVOICE_LEFT_SEC: z.coerce.number().int().min(60).max(3600).default(600),
 
+  /** Chainlink ETH/USD on Robinhood Chain (8 decimals, no sequencer feed). */
+  CHAINLINK_ETH_USD: address.default('0x78F3556b67E17Df817D51Ef5a990cDaF09E8d3A9'),
+  /** Refuse an ETH price older than this (fail closed). */
+  ETH_PRICE_MAX_AGE_SEC: z.coerce.number().int().min(60).max(86_400).default(3_900),
+  /** Chainlink and Relay may disagree on the ETH price by at most this before a re-quote (spec: 0.5%). */
+  ETH_PRICE_MAX_DIFF_BPS: z.coerce.number().int().min(1).max(500).default(50),
+  /** Relay API key: set, quotes use POST /quote/v3 (keyless /quote is throttled since 2026-12-11, retired 2027-02-23). */
+  RELAY_API_KEY: z.string().default(''),
+
   TELEGRAM_BOT_TOKEN: z.string().default(''),
 });
 
 type Env = z.infer<typeof envSchema>;
 
 const SECRET_KEYS = [
+  'RELAY_API_KEY',
   'PROVIDER_API_KEY',
   'PROVIDER_API_SECRET',
   'PROVIDER_WEBHOOK_SECRET',

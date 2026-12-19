@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { config } from '../../config';
+import { config, secrets } from '../../config';
 import { AppError } from '../../lib/errors';
 
 // Relay client (ported from the earlier card project), cut to Kestrel's use: an EXACT_OUTPUT quote that pays a
@@ -34,28 +34,58 @@ export type RelayQuote = z.infer<typeof RelayQuoteResponse>;
 export const relayDeps = { fetch: (input: string, init?: RequestInit) => fetch(input, init) };
 
 /** Relay's protocol chain names (checked live 2026-12-19). */
-export const RELAY_CHAIN_NAMES: Record<number, string> = { 4663: 'robinhood', 56: 'bnb' };
+export const RELAY_CHAIN_NAMES: Record<number, string> = {
+  4663: 'robinhood',
+  56: 'bnb',
+  8453: 'base',
+  42161: 'arbitrum',
+  1: 'ethereum',
+};
 
-/** EXACT_OUTPUT: exactly `outUnits` of `destCurrency` on `destChainId` to `recipient`, paid from `user`'s USDG. */
-export async function quoteInvoicePay(p: {
+/** The zero address is Relay's id for a chain's native coin (ETH on Robinhood Chain). */
+export const NATIVE = '0x0000000000000000000000000000000000000000';
+
+/**
+ * POST /quote/v3 moved each step's single transaction from `steps[].items[].data` to `steps[].data` and the request
+ * id to the top level (Relay migration guide, read 2026-12-19). Normalise to one shape; anything else fails the parse.
+ */
+export function normaliseQuote(body: unknown): unknown {
+  if (!body || typeof body !== 'object') return body;
+  const b = body as { requestId?: unknown; steps?: unknown };
+  if (!Array.isArray(b.steps)) return body;
+  return {
+    ...b,
+    steps: b.steps.map((s: Record<string, unknown>) =>
+      Array.isArray(s.items) || !s.data
+        ? { ...s, requestId: s.requestId ?? b.requestId }
+        : { ...s, items: [{ data: s.data }], requestId: s.requestId ?? b.requestId },
+    ),
+  };
+}
+
+/** EXACT_OUTPUT: exactly `outUnits` of `destCurrency` on `destChainId` to `recipient`, paid from `user`. */
+export async function quoteRelay(p: {
   user: string;
   recipient: string;
+  originChainId: number;
+  originCurrency: string;
   destChainId: number;
   destCurrency: string;
   outUnits: bigint;
 }): Promise<RelayQuote> {
+  const key = secrets.RELAY_API_KEY;
   let res: Response;
   try {
-    res = await relayDeps.fetch(`${config.RELAY_API_URL}/quote`, {
+    res = await relayDeps.fetch(`${config.RELAY_API_URL}${key ? '/quote/v3' : '/quote'}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(key ? { 'x-api-key': key } : {}) },
       body: JSON.stringify({
         user: p.user,
         recipient: p.recipient,
         refundTo: p.user,
-        originChainId: config.CHAIN_ID === 31337 ? 4663 : config.CHAIN_ID,
+        originChainId: p.originChainId,
         destinationChainId: p.destChainId,
-        originCurrency: config.USDG_ADDRESS,
+        originCurrency: p.originCurrency,
         destinationCurrency: p.destCurrency,
         amount: p.outUnits.toString(),
         tradeType: 'EXACT_OUTPUT',
@@ -66,10 +96,28 @@ export async function quoteInvoicePay(p: {
     throw new AppError('UPSTREAM_UNAVAILABLE', 'Relay is unreachable.');
   }
   const body = await res.json().catch(() => null);
+  if (res.status === 429)
+    throw new AppError('UPSTREAM_UNAVAILABLE', 'Too many quotes right now. Please try again in a minute.');
   if (!res.ok) throw new AppError('UPSTREAM_UNAVAILABLE', `Relay quote failed (${res.status}).`);
-  const parsed = RelayQuoteResponse.safeParse(body);
+  const parsed = RelayQuoteResponse.safeParse(normaliseQuote(body));
   if (!parsed.success) throw new AppError('UPSTREAM_UNAVAILABLE', 'Relay quote has an unexpected shape.');
   return parsed.data;
+}
+
+/** Pay a Provider invoice from USDG (or ETH) on Robinhood Chain. */
+export function quoteInvoicePay(p: {
+  user: string;
+  recipient: string;
+  destChainId: number;
+  destCurrency: string;
+  outUnits: bigint;
+  payWith?: 'USDG' | 'ETH';
+}): Promise<RelayQuote> {
+  return quoteRelay({
+    ...p,
+    originChainId: config.CHAIN_ID === 31337 ? 4663 : config.CHAIN_ID,
+    originCurrency: p.payWith === 'ETH' ? NATIVE : config.USDG_ADDRESS,
+  });
 }
 
 /** The Relay request id of a quote (every step carries the same one), or null. */

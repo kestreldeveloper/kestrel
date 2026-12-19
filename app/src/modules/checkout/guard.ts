@@ -1,7 +1,7 @@
 import { decodeFunctionData, erc20Abi, type Hex, parseAbi } from 'viem';
 import { z } from 'zod';
 import { logger } from '../../lib/logger';
-import { quoteRequestId, RELAY_CHAIN_NAMES, type RelayQuote } from '../relay/client';
+import { NATIVE, quoteRequestId, RELAY_CHAIN_NAMES, type RelayQuote } from '../relay/client';
 
 // The quote guard (spec section 3, crypto-neobank): the buyer signs what a live Relay quote returns, so a wrong or
 // hostile quote must never reach the signature prompt. It binds the deposit call to the order Relay settles by
@@ -10,6 +10,7 @@ import { quoteRequestId, RELAY_CHAIN_NAMES, type RelayQuote } from '../relay/cli
 
 export const depositoryAbi = parseAbi([
   'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)',
+  'function depositNative(address depositor, bytes32 id)',
 ]);
 
 const Amount = z.string().regex(/^\d+$/);
@@ -52,14 +53,15 @@ export type QuoteExpect = {
   /** The buyer's account: signs, deposits, receives refunds. */
   buyer: string;
   originChainId: number;
-  usdg: string;
+  /** The token the buyer pays with on the origin chain, or NATIVE for ETH. */
+  originCurrency: string;
   /** Invoice: where and how much the Provider must receive. */
   recipient: string;
   destChainId: number;
   destCurrency: string;
   outUnits: bigint;
-  /** Most USDG (micros) the buyer may spend on the invoice (wholesale price plus the Relay cap). */
-  maxInMicros: bigint;
+  /** Most the buyer may spend, in origin units (USDG micros, wei, ...). */
+  maxIn: bigint;
   allowedTargets: string[];
 };
 
@@ -67,7 +69,8 @@ export type CheckedQuote = {
   amountIn: bigint;
   requestId: string;
   depository: `0x${string}`;
-  deposit: { to: `0x${string}`; data: Hex };
+  deposit: { to: `0x${string}`; data: Hex; value: bigint };
+  native: boolean;
 };
 
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -96,52 +99,65 @@ export function assertQuoteIsSafe(q: RelayQuote, e: QuoteExpect): CheckedQuote {
   if (!requestId) refuse('no single request id');
   const amountIn = BigInt(q.details.currencyIn.amount);
   if (amountIn <= 0n) refuse('no input');
-  if (amountIn > e.maxInMicros) refuse('input above the cap');
+  if (amountIn > e.maxIn) refuse('input above the cap');
   if (BigInt(q.details.currencyOut.amount) < e.outUnits) refuse('output below the invoice');
   if (!q.details.recipient || !eq(q.details.recipient, e.recipient))
     refuse('recipient is not the invoice address');
 
+  const native = eq(e.originCurrency, NATIVE);
   const txs = q.steps.flatMap((s) => s.items.map((i) => i.data));
   for (const tx of txs) {
     if (tx.chainId !== e.originChainId) refuse('call on another chain');
-    if (BigInt(tx.value || '0') !== 0n) refuse('sends native value');
-    if (eq(tx.to, e.usdg)) {
+    const value = BigInt(tx.value || '0');
+    if (eq(tx.to, e.originCurrency) && !native) {
+      if (value !== 0n) refuse('sends native value');
       const call = decodeApprove(tx.data);
-      if (!call) refuse('USDG call other than approve');
+      if (!call) refuse('token call other than approve');
       else if (!e.allowedTargets.includes(call.spender)) refuse('approve for an unknown spender');
       else if (call.amount > amountIn) refuse('approve above the input');
     } else if (!e.allowedTargets.includes(tx.to.toLowerCase())) refuse('call to an unknown contract');
+    else if (value !== (native ? amountIn : 0n))
+      refuse(native ? 'native value is not the input' : 'sends native value');
   }
 
   const parsed = RelayOrder.safeParse((q.protocol as { v2?: unknown } | undefined)?.v2);
   if (!parsed.success) refuse('order missing or not a single plain payment');
   const o = (parsed as { data: z.infer<typeof RelayOrder> }).data;
   const pd = o.paymentDetails;
-  if (pd.chainId !== originName || !eq(pd.currency, e.usdg) || BigInt(pd.amount) !== amountIn)
+  if (pd.chainId !== originName || !eq(pd.currency, e.originCurrency) || BigInt(pd.amount) !== amountIn)
     refuse('order payment details differ');
   if (!e.allowedTargets.includes(pd.depository.toLowerCase())) refuse('order depository unknown');
 
-  const deposits = txs.filter((t) => !eq(t.to, e.usdg));
+  const deposits = native ? txs : txs.filter((t) => !eq(t.to, e.originCurrency));
   if (deposits.length !== 1) refuse('not exactly one deposit call');
   const dep = deposits[0] as (typeof txs)[number];
   if (!eq(dep.to, pd.depository)) refuse('deposit to another depository');
-  let args: readonly [string, string, bigint, string] | undefined;
+  let depositor = '';
+  let id = '';
   try {
     const d = decodeFunctionData({ abi: depositoryAbi, data: dep.data as Hex });
-    args = d.args as readonly [string, string, bigint, string];
-  } catch {
+    if (native) {
+      if (d.functionName !== 'depositNative') refuse('ETH payment is not a native deposit');
+      [depositor, id] = d.args as readonly [string, string];
+    } else {
+      if (d.functionName !== 'depositErc20') refuse('token payment is not a token deposit');
+      const [who, token, amount, orderId] = d.args as readonly [string, string, bigint, string];
+      if (!eq(token, e.originCurrency)) refuse('deposit token differs');
+      if (amount !== amountIn) refuse('deposit amount differs');
+      depositor = who;
+      id = orderId;
+    }
+  } catch (err) {
+    if (err instanceof QuoteRefused) throw err;
     refuse('deposit call does not decode');
   }
-  const [depositor, token, amount, id] = args as readonly [string, string, bigint, string];
   if (!eq(depositor, e.buyer)) refuse('deposit depositor is not the buyer');
-  if (!eq(token, e.usdg)) refuse('deposit token differs');
-  if (amount !== amountIn) refuse('deposit amount differs');
   if (!eq(id, o.orderId)) refuse('deposit id is not the order');
 
   const input = o.orderData.inputs[0] as (typeof o.orderData.inputs)[number];
   if (
     input.payment.chainId !== originName ||
-    !eq(input.payment.currency, e.usdg) ||
+    !eq(input.payment.currency, e.originCurrency) ||
     BigInt(input.payment.amount) !== amountIn
   )
     refuse('order input differs');
@@ -164,6 +180,11 @@ export function assertQuoteIsSafe(q: RelayQuote, e: QuoteExpect): CheckedQuote {
     amountIn,
     requestId: requestId as string,
     depository: dep.to.toLowerCase() as `0x${string}`,
-    deposit: { to: dep.to.toLowerCase() as `0x${string}`, data: dep.data as Hex },
+    deposit: {
+      to: dep.to.toLowerCase() as `0x${string}`,
+      data: dep.data as Hex,
+      value: native ? amountIn : 0n,
+    },
+    native,
   };
 }

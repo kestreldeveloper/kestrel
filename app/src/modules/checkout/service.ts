@@ -4,8 +4,16 @@ import { AppError } from '../../lib/errors';
 import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
 import { getProvider, ProviderError } from '../provider';
-import { quoteInvoicePay } from '../relay/client';
+import { NATIVE, quoteInvoicePay } from '../relay/client';
 import { assertQuoteIsSafe, QuoteRefused } from './guard';
+import {
+  ethUsdPrice8,
+  microsToWeiDown,
+  microsToWeiUp,
+  pricesAgree,
+  relayUsdMicros,
+  weiToMicros,
+} from './price';
 
 // Single-card checkout (spec section 3, todo 03): Provider invoice -> Relay EXACT_OUTPUT quote -> guard -> one
 // batch the buyer signs (approve, deposit, Kestrel fee). Kestrel never holds the card price.
@@ -22,6 +30,11 @@ export type CheckoutOrder = {
   recipientEmailHash: string;
   invoiceId: string;
   invoiceExpiresAt: number;
+  /** What the buyer pays with; amountIn and total are in its unit (USDG micros or wei). */
+  payWith: 'USDG' | 'ETH';
+  /** Chainlink ETH/USD (8 decimals) used for an ETH order. */
+  ethUsdPrice8?: string;
+  total: string;
   relayRequestId: string;
   amountIn: string;
   providerFeeMicros: string;
@@ -51,7 +64,9 @@ export async function createCheckout(req: {
   amountMicros: bigint;
   recipientEmail: string;
   cardholderName?: string;
+  payWith?: 'USDG' | 'ETH';
 }): Promise<CheckoutOrder> {
+  const payWith = req.payWith ?? 'USDG';
   const feeSafe = checkoutSettings.feeSafe();
   if (!feeSafe) throw new AppError('NO_CAPACITY', 'Checkout is not open yet.');
   if (!EMAIL_RE.test(req.recipientEmail)) throw new AppError('VALIDATION', 'Recipient email is not valid.');
@@ -70,57 +85,78 @@ export async function createCheckout(req: {
     const leftMs = invoice.expiresAt.getTime() - now;
     if (leftMs < config.MIN_INVOICE_LEFT_SEC * 1000)
       throw new AppError('CONFLICT', 'The card invoice expires too soon. Please start again.');
-    const maxIn =
+    const maxInMicros =
       quote.wholesaleMicros +
       config.RELAY_MAX_FEE_MICROS +
       (quote.wholesaleMicros * BigInt(config.RELAY_MAX_FEE_BPS)) / 10_000n;
+    const price8 = payWith === 'ETH' ? await ethUsdPrice8() : 0n;
     const relayQuote = await quoteInvoicePay({
       user: req.buyer,
       recipient: invoice.payAddress,
       destChainId: invoice.payChain,
       destCurrency: invoice.payToken,
       outUnits: invoice.payAmount,
+      payWith,
     });
     const checked = assertQuoteIsSafe(relayQuote, {
       buyer: req.buyer,
       originChainId: 4663,
-      usdg: config.USDG_ADDRESS,
+      originCurrency: payWith === 'ETH' ? NATIVE : config.USDG_ADDRESS,
       recipient: invoice.payAddress,
       destChainId: invoice.payChain,
       destCurrency: invoice.payToken,
       outUnits: invoice.payAmount,
-      maxInMicros: maxIn,
+      maxIn: payWith === 'ETH' ? microsToWeiDown(maxInMicros, price8) : maxInMicros,
       allowedTargets: config.RELAY_ALLOWED_TARGETS,
     });
-    const fee = kestrelFee(req.amountMicros, config.KESTREL_FEE_BPS);
-    const calls: Call[] = [
-      {
-        to: config.USDG_ADDRESS as `0x${string}`,
-        data: encodeFunctionData({
-          abi: erc20Abi,
-          functionName: 'approve',
-          args: [checked.depository, checked.amountIn],
-        }),
-        value: 0n,
-      },
-      { to: checked.deposit.to, data: checked.deposit.data, value: 0n },
-      {
-        to: config.USDG_ADDRESS as `0x${string}`,
-        data: encodeFunctionData({
-          abi: erc20Abi,
-          functionName: 'transfer',
-          args: [feeSafe as `0x${string}`, fee],
-        }),
-        value: 0n,
-      },
-    ];
-    const total = checked.amountIn + fee;
+    const feeMicros = kestrelFee(req.amountMicros, config.KESTREL_FEE_BPS);
+    let calls: Call[];
+    let total: bigint;
+    let inMicros: bigint;
+    if (payWith === 'ETH') {
+      inMicros = weiToMicros(checked.amountIn, price8);
+      const relayMicros = relayUsdMicros(relayQuote.details.currencyIn.amountUsd);
+      if (relayMicros === null || !pricesAgree(inMicros, relayMicros))
+        throw new AppError('CONFLICT', 'The ETH price moved. Please get a new quote.');
+      const feeWei = microsToWeiUp(feeMicros, price8);
+      calls = [
+        { to: checked.deposit.to, data: checked.deposit.data, value: checked.amountIn },
+        { to: feeSafe as `0x${string}`, data: '0x', value: feeWei },
+      ];
+      total = checked.amountIn + feeWei;
+    } else {
+      inMicros = checked.amountIn;
+      calls = [
+        {
+          to: config.USDG_ADDRESS as `0x${string}`,
+          data: encodeFunctionData({
+            abi: erc20Abi,
+            functionName: 'approve',
+            args: [checked.depository, checked.amountIn],
+          }),
+          value: 0n,
+        },
+        { to: checked.deposit.to, data: checked.deposit.data, value: 0n },
+        {
+          to: config.USDG_ADDRESS as `0x${string}`,
+          data: encodeFunctionData({
+            abi: erc20Abi,
+            functionName: 'transfer',
+            args: [feeSafe as `0x${string}`, feeMicros],
+          }),
+          value: 0n,
+        },
+      ];
+      total = checked.amountIn + feeMicros;
+    }
     // the server runs the same check the site runs before the prompt
     decodeCheckoutBatch(
       calls,
       { buyer: req.buyer, usdg: config.USDG_ADDRESS, depositories: config.RELAY_ALLOWED_TARGETS, feeSafe },
       total,
+      payWith,
     );
+    const fee = feeMicros;
     const order: CheckoutOrder = {
       orderId,
       status: 'built',
@@ -131,11 +167,14 @@ export async function createCheckout(req: {
       invoiceId: invoice.invoiceId,
       invoiceExpiresAt: invoice.expiresAt.getTime(),
       relayRequestId: checked.requestId,
+      payWith,
+      ...(payWith === 'ETH' ? { ethUsdPrice8: price8.toString() } : {}),
+      total: total.toString(),
       amountIn: checked.amountIn.toString(),
       providerFeeMicros: quote.feeMicros.toString(),
-      relayFeeMicros: (checked.amountIn - quote.wholesaleMicros).toString(),
+      relayFeeMicros: (inMicros > quote.wholesaleMicros ? inMicros - quote.wholesaleMicros : 0n).toString(),
       kestrelFeeMicros: fee.toString(),
-      totalMicros: total.toString(),
+      totalMicros: (inMicros + fee).toString(),
       lockedUntil: Math.min(
         now + config.PRICE_LOCK_SEC * 1000,
         invoice.expiresAt.getTime() - config.MIN_INVOICE_LEFT_SEC * 1000,
