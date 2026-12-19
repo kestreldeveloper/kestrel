@@ -1,10 +1,13 @@
 // biome-ignore-all lint/style/noNonNullAssertion: the fixture's step and item indexes are fixed
 // biome-ignore-all lint/suspicious/noExplicitAny: tests tamper with the raw Relay order on purpose
-import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import { encodeFunctionData, erc20Abi, type Hex } from 'viem';
 import fixture from '../../../test/fixtures/relay-quote-usdg-bsc';
 import { createApp } from '../../app';
 import { config } from '../../config';
+import { closeDb, getDb } from '../../db/client';
+import { runMigrations } from '../../db/migrate';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
 import { BSC_CHAIN_ID, BSC_USDT } from '../provider/mock';
@@ -208,6 +211,9 @@ describe('checkout service and routes (mock provider, stubbed Relay)', () => {
   const realSafe = checkoutSettings.feeSafe;
   let relayExtra = 40_000n;
   beforeEach(async () => {
+    await getDb().execute(
+      sql`TRUNCATE audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
+    );
     const redis = getRedis();
     const keys = [
       ...(await redis.keys('checkout:*')),
@@ -235,7 +241,9 @@ describe('checkout service and routes (mock provider, stubbed Relay)', () => {
     relayDeps.fetch = realFetch;
     checkoutSettings.feeSafe = realSafe;
   });
+  beforeAll(() => runMigrations(config.DATABASE_URL));
   afterAll(closeRedis);
+  afterAll(closeDb);
 
   const req = {
     buyer: BUYER as Hex,
@@ -302,6 +310,21 @@ describe('checkout service and routes (mock provider, stubbed Relay)', () => {
     expect((await app.request('/v1/checkout/ord_nope')).status).toBe(404);
     const bad = await app.request('/v1/checkout/quote', { method: 'POST', body: '{"amountUsd":"1e9"}' });
     expect(bad.status).toBe(400);
+    const submit = (id: string, body: unknown) =>
+      app.request(`/v1/checkout/${id}/submitted`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    const tx = `0x${'ab'.repeat(32)}`; // not-a-key
+    expect((await submit(body.orderId, { txHashes: ['0x12'] })).status).toBe(400);
+    expect((await submit('ord_nope', { txHashes: [tx] })).status).toBe(404);
+    const ok = await submit(body.orderId, { txHashes: [tx] });
+    expect(ok.status).toBe(202);
+    expect(((await ok.json()) as { duplicate: boolean }).duplicate).toBe(false);
+    expect(
+      ((await (await submit(body.orderId, { txHashes: [tx] })).json()) as { duplicate: boolean }).duplicate,
+    ).toBe(true);
   });
 });
 

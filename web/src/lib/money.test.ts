@@ -1,0 +1,90 @@
+import { describe, expect, it } from 'vitest';
+import {
+  describeFee,
+  eth,
+  ethWithUsd,
+  feeRows,
+  feesAddUp,
+  formatMicros,
+  formatUnitsTrim,
+  parseUsd,
+  usd,
+  usdg,
+  weiToUsdMicros,
+} from './money';
+
+const fees = {
+  cardMicros: '50000000',
+  providerFeeMicros: '1250000',
+  relayFeeMicros: '70000',
+  kestrelFeeMicros: '1500000',
+  totalMicros: '52820000',
+};
+
+describe('fee display', () => {
+  it('formats micros with at least two decimals and keeps sub-cent digits', () => {
+    expect(formatMicros('50000000')).toBe('50.00');
+    expect(formatMicros('50040000')).toBe('50.04');
+    expect(formatMicros('70001')).toBe('0.070001');
+    expect(formatMicros('0')).toBe('0.00');
+    expect(formatMicros('1234567890000')).toBe('1,234,567.89');
+    expect(usd('1500000')).toBe('$1.50');
+    expect(usdg(52_820_000n)).toBe('52.82 USDG');
+  });
+
+  it('rejects non-integer micros', () => {
+    expect(() => formatMicros('1.5')).toThrow();
+    expect(() => formatMicros('-1')).toThrow();
+  });
+
+  it('lists card, Provider fee, bridge fee, Kestrel fee, then the total', () => {
+    const rows = feeRows(fees);
+    expect(rows.map((r) => r.label)).toEqual([
+      'Card amount',
+      'Provider fee',
+      'Bridge fee (Relay)',
+      'Kestrel fee',
+      'Total',
+    ]);
+    expect(rows.at(-1)).toMatchObject({ total: true, micros: 52_820_000n });
+  });
+
+  it('checks that the lines add up to the total', () => {
+    expect(feesAddUp(fees)).toBe(true);
+    expect(feesAddUp({ ...fees, totalMicros: '52820001' })).toBe(false);
+  });
+
+  it('describes catalogue fees plainly', () => {
+    expect(describeFee(250, '0')).toBe('2.5%');
+    expect(describeFee(300, '1000000')).toBe('3% + $1.00');
+    expect(describeFee(0, '500000')).toBe('$0.50');
+    expect(describeFee(0, '0')).toBe('No fee');
+  });
+
+  it('parses USD amounts with at most two decimals', () => {
+    expect(parseUsd('50')).toBe(50_000_000n);
+    expect(parseUsd(' 50.5 ')).toBe(50_500_000n);
+    expect(parseUsd('50.25')).toBe(50_250_000n);
+    expect(parseUsd('50.255')).toBeNull();
+    expect(parseUsd('-5')).toBeNull();
+    expect(parseUsd('')).toBeNull();
+    expect(parseUsd('1e3')).toBeNull();
+  });
+});
+
+describe('ETH display', () => {
+  it('shows ETH with up to 6 decimals and the USD estimate next to it', () => {
+    expect(eth(20_500_000_000_000_000n)).toBe('0.0205 ETH');
+    expect(eth(10n ** 18n)).toBe('1 ETH');
+    expect(eth(1n)).toBe('0 ETH');
+    // 0.0205 ETH at 2,500.00000000 USD
+    expect(weiToUsdMicros(20_500_000_000_000_000n, 250_000_000_000n)).toBe(51_250_000n);
+    expect(ethWithUsd(20_500_000_000_000_000n, '250000000000')).toBe('0.0205 ETH (about $51.25)');
+    expect(ethWithUsd(20_500_000_000_000_000n)).toBe('0.0205 ETH');
+  });
+
+  it('formats 18-decimal stablecoins', () => {
+    expect(formatUnitsTrim(50_050_000_000_000_000_000n, 18)).toBe('50.05');
+    expect(formatUnitsTrim(50_050_000n, 6)).toBe('50.05');
+  });
+});

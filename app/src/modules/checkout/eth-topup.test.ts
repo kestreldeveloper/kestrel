@@ -1,11 +1,14 @@
 // biome-ignore-all lint/style/noNonNullAssertion: the fixture's step and item indexes are fixed
 // biome-ignore-all lint/suspicious/noExplicitAny: tests tamper with the raw Relay order on purpose
-import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import { encodeFunctionData, erc20Abi, type Hex } from 'viem';
 import ethFixture from '../../../test/fixtures/relay-quote-eth-bsc';
 import topupFixture from '../../../test/fixtures/relay-quote-topup-arbitrum';
 import { createApp } from '../../app';
 import { config } from '../../config';
+import { closeDb, getDb } from '../../db/client';
+import { runMigrations } from '../../db/migrate';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
 import { BSC_USDT } from '../provider/mock';
@@ -194,6 +197,9 @@ describe('ETH checkout and top-up through the API (mock provider, stubbed Relay 
   const realRead = priceDeps.read;
   let usdSkewBps = 0n;
   beforeEach(async () => {
+    await getDb().execute(
+      sql`TRUNCATE audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
+    );
     const keys = [
       ...(await getRedis().keys('checkout:*')),
       ...(await getRedis().keys('provider:*')),
@@ -241,7 +247,9 @@ describe('ETH checkout and top-up through the API (mock provider, stubbed Relay 
     checkoutSettings.feeSafe = realSafe;
     priceDeps.read = realRead;
   });
+  beforeAll(() => runMigrations(config.DATABASE_URL));
   afterAll(closeRedis);
+  afterAll(closeDb);
 
   const req = {
     buyer: BUYER as Hex,

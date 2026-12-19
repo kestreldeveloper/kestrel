@@ -5,9 +5,15 @@ import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
 import { clientIpFrom } from '../../lib/ratelimit';
 import { countryOf, peerOf } from '../fraud/geofence';
+import { getTopupStatus, onSubmitted } from '../orders';
 import { getProvider } from '../provider';
 import { type CheckoutOrder, createCheckout, getCheckout } from './service';
 import { createTopup, getTopup, TOPUP_SOURCES } from './topup';
+
+const TxHash = z.string().regex(/^0x[0-9a-fA-F]{64}$/);
+const SubmittedBody = z
+  .object({ txHashes: z.array(TxHash).min(1).max(2), userOpHash: TxHash.optional() })
+  .strict();
 
 const QuoteBody = z.object({
   buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
@@ -88,7 +94,16 @@ export function checkoutRoutes(app: Hono<Env>): void {
     c.header('cache-control', 'no-store');
     const t = await getTopup(c.req.param('id'));
     if (!t) throw new AppError('NOT_FOUND', 'Top-up not found.');
-    return c.json(t);
+    return c.json({ ...t, route: await getTopupStatus(t.topupId) });
+  });
+  app.post('/v1/checkout/:id/submitted', async (c) => {
+    c.header('cache-control', 'no-store');
+    const parsed = SubmittedBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw new AppError('VALIDATION', 'Send the transaction hash (or both, for ETH).');
+    return c.json(
+      await onSubmitted(c.req.param('id'), parsed.data.txHashes, { userOpHash: parsed.data.userOpHash }),
+      202,
+    );
   });
   app.post('/v1/checkout/quote', async (c) => {
     c.header('cache-control', 'no-store');

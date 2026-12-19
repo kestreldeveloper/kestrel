@@ -1,0 +1,122 @@
+#!/usr/bin/env bun
+/**
+ * Owner refund script for orders in `review` (spec sections 3, 6, 11). It NEVER signs or sends anything.
+ *
+ *   bun scripts/refund-review.ts                    list review orders with the exact refund and unsigned Safe tx
+ *   bun scripts/refund-review.ts --order <id>       the same for one order
+ *   bun scripts/refund-review.ts --json             machine-readable output
+ *   bun scripts/refund-review.ts --deposit-only     refund the Relay deposit only (keep the Kestrel fee)
+ *   bun scripts/refund-review.ts --nonce <n>        Safe nonce for the SafeTx hash (else read from the chain)
+ *
+ * After the owners have executed the refund from their Safe, record it (database only, no chain write):
+ *   bun scripts/refund-review.ts --mark-refunded <id> --tx <hash> --amount <micros> --reason "<text>"
+ */
+import { parseAbi } from 'viem';
+import { config } from '../src/config';
+import { closeDb } from '../src/db/client';
+import { closeRedis } from '../src/lib/redis';
+import { publicClient } from '../src/lib/viem';
+import { formatUsdg, refundPlan } from '../src/modules/orders/refund';
+import { getOrder, listByStatus, recordOwnerRefund } from '../src/modules/orders/repository';
+
+function arg(name: string): string | undefined {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+}
+const flag = (name: string) => process.argv.includes(name);
+
+async function safeNonce(safe: string): Promise<bigint | null> {
+  const given = arg('--nonce');
+  if (given !== undefined) return BigInt(given);
+  try {
+    return await publicClient.readContract({
+      address: safe as `0x${string}`,
+      abi: parseAbi(['function nonce() view returns (uint256)']),
+      functionName: 'nonce',
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function main(): Promise<number> {
+  const markId = arg('--mark-refunded');
+  if (markId) {
+    const tx = arg('--tx');
+    const amount = arg('--amount');
+    const reason = arg('--reason');
+    if (!tx || !amount || !/^\d+$/.test(amount) || !reason) {
+      process.stderr.write('--mark-refunded needs --tx <hash> --amount <micros> --reason "<text>"\n');
+      return 2;
+    }
+    const row = await recordOwnerRefund(markId, { txHash: tx, amount: BigInt(amount), reason });
+    process.stdout.write(
+      `recorded: ${row.id} is ${row.status} (${formatUsdg(BigInt(amount))} USDG, tx ${tx})\n`,
+    );
+    return 0;
+  }
+
+  const one = arg('--order');
+  const rows = one ? [await getOrder(one)].filter((r) => r !== null) : await listByStatus(['review']);
+  const reviewRows = rows.filter((r) => r.status === 'review');
+  if (one && reviewRows.length === 0) {
+    process.stderr.write(`order ${one} is not in review\n`);
+    return 1;
+  }
+  const safe = config.FEE_SAFE_ADDRESS || null;
+  const nonce = safe ? await safeNonce(safe) : null;
+  const plans = reviewRows.map((r, i) =>
+    refundPlan(r, {
+      usdg: config.USDG_ADDRESS,
+      chainId: config.CHAIN_ID,
+      safe,
+      // each later refund in the same run takes the next Safe nonce
+      nonce: nonce === null ? null : nonce + BigInt(i),
+      feeToo: !flag('--deposit-only'),
+    }),
+  );
+  if (flag('--json')) {
+    process.stdout.write(`${JSON.stringify(plans, null, 2)}\n`);
+    return 0;
+  }
+  if (plans.length === 0) {
+    process.stdout.write('No orders in review.\n');
+    return 0;
+  }
+  process.stdout.write(
+    `${plans.length} order(s) in review. Nothing below has been signed or sent.\n` +
+      'Before paying: check the Relay request id (a Relay refund may already have reached the buyer) and the Provider.\n\n',
+  );
+  for (const p of plans) {
+    process.stdout.write(
+      [
+        `order        ${p.orderId}  (support ${p.supportId ?? '-'})`,
+        `reason       ${p.reason ?? '-'}`,
+        `refund       ${p.amountUsdg} USDG (${p.amountMicros} micros) to ${p.buyer} on chain ${p.chainId}`,
+        `             deposit ${p.depositMicros} + Kestrel fee ${p.feeMicros} micros (paid with ${p.paidWith}, amount in ${p.paidAmountIn})`,
+        `relay req    ${p.relayRequestId}`,
+        `paid in tx   ${p.txHash ?? '-'}`,
+        `Safe         ${p.safe ?? '(FEE_SAFE_ADDRESS not set)'}`,
+        '  unsigned SafeTx:',
+        ...Object.entries(p.safeTx).map(([k, v]) => `    ${k.padEnd(15)}${v ?? '(read the Safe nonce)'}`),
+        `  safeTxHash   ${p.safeTxHash ?? '(needs the Safe address and nonce)'}`,
+        `then record: bun scripts/refund-review.ts --mark-refunded ${p.orderId} --tx <hash> --amount ${p.amountMicros} --reason "<text>"`,
+        '',
+      ].join('\n'),
+    );
+  }
+  return 0;
+}
+
+main()
+  .then(
+    (code) => (process.exitCode = code),
+    (err: unknown) => {
+      process.stderr.write(`${(err as Error).message}\n`);
+      process.exitCode = 1;
+    },
+  )
+  .finally(async () => {
+    await closeDb();
+    await closeRedis();
+  });

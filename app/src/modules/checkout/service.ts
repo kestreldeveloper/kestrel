@@ -4,6 +4,7 @@ import { AppError } from '../../lib/errors';
 import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
 import { assessCheckout, recordVelocity } from '../fraud';
+import { recordBuiltOrder } from '../orders/repository';
 import { getProvider, ProviderError } from '../provider';
 import { NATIVE, quoteInvoicePay } from '../relay/client';
 import { assertQuoteIsSafe, QuoteRefused } from './guard';
@@ -200,6 +201,8 @@ export async function createCheckout(req: {
     // recorded before it is returned; NX keeps one payment per order
     if (!(await getRedis().set(orderKey(orderId), JSON.stringify(order), 'EX', ORDER_TTL_SEC, 'NX')))
       throw new AppError('CONFLICT', 'This order already has a payment.');
+    // the order row in Postgres is the record the worker settles from; the Redis copy serves the status page
+    await recordBuiltOrder(order);
     await recordVelocity(subject, orderId, req.amountMicros);
     return order;
   } catch (error) {

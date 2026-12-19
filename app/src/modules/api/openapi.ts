@@ -150,6 +150,33 @@ export function openApiDocument() {
           },
         },
       },
+      '/v1/checkout/{id}/submitted': {
+        post: {
+          summary:
+            'Report the payment transaction(s): one hash for USDG, two for ETH. The server checks them on chain.',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: str }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['txHashes'],
+                  properties: {
+                    txHashes: { type: 'array', items: str, minItems: 1, maxItems: 2 },
+                    userOpHash: str,
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '202': { description: 'Recorded; the landed check is queued' },
+            '404': { description: 'No such order' },
+            '409': { description: 'Not waiting for a payment, or the hash belongs to another order' },
+          },
+        },
+      },
       '/v1/topup/{id}': {
         get: {
           summary: 'A top-up',

@@ -18,7 +18,8 @@
     "abi:export": "bun scripts/export-abis.ts",
     "abi:check": "bun scripts/export-abis.ts --check",
     "test:int": "bun test --path-ignore-patterns='node_modules/**' .int.test",
-    "migrate": "bun src/migrate.ts"
+    "migrate": "bun src/bin/migrate.ts",
+    "worker": "bun src/bin/worker.ts"
   },
   "dependencies": {
     "@noble/hashes": "2.4.0",

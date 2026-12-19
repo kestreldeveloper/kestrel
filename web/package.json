@@ -1,0 +1,30 @@
+{
+  "name": "@kestrel/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5181 --strictPort",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --port 5181 --strictPort",
+    "lint": "biome check . && tsc -b --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "5.108.9",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-router-dom": "7.18.8",
+    "viem": "2.57.10",
+    "wagmi": "2.19.5"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.2",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "typescript": "5.9.3",
+    "vite": "8.4.4",
+    "vitest": "4.1.12"
+  }
+}

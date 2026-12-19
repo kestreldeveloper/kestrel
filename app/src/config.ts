@@ -47,6 +47,20 @@ const envSchema = z.object({
   PUBLIC_RPC_URL: z.string().default('https://rpc.mainnet.chain.robinhood.com'),
   /** Behind Kestrel's own proxy only: trust X-Forwarded-For from it. */
   TRUST_PROXY: boolean(true),
+  /** Browser origins allowed to call the public API (comma list, exact https origins). Empty: same origin only. */
+  WEB_ORIGINS: z
+    .string()
+    .default('')
+    .transform((v) =>
+      v
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean),
+    )
+    .refine(
+      (l) => l.every((o) => /^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(o) && o !== '*'),
+      'WEB_ORIGINS: exact origins only',
+    ),
   ALERT_WEBHOOK_URL: z.string().default(''),
 
   // Verified on chain 2026-12-19 (research/rhc-facts-2026-12-19.md).

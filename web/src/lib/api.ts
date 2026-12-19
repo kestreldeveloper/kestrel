@@ -1,0 +1,116 @@
+import { config } from '../config';
+import type { Fees } from './money';
+
+export type Product = {
+  id: string;
+  network: string;
+  region: string;
+  minUsdMicros: string;
+  maxUsdMicros: string;
+  feeBps: number;
+  feeFlatMicros: string;
+  applePay: boolean;
+  expiryMonths: number;
+};
+
+export type TopupSource = {
+  chainId: number;
+  name: string;
+  token: `0x${string}`;
+  symbol: string;
+  decimals: number;
+};
+
+export type Catalog = {
+  products: Product[];
+  kestrelFeeBps?: number;
+  payWith?: PayAsset[];
+  topupSources?: TopupSource[];
+};
+
+export type PayAsset = 'USDG' | 'ETH';
+
+export type ApiCall = { to: `0x${string}`; data: `0x${string}`; value: string };
+
+export type Topup = {
+  topupId: string;
+  originChainId: number;
+  token: `0x${string}`;
+  usdgMicros: string;
+  amountIn: string;
+  decimals: number;
+  relayRequestId: string;
+  batchHash: `0x${string}`;
+  calls: (ApiCall & { chainId: number })[];
+};
+
+export type Checkout = {
+  orderId: string;
+  status: string;
+  lockedUntil: string;
+  fees: Fees;
+  /** What actually leaves the wallet, in base units of the asset (USDG micros or wei). */
+  pay?: { asset: PayAsset; amount: string; decimals: number };
+  /** ETH/USD with 8 decimals, ETH checkouts only. */
+  ethUsdPrice8?: string;
+  relayRequestId: string;
+  batchHash: `0x${string}`;
+  calls: ApiCall[];
+};
+
+export type Health = { ok: boolean; chainId?: number; version?: string };
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly code?: string,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${config.apiUrl}${path}`, {
+      ...init,
+      headers: { accept: 'application/json', ...(init?.body ? { 'content-type': 'application/json' } : {}) },
+    });
+  } catch {
+    throw new ApiError(
+      'The Kestrel API cannot be reached. Check your connection and try again.',
+      0,
+      'OFFLINE',
+    );
+  }
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = (body as { error?: { code?: string; message?: string } } | null)?.error;
+    throw new ApiError(err?.message ?? `Request failed (${res.status}).`, res.status, err?.code);
+  }
+  return body as T;
+}
+
+export const api = {
+  health: () => request<Health>('/health'),
+  catalog: () => request<Catalog>('/v1/catalog'),
+  quote: (body: {
+    buyer: string;
+    productId: string;
+    amountUsd: string;
+    recipientEmail: string;
+    cardholderName?: string;
+    payWith?: PayAsset;
+  }) => request<Checkout>('/v1/checkout/quote', { method: 'POST', body: JSON.stringify(body) }),
+  checkout: (id: string) => request<Checkout>(`/v1/checkout/${encodeURIComponent(id)}`),
+  topupQuote: (body: { buyer: string; originChainId: number; amountUsd: string }) =>
+    request<Topup>('/v1/topup/quote', { method: 'POST', body: JSON.stringify(body) }),
+  topup: (id: string) => request<Topup>(`/v1/topup/${encodeURIComponent(id)}`),
+  submitted: (id: string, txHashes: string[]) =>
+    request<unknown>(`/v1/checkout/${encodeURIComponent(id)}/submitted`, {
+      method: 'POST',
+      body: JSON.stringify({ txHashes }),
+    }),
+};

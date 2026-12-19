@@ -1,0 +1,573 @@
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { decodeFunctionData, erc20Abi, type Hex, parseAbi } from 'viem';
+import { type DbOrTx, getDb } from '../../db/client';
+import {
+  auditLog,
+  builtOps,
+  cards,
+  ledgerEntries,
+  type OrderStatus,
+  orders,
+  providerEvents,
+  receipts,
+  refunds,
+} from '../../db/schema';
+import { AppError } from '../../lib/errors';
+import type { CheckoutOrder } from '../checkout/service';
+import { type Actor, assertTransition, TERMINAL } from './states';
+
+export type OrderRow = typeof orders.$inferSelect;
+export type BuiltOpRow = typeof builtOps.$inferSelect;
+export type CardRow = typeof cards.$inferSelect;
+
+/** The row changed under us (another worker moved it first). Not the same as an illegal move. */
+export class StaleOrder extends Error {
+  constructor(
+    public readonly orderId: string,
+    public readonly expected: OrderStatus,
+    public readonly actual: OrderStatus,
+  ) {
+    super(`Order ${orderId} is ${actual}, expected ${expected}`);
+    this.name = 'StaleOrder';
+  }
+}
+
+const ORDER_ID = /^ord_[0-9a-f]{32}$/;
+const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
+const lower = (s: string) => s.toLowerCase();
+
+const isUniqueViolation = (e: unknown): boolean => {
+  const err = e as { code?: string; cause?: { code?: string } };
+  return err?.code === '23505' || err?.cause?.code === '23505';
+};
+
+const depositoryAbi = parseAbi([
+  'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)',
+  'function depositNative(address depositor, bytes32 id)',
+]);
+
+/**
+ * Reads the depository, fee recipient and fee from the exact calls the buyer signs and checks them against the order.
+ * USDG: approve + depositErc20 + USDG fee transfer. ETH: depositNative with value + plain ETH fee transfer.
+ */
+export function payeesFromCalls(order: CheckoutOrder): {
+  depository: `0x${string}`;
+  feeRecipient: `0x${string}`;
+  feeAmount: bigint;
+} {
+  const bad = (why = 'Unexpected checkout batch.') => new AppError('VALIDATION', why);
+  const amountIn = BigInt(order.amountIn);
+  if (order.payWith === 'ETH') {
+    const [deposit, fee] = order.calls;
+    if (!deposit || !fee || order.calls.length !== 2) throw bad();
+    const d = decodeFunctionData({ abi: depositoryAbi, data: deposit.data as Hex });
+    if (d.functionName !== 'depositNative' || lower(d.args[0]) !== lower(order.buyer)) throw bad();
+    if (BigInt(deposit.value) !== amountIn) throw bad('Checkout batch does not match the order.');
+    if (fee.data !== '0x' || BigInt(fee.value) <= 0n) throw bad();
+    if (amountIn + BigInt(fee.value) !== BigInt(order.total))
+      throw bad('Checkout fee does not match the order.');
+    return {
+      depository: lower(deposit.to) as `0x${string}`,
+      feeRecipient: lower(fee.to) as `0x${string}`,
+      feeAmount: BigInt(fee.value),
+    };
+  }
+  const [approve, deposit, fee] = order.calls;
+  if (!approve || !deposit || !fee || order.calls.length !== 3) throw bad();
+  const a = decodeFunctionData({ abi: erc20Abi, data: approve.data as Hex });
+  const f = decodeFunctionData({ abi: erc20Abi, data: fee.data as Hex });
+  if (a.functionName !== 'approve' || f.functionName !== 'transfer') throw bad();
+  const [spender, approved] = a.args as readonly [`0x${string}`, bigint];
+  const [feeTo, feeAmount] = f.args as readonly [`0x${string}`, bigint];
+  if (lower(spender) !== lower(deposit.to) || approved !== amountIn)
+    throw bad('Checkout batch does not match the order.');
+  if (feeAmount !== BigInt(order.kestrelFeeMicros)) throw bad('Checkout fee does not match the order.');
+  return {
+    depository: lower(deposit.to) as `0x${string}`,
+    feeRecipient: lower(feeTo) as `0x${string}`,
+    feeAmount,
+  };
+}
+
+async function audit(
+  db: DbOrTx,
+  row: {
+    orderId: string | null;
+    actor: Actor;
+    action: string;
+    from?: OrderStatus | null;
+    to?: OrderStatus | null;
+    detail?: Record<string, unknown>;
+  },
+): Promise<void> {
+  await db.insert(auditLog).values({
+    orderId: row.orderId,
+    actor: row.actor,
+    action: row.action,
+    fromStatus: row.from ?? null,
+    toStatus: row.to ?? null,
+    detail: row.detail ?? {},
+  });
+}
+
+/**
+ * Stores a built checkout order and its built operation. Idempotent: the same order with the same batch hash returns
+ * the stored row; a second, different batch while one is open is refused (one open payment per order, enforced by
+ * the partial unique index `built_ops_one_open_per_order`).
+ */
+export async function recordBuiltOrder(order: CheckoutOrder, db: DbOrTx = getDb()): Promise<OrderRow> {
+  if (!ORDER_ID.test(order.orderId)) throw new AppError('VALIDATION', 'Bad order id.');
+  if (order.status !== 'built') throw new AppError('VALIDATION', 'Only a built order can be recorded.');
+  const payees = payeesFromCalls(order);
+  try {
+    return await db.transaction(async (tx) => {
+      const inserted = await tx
+        .insert(orders)
+        .values({
+          id: order.orderId,
+          status: 'built',
+          payerAddress: lower(order.buyer),
+          productId: order.productId,
+          amountMicros: BigInt(order.amountMicros),
+          providerFeeMicros: BigInt(order.providerFeeMicros),
+          relayFeeMicros: BigInt(order.relayFeeMicros),
+          kestrelFeeMicros: BigInt(order.kestrelFeeMicros),
+          payWith: order.payWith,
+          amountIn: BigInt(order.amountIn),
+          total: BigInt(order.total),
+          ethUsdPrice8: order.ethUsdPrice8 ? BigInt(order.ethUsdPrice8) : null,
+          totalMicros: BigInt(order.totalMicros),
+          maxTotalMicros: BigInt(order.maxTotalMicros),
+          originChain: 4663,
+          originAsset: order.payWith,
+          relayRequestId: lower(order.relayRequestId),
+          providerInvoiceId: order.invoiceId,
+          invoiceExpiresAt: new Date(order.invoiceExpiresAt),
+          lockedUntil: new Date(order.lockedUntil),
+          recipientEmailHash: order.recipientEmailHash,
+          createdAt: new Date(order.createdAt),
+        })
+        .onConflictDoNothing({ target: orders.id })
+        .returning();
+      const row = inserted[0];
+      if (!row) {
+        const [open] = await tx
+          .select()
+          .from(builtOps)
+          .where(and(eq(builtOps.orderId, order.orderId), eq(builtOps.open, true)));
+        const [existing] = await tx.select().from(orders).where(eq(orders.id, order.orderId));
+        if (existing && open && open.hash === order.batchHash) return existing;
+        throw new AppError('CONFLICT', 'This order already has a payment.');
+      }
+      await tx.insert(builtOps).values({
+        orderId: order.orderId,
+        hash: order.batchHash,
+        relayRequestId: lower(order.relayRequestId),
+        payWith: order.payWith,
+        amountIn: BigInt(order.amountIn),
+        depository: payees.depository,
+        feeRecipient: payees.feeRecipient,
+        feeAmount: payees.feeAmount,
+        calls: order.calls,
+      });
+      await audit(tx, {
+        orderId: order.orderId,
+        actor: 'api',
+        action: 'built',
+        to: 'built',
+        detail: { batchHash: order.batchHash, relayRequestId: lower(order.relayRequestId) },
+      });
+      return row;
+    });
+  } catch (e) {
+    if (isUniqueViolation(e)) throw new AppError('CONFLICT', 'This order already has a payment.');
+    throw e;
+  }
+}
+
+export async function getOrder(orderId: string, db: DbOrTx = getDb()): Promise<OrderRow | null> {
+  if (!ORDER_ID.test(orderId)) return null;
+  const [row] = await db.select().from(orders).where(eq(orders.id, orderId));
+  return row ?? null;
+}
+
+export async function getOpenBuiltOp(orderId: string, db: DbOrTx = getDb()): Promise<BuiltOpRow | null> {
+  const [row] = await db
+    .select()
+    .from(builtOps)
+    .where(and(eq(builtOps.orderId, orderId), eq(builtOps.open, true)));
+  return row ?? null;
+}
+
+export async function getOrderByInvoice(invoiceId: string, db: DbOrTx = getDb()): Promise<OrderRow | null> {
+  const [row] = await db.select().from(orders).where(eq(orders.providerInvoiceId, invoiceId));
+  return row ?? null;
+}
+
+export async function listByStatus(statuses: OrderStatus[], db: DbOrTx = getDb()): Promise<OrderRow[]> {
+  return db.select().from(orders).where(inArray(orders.status, statuses)).orderBy(asc(orders.createdAt));
+}
+
+const STAMP: Partial<Record<OrderStatus, keyof OrderRow>> = {
+  landed: 'landedAt',
+  bridged: 'bridgedAt',
+  paid: 'paidAt',
+  fulfilled: 'fulfilledAt',
+};
+
+export type TransitionOpts = {
+  actor: Actor;
+  reason?: string;
+  detail?: Record<string, unknown>;
+  /** Extra columns to set in the same update. */
+  patch?: Partial<Pick<OrderRow, 'txHash' | 'userOpHash' | 'issueAttempts'>>;
+  /** Runs inside the same transaction after the status moved (ledger rows, cards). */
+  also?: (tx: DbOrTx, row: OrderRow) => Promise<void>;
+};
+
+/**
+ * Moves an order from `from` to `to`. Illegal moves throw IllegalTransition before any I/O; a row that is no longer
+ * in `from` throws StaleOrder (optimistic check on status, version bumped on every move). Writes one audit row.
+ */
+export async function transition(
+  orderId: string,
+  from: OrderStatus,
+  to: OrderStatus,
+  opts: TransitionOpts,
+  db: DbOrTx = getDb(),
+): Promise<OrderRow> {
+  assertTransition(from, to, opts.actor);
+  return db.transaction(async (tx) => {
+    const now = new Date();
+    const set: Record<string, unknown> = {
+      ...opts.patch,
+      status: to,
+      version: sql`${orders.version} + 1`,
+      updatedAt: now,
+    };
+    const stamp = STAMP[to];
+    if (stamp) set[stamp] = now;
+    if (to === 'review') {
+      set.reviewReason = opts.reason ?? 'unspecified';
+      set.supportId = `sup_${orderId.slice(4, 16)}`;
+    }
+    const [row] = await tx
+      .update(orders)
+      .set(set)
+      .where(and(eq(orders.id, orderId), eq(orders.status, from)))
+      .returning();
+    if (!row) {
+      const [current] = await tx.select({ status: orders.status }).from(orders).where(eq(orders.id, orderId));
+      if (!current) throw new AppError('NOT_FOUND', 'Order not found.');
+      throw new StaleOrder(orderId, from, current.status);
+    }
+    if (TERMINAL.has(to))
+      await tx
+        .update(builtOps)
+        .set({ open: false })
+        .where(and(eq(builtOps.orderId, orderId), eq(builtOps.open, true)));
+    await audit(tx, {
+      orderId,
+      actor: opts.actor,
+      action: 'transition',
+      from,
+      to,
+      detail: { ...(opts.reason ? { reason: opts.reason } : {}), ...opts.detail },
+    });
+    if (opts.also) await opts.also(tx, row);
+    return row;
+  });
+}
+
+/**
+ * Records the buyer's transaction hashes for a built order: what POST /v1/checkout/:id/submitted calls.
+ * USDG orders send ONE hash (the batch or user operation bundle). ETH orders send TWO (deposit and fee: a
+ * wallet_sendCalls batch without atomic support, or two separate transactions), in any order.
+ * The same hashes again are a no-op; different ones are refused unless the previous ones reverted or were refused.
+ */
+export async function submitTx(
+  orderId: string,
+  txHashes: string | string[],
+  opts: { userOpHash?: string } = {},
+  db: DbOrTx = getDb(),
+): Promise<{ orderId: string; txHashes: string[]; duplicate: boolean }> {
+  const hashes = (Array.isArray(txHashes) ? txHashes : [txHashes]).map((h) => {
+    if (typeof h !== 'string' || !TX_HASH.test(h)) throw new AppError('VALIDATION', 'Bad transaction hash.');
+    return lower(h);
+  });
+  if (hashes.length === 0 || hashes.length > 2 || new Set(hashes).size !== hashes.length)
+    throw new AppError(
+      'VALIDATION',
+      'Send the payment transaction hash: one for a batch, or the deposit and fee hashes.',
+    );
+  if (opts.userOpHash !== undefined && !TX_HASH.test(opts.userOpHash))
+    throw new AppError('VALIDATION', 'Bad user operation hash.');
+  try {
+    return await db.transaction(async (tx) => {
+      const [order] = await tx.select().from(orders).where(eq(orders.id, orderId)).for('update');
+      if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+      // ETH: deposit and fee are always two transactions. USDG: one (atomic batch) or two (deposit, fee).
+      if (order.payWith === 'ETH' && hashes.length !== 2)
+        throw new AppError('VALIDATION', 'An ETH payment has two transactions.');
+      const [op] = await tx
+        .select()
+        .from(builtOps)
+        .where(and(eq(builtOps.orderId, orderId), eq(builtOps.open, true)));
+      const stored = [op?.txHash, op?.feeTxHash].filter((h): h is string => !!h);
+      if (stored.length === hashes.length && hashes.every((h) => stored.includes(h)))
+        return { orderId, txHashes: stored, duplicate: true };
+      if (order.status !== 'built' || !op)
+        throw new AppError('CONFLICT', 'This order is not waiting for a payment.');
+      if (op.txHash && op.txState !== 'reverted' && op.txState !== 'refused')
+        throw new AppError('CONFLICT', 'We are checking this payment. Do not pay again.');
+      const [first, second] = hashes as [string, string | undefined];
+      await tx
+        .update(builtOps)
+        .set({
+          txHash: first,
+          feeTxHash: second ?? null,
+          txState: 'submitted',
+          txReason: null,
+          submittedAt: new Date(),
+        })
+        .where(eq(builtOps.id, op.id));
+      await tx
+        .update(orders)
+        .set({
+          txHash: first,
+          userOpHash: opts.userOpHash ? lower(opts.userOpHash) : null,
+          updatedAt: new Date(),
+        })
+        .where(eq(orders.id, orderId));
+      await audit(tx, {
+        orderId,
+        actor: 'api',
+        action: 'submitted',
+        detail: { txHashes: hashes, replaced: stored },
+      });
+      return { orderId, txHashes: hashes, duplicate: false };
+    });
+  } catch (e) {
+    if (isUniqueViolation(e)) throw new AppError('CONFLICT', 'This transaction belongs to another order.');
+    throw e;
+  }
+}
+
+export async function setTxState(
+  opId: bigint,
+  state: BuiltOpRow['txState'],
+  reason: string | null,
+  db: DbOrTx = getDb(),
+): Promise<void> {
+  await db.update(builtOps).set({ txState: state, txReason: reason }).where(eq(builtOps.id, opId));
+}
+
+/** Claims one Provider issue call (at most `max` per order, all with idem key = order id). Null when spent. */
+export async function claimIssueAttempt(
+  orderId: string,
+  max: number,
+  db: DbOrTx = getDb(),
+): Promise<number | null> {
+  const [row] = await db
+    .update(orders)
+    .set({ issueAttempts: sql`${orders.issueAttempts} + 1`, updatedAt: new Date() })
+    .where(and(eq(orders.id, orderId), eq(orders.status, 'paid'), sql`${orders.issueAttempts} < ${max}`))
+    .returning({ attempts: orders.issueAttempts });
+  return row ? row.attempts : null;
+}
+
+/** Gives back a claimed attempt whose call never left this process (ProviderError outcome `not_sent`). */
+export async function releaseIssueAttempt(orderId: string, db: DbOrTx = getDb()): Promise<void> {
+  await db
+    .update(orders)
+    .set({ issueAttempts: sql`${orders.issueAttempts} - 1` })
+    .where(and(eq(orders.id, orderId), eq(orders.status, 'paid'), sql`${orders.issueAttempts} > 0`));
+}
+
+/** Double-entry pair in USD micros: `debitAccount` up, `creditAccount` down, same ref. Re-posting is a no-op. */
+export async function postLedger(
+  db: DbOrTx,
+  e: {
+    ref: string;
+    orderId: string;
+    orgId?: string | null;
+    debitAccount: string;
+    creditAccount: string;
+    usdMicros: bigint;
+    /** In the asset's own unit (USDG micros or wei). */
+    assetAmt: bigint;
+    asset: 'USDG' | 'ETH';
+    chain?: number;
+  },
+): Promise<void> {
+  const base = {
+    entryRef: e.ref,
+    orderId: e.orderId,
+    orgId: e.orgId ?? null,
+    assetAmt: e.assetAmt,
+    asset: e.asset,
+    chain: e.chain ?? 4663,
+  };
+  await db
+    .insert(ledgerEntries)
+    .values([
+      { ...base, account: e.debitAccount, debit: e.usdMicros, credit: 0n },
+      { ...base, account: e.creditAccount, debit: 0n, credit: e.usdMicros },
+    ])
+    .onConflictDoNothing();
+}
+
+/**
+ * Hook for the contracts lane: stores one `CheckoutReceipt(orderHash, relayRequestId, amountIn, fee)` event seen on
+ * Robinhood Chain, linked to the order with the same Relay request id. Idempotent on (tx hash, log index).
+ */
+export async function recordCheckoutReceipt(
+  r: {
+    orderHash: string;
+    relayRequestId: string;
+    amountIn: bigint;
+    fee: bigint;
+    txHash: string;
+    logIndex: number;
+    block: bigint;
+  },
+  db: DbOrTx = getDb(),
+): Promise<{ stored: boolean; orderId: string | null }> {
+  const [order] = await db
+    .select({ id: orders.id })
+    .from(orders)
+    .where(eq(orders.relayRequestId, lower(r.relayRequestId)));
+  const rows = await db
+    .insert(receipts)
+    .values({
+      orderHash: lower(r.orderHash),
+      orderId: order?.id ?? null,
+      relayRequestId: lower(r.relayRequestId),
+      amountIn: r.amountIn,
+      fee: r.fee,
+      txHash: lower(r.txHash),
+      logIndex: r.logIndex,
+      block: r.block,
+    })
+    .onConflictDoNothing()
+    .returning({ h: receipts.orderHash });
+  return { stored: rows.length > 0, orderId: order?.id ?? null };
+}
+
+export async function insertCard(
+  db: DbOrTx,
+  c: { orderId: string; providerCardId: string; productId: string; amountMicros: bigint },
+): Promise<void> {
+  await db.insert(cards).values(c).onConflictDoNothing();
+}
+
+export async function getCardByProviderId(
+  providerCardId: string,
+  db: DbOrTx = getDb(),
+): Promise<CardRow | null> {
+  const [row] = await db.select().from(cards).where(eq(cards.providerCardId, providerCardId));
+  return row ?? null;
+}
+
+export async function updateCardStatus(
+  providerCardId: string,
+  status: CardRow['status'],
+  last4: string | null,
+  db: DbOrTx = getDb(),
+): Promise<void> {
+  const now = new Date();
+  await db
+    .update(cards)
+    .set({
+      status,
+      ...(last4 && /^\d{4}$/.test(last4) ? { last4 } : {}),
+      ...(status === 'delivered' ? { deliveredAt: now } : {}),
+      updatedAt: now,
+    })
+    .where(eq(cards.providerCardId, providerCardId));
+}
+
+/** Stores a sanitized Provider event once (the event id is the key). True when it was new. */
+export async function storeProviderEvent(
+  e: {
+    eventId: string;
+    type: string;
+    cardId: string | null;
+    invoiceId: string | null;
+    hash: string;
+    at: number;
+    orderId: string | null;
+  },
+  db: DbOrTx = getDb(),
+): Promise<boolean> {
+  const rows = await db
+    .insert(providerEvents)
+    .values({
+      id: e.eventId,
+      event: e.type,
+      providerCardId: e.cardId,
+      providerInvoiceId: e.invoiceId,
+      payloadHash: e.hash,
+      orderId: e.orderId,
+      receivedAt: new Date(e.at),
+    })
+    .onConflictDoNothing()
+    .returning({ id: providerEvents.id });
+  return rows.length > 0;
+}
+
+export async function markEventProcessed(eventId: string, db: DbOrTx = getDb()): Promise<void> {
+  await db.update(providerEvents).set({ processedAt: new Date() }).where(eq(providerEvents.id, eventId));
+}
+
+/**
+ * Owner script only: records a USDG refund the owner already sent (by tx hash) and closes the review. Writes nothing
+ * on chain; the amount (USD micros = USDG micros) must equal the full amount paid or the deposit only.
+ */
+export async function recordOwnerRefund(
+  orderId: string,
+  r: { txHash: string; amount: bigint; reason: string },
+  db: DbOrTx = getDb(),
+): Promise<OrderRow> {
+  if (!TX_HASH.test(r.txHash)) throw new AppError('VALIDATION', 'Bad refund transaction hash.');
+  const order = await getOrder(orderId, db);
+  if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+  if (order.status !== 'review') throw new AppError('CONFLICT', `Order is ${order.status}, not review.`);
+  // Refunds are paid in USDG on Robinhood Chain (spec section 11), so they are compared in USD micros.
+  const full = order.totalMicros;
+  const depositOnly = order.totalMicros - order.kestrelFeeMicros;
+  if (r.amount !== full && r.amount !== depositOnly)
+    throw new AppError('VALIDATION', 'Refund amount must equal the full amount paid or the deposit only.');
+  return transition(
+    orderId,
+    'review',
+    'refunded',
+    {
+      actor: 'owner',
+      reason: r.reason,
+      detail: { refundTx: lower(r.txHash), amount: r.amount.toString() },
+      also: async (tx) => {
+        await tx.insert(refunds).values({
+          orderId,
+          asset: 'USDG',
+          amount: r.amount,
+          toAddress: order.payerAddress,
+          txHash: lower(r.txHash),
+          source: 'owner',
+          reason: r.reason,
+        });
+        await postLedger(tx, {
+          ref: `refund:${orderId}`,
+          orderId,
+          orgId: order.orgId,
+          debitAccount: 'buyer',
+          creditAccount: 'refunds_paid',
+          usdMicros: r.amount,
+          assetAmt: r.amount,
+          asset: 'USDG',
+        });
+      },
+    },
+    db,
+  );
+}

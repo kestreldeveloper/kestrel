@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Orders are stored in Postgres and settled by a worker: landed check on chain (one batched or deposit+fee transactions for USDG, both exact for ETH), Relay status, Provider payment, one guarded card issue, review state with a support id, ledger rows, owner refund script that prints an unsigned Safe transaction.
+- POST /v1/checkout/:id/submitted records the payment hashes; top-up status shows the Relay route; CORS allowlist for the site (WEB_ORIGINS).
+- Website: storefront, checkout with decode-before-sign, pay from another chain, order and status pages, contracts page.
 - Fraud checks before any order is built: country gate (sanctioned and blocked regions, unknown refused in production), OFAC SDN wallet screening (official source, Redis, committed snapshot as seed), daily velocity per wallet, email and IP.
 - OpenAPI at GET /v1/openapi.json (a test fails if a documented path is not served); TypeScript SDK in sdk/ with verifyOrder/verifyTopup (same decode code as the server); orders show the most the total may reach.
 - Pay with ETH (one native Relay deposit, Chainlink and Relay prices within 0.5%) and top up from Base, Arbitrum, Ethereum or BNB Chain; GET /v1/catalog, POST /v1/topup/quote; Relay /quote/v3 with an API key.
