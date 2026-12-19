@@ -41,6 +41,8 @@ export type CheckoutOrder = {
   relayFeeMicros: string;
   kestrelFeeMicros: string;
   totalMicros: string;
+  /** The most the total may reach: the Relay cap plus the Kestrel fee (shown before signing). */
+  maxTotalMicros: string;
   lockedUntil: number;
   batchHash: Hex;
   calls: { to: `0x${string}`; data: Hex; value: string }[];
@@ -175,6 +177,7 @@ export async function createCheckout(req: {
       relayFeeMicros: (inMicros > quote.wholesaleMicros ? inMicros - quote.wholesaleMicros : 0n).toString(),
       kestrelFeeMicros: fee.toString(),
       totalMicros: (inMicros + fee).toString(),
+      maxTotalMicros: (maxInMicros + fee).toString(),
       lockedUntil: Math.min(
         now + config.PRICE_LOCK_SEC * 1000,
         invoice.expiresAt.getTime() - config.MIN_INVOICE_LEFT_SEC * 1000,

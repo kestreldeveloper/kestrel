@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { config } from './config';
 import { type Env, jsonError, notFound, requestId } from './lib/http';
+import { apiDocs } from './modules/api/openapi';
 import { checkoutRoutes } from './modules/checkout/routes';
 import { providerWebhooks } from './modules/provider/webhooks';
 
@@ -13,5 +14,6 @@ export function createApp() {
   app.get('/health', (c) => c.json({ ok: true, chainId: config.CHAIN_ID, version: config.APP_VERSION }));
   providerWebhooks(app);
   checkoutRoutes(app);
+  apiDocs(app);
   return app;
 }

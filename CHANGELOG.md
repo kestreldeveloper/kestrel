@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- OpenAPI at GET /v1/openapi.json (a test fails if a documented path is not served); TypeScript SDK in sdk/ with verifyOrder/verifyTopup (same decode code as the server); orders show the most the total may reach.
 - Pay with ETH (one native Relay deposit, Chainlink and Relay prices within 0.5%) and top up from Base, Arbitrum, Ethereum or BNB Chain; GET /v1/catalog, POST /v1/topup/quote; Relay /quote/v3 with an API key.
 - Single-card checkout: Relay EXACT_OUTPUT quote from USDG to the card invoice, quote guard bound to the Relay order, decode before sign, 15-minute price lock, POST /v1/checkout/quote and GET /v1/checkout/:id.
 - Card Provider adapter: one Provider-agnostic interface (catalogue, quote, invoice, issue, status, resend, cancel),

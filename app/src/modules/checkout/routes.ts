@@ -40,6 +40,7 @@ function view(o: CheckoutOrder) {
       relayFeeMicros: o.relayFeeMicros,
       kestrelFeeMicros: o.kestrelFeeMicros,
       totalMicros: o.totalMicros,
+      maxTotalMicros: o.maxTotalMicros,
     },
     pay: { asset: o.payWith, amount: o.total, decimals: o.payWith === 'ETH' ? 18 : 6 },
     ...(o.ethUsdPrice8 ? { ethUsdPrice8: o.ethUsdPrice8 } : {}),
