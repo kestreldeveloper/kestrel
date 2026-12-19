@@ -1,0 +1,172 @@
+import { encodeFunctionData, erc20Abi, type Hex, keccak256, toHex } from 'viem';
+import { config } from '../../config';
+import { AppError } from '../../lib/errors';
+import { getRedis } from '../../lib/redis';
+import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
+import { getProvider, ProviderError } from '../provider';
+import { quoteInvoicePay } from '../relay/client';
+import { assertQuoteIsSafe, QuoteRefused } from './guard';
+
+// Single-card checkout (spec section 3, todo 03): Provider invoice -> Relay EXACT_OUTPUT quote -> guard -> one
+// batch the buyer signs (approve, deposit, Kestrel fee). Kestrel never holds the card price.
+
+/** Injectable for tests (fee Safe is set at deploy; checkout refuses while it is empty). */
+export const checkoutSettings = { feeSafe: () => config.FEE_SAFE_ADDRESS, now: () => Date.now() };
+
+export type CheckoutOrder = {
+  orderId: string;
+  status: 'built';
+  buyer: `0x${string}`;
+  productId: string;
+  amountMicros: string;
+  recipientEmailHash: string;
+  invoiceId: string;
+  invoiceExpiresAt: number;
+  relayRequestId: string;
+  amountIn: string;
+  providerFeeMicros: string;
+  relayFeeMicros: string;
+  kestrelFeeMicros: string;
+  totalMicros: string;
+  lockedUntil: number;
+  batchHash: Hex;
+  calls: { to: `0x${string}`; data: Hex; value: string }[];
+  createdAt: number;
+};
+
+const ORDER_TTL_SEC = 3 * 24 * 3600;
+const orderKey = (id: string) => `checkout:order:${id}`;
+const EMAIL_RE = /^[^\s@,]{1,64}@[^\s@,]+\.[^\s@,]{2,}$/;
+
+export const kestrelFee = (amountMicros: bigint, bps: number) =>
+  (amountMicros * BigInt(bps) + 9_999n) / 10_000n;
+
+export function batchHash(calls: Call[]): Hex {
+  return keccak256(toHex(JSON.stringify(calls.map((c) => [c.to.toLowerCase(), c.data, c.value.toString()]))));
+}
+
+export async function createCheckout(req: {
+  buyer: `0x${string}`;
+  productId: string;
+  amountMicros: bigint;
+  recipientEmail: string;
+  cardholderName?: string;
+}): Promise<CheckoutOrder> {
+  const feeSafe = checkoutSettings.feeSafe();
+  if (!feeSafe) throw new AppError('NO_CAPACITY', 'Checkout is not open yet.');
+  if (!EMAIL_RE.test(req.recipientEmail)) throw new AppError('VALIDATION', 'Recipient email is not valid.');
+  const provider = getProvider();
+  const orderId = `ord_${crypto.randomUUID().replaceAll('-', '')}`;
+  const now = checkoutSettings.now();
+  try {
+    const quote = await provider.quote(req.productId, req.amountMicros);
+    const invoice = await provider.createInvoice({
+      productId: req.productId,
+      amountMicros: req.amountMicros,
+      recipientEmail: req.recipientEmail,
+      cardholderName: req.cardholderName,
+      idemKey: orderId,
+    });
+    const leftMs = invoice.expiresAt.getTime() - now;
+    if (leftMs < config.MIN_INVOICE_LEFT_SEC * 1000)
+      throw new AppError('CONFLICT', 'The card invoice expires too soon. Please start again.');
+    const maxIn =
+      quote.wholesaleMicros +
+      config.RELAY_MAX_FEE_MICROS +
+      (quote.wholesaleMicros * BigInt(config.RELAY_MAX_FEE_BPS)) / 10_000n;
+    const relayQuote = await quoteInvoicePay({
+      user: req.buyer,
+      recipient: invoice.payAddress,
+      destChainId: invoice.payChain,
+      destCurrency: invoice.payToken,
+      outUnits: invoice.payAmount,
+    });
+    const checked = assertQuoteIsSafe(relayQuote, {
+      buyer: req.buyer,
+      originChainId: 4663,
+      usdg: config.USDG_ADDRESS,
+      recipient: invoice.payAddress,
+      destChainId: invoice.payChain,
+      destCurrency: invoice.payToken,
+      outUnits: invoice.payAmount,
+      maxInMicros: maxIn,
+      allowedTargets: config.RELAY_ALLOWED_TARGETS,
+    });
+    const fee = kestrelFee(req.amountMicros, config.KESTREL_FEE_BPS);
+    const calls: Call[] = [
+      {
+        to: config.USDG_ADDRESS as `0x${string}`,
+        data: encodeFunctionData({
+          abi: erc20Abi,
+          functionName: 'approve',
+          args: [checked.depository, checked.amountIn],
+        }),
+        value: 0n,
+      },
+      { to: checked.deposit.to, data: checked.deposit.data, value: 0n },
+      {
+        to: config.USDG_ADDRESS as `0x${string}`,
+        data: encodeFunctionData({
+          abi: erc20Abi,
+          functionName: 'transfer',
+          args: [feeSafe as `0x${string}`, fee],
+        }),
+        value: 0n,
+      },
+    ];
+    const total = checked.amountIn + fee;
+    // the server runs the same check the site runs before the prompt
+    decodeCheckoutBatch(
+      calls,
+      { buyer: req.buyer, usdg: config.USDG_ADDRESS, depositories: config.RELAY_ALLOWED_TARGETS, feeSafe },
+      total,
+    );
+    const order: CheckoutOrder = {
+      orderId,
+      status: 'built',
+      buyer: req.buyer,
+      productId: req.productId,
+      amountMicros: req.amountMicros.toString(),
+      recipientEmailHash: keccak256(toHex(req.recipientEmail.toLowerCase())),
+      invoiceId: invoice.invoiceId,
+      invoiceExpiresAt: invoice.expiresAt.getTime(),
+      relayRequestId: checked.requestId,
+      amountIn: checked.amountIn.toString(),
+      providerFeeMicros: quote.feeMicros.toString(),
+      relayFeeMicros: (checked.amountIn - quote.wholesaleMicros).toString(),
+      kestrelFeeMicros: fee.toString(),
+      totalMicros: total.toString(),
+      lockedUntil: Math.min(
+        now + config.PRICE_LOCK_SEC * 1000,
+        invoice.expiresAt.getTime() - config.MIN_INVOICE_LEFT_SEC * 1000,
+      ),
+      batchHash: batchHash(calls),
+      calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value.toString() })),
+      createdAt: now,
+    };
+    // recorded before it is returned; NX keeps one payment per order
+    if (!(await getRedis().set(orderKey(orderId), JSON.stringify(order), 'EX', ORDER_TTL_SEC, 'NX')))
+      throw new AppError('CONFLICT', 'This order already has a payment.');
+    return order;
+  } catch (error) {
+    if (error instanceof QuoteRefused || error instanceof DecodeRefused)
+      throw new AppError(
+        'UPSTREAM_UNAVAILABLE',
+        'The payment route did not pass our checks. Please try again.',
+      );
+    if (error instanceof ProviderError)
+      throw new AppError(
+        error.outcome === 'rejected' ? 'VALIDATION' : 'UPSTREAM_UNAVAILABLE',
+        error.outcome === 'rejected'
+          ? 'The card provider refused this card.'
+          : 'The card provider is unavailable.',
+      );
+    throw error;
+  }
+}
+
+export async function getCheckout(orderId: string): Promise<CheckoutOrder | null> {
+  if (!/^ord_[0-9a-f]{32}$/.test(orderId)) return null;
+  const raw = await getRedis().get(orderKey(orderId));
+  return raw ? (JSON.parse(raw) as CheckoutOrder) : null;
+}

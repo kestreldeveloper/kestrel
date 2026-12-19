@@ -1,0 +1,103 @@
+import { z } from 'zod';
+import { config } from '../../config';
+import { AppError } from '../../lib/errors';
+
+// Relay client (ported from the earlier card project), cut to Kestrel's use: an EXACT_OUTPUT quote that pays a
+// Provider invoice from the buyer's USDG on Robinhood Chain, and the request status. Public API, no key.
+
+const Currency = z.object({ amount: z.string().regex(/^\d+$/) }).passthrough();
+const Item = z.object({
+  data: z
+    .object({
+      to: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
+      data: z.string().regex(/^0x[0-9a-fA-F]*$/),
+      value: z.string().regex(/^\d+$/).default('0'),
+      chainId: z.number().int(),
+    })
+    .passthrough(),
+});
+const Step = z
+  .object({ id: z.string(), kind: z.string(), items: z.array(Item).min(1), requestId: z.string().optional() })
+  .passthrough();
+export const RelayQuoteResponse = z
+  .object({
+    steps: z.array(Step).min(1),
+    details: z
+      .object({ recipient: z.string().optional(), currencyIn: Currency, currencyOut: Currency })
+      .passthrough(),
+    protocol: z.unknown().optional(),
+  })
+  .passthrough();
+export type RelayQuote = z.infer<typeof RelayQuoteResponse>;
+
+/** Injectable for tests. */
+export const relayDeps = { fetch: (input: string, init?: RequestInit) => fetch(input, init) };
+
+/** Relay's protocol chain names (checked live 2026-12-19). */
+export const RELAY_CHAIN_NAMES: Record<number, string> = { 4663: 'robinhood', 56: 'bnb' };
+
+/** EXACT_OUTPUT: exactly `outUnits` of `destCurrency` on `destChainId` to `recipient`, paid from `user`'s USDG. */
+export async function quoteInvoicePay(p: {
+  user: string;
+  recipient: string;
+  destChainId: number;
+  destCurrency: string;
+  outUnits: bigint;
+}): Promise<RelayQuote> {
+  let res: Response;
+  try {
+    res = await relayDeps.fetch(`${config.RELAY_API_URL}/quote`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        user: p.user,
+        recipient: p.recipient,
+        refundTo: p.user,
+        originChainId: config.CHAIN_ID === 31337 ? 4663 : config.CHAIN_ID,
+        destinationChainId: p.destChainId,
+        originCurrency: config.USDG_ADDRESS,
+        destinationCurrency: p.destCurrency,
+        amount: p.outUnits.toString(),
+        tradeType: 'EXACT_OUTPUT',
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    throw new AppError('UPSTREAM_UNAVAILABLE', 'Relay is unreachable.');
+  }
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new AppError('UPSTREAM_UNAVAILABLE', `Relay quote failed (${res.status}).`);
+  const parsed = RelayQuoteResponse.safeParse(body);
+  if (!parsed.success) throw new AppError('UPSTREAM_UNAVAILABLE', 'Relay quote has an unexpected shape.');
+  return parsed.data;
+}
+
+/** The Relay request id of a quote (every step carries the same one), or null. */
+export function quoteRequestId(q: RelayQuote): string | null {
+  const ids = new Set(q.steps.map((s) => s.requestId).filter((x): x is string => typeof x === 'string'));
+  if (ids.size !== 1) return null;
+  const [id] = [...ids];
+  return id && /^0x[0-9a-fA-F]{64}$/.test(id) ? id.toLowerCase() : null;
+}
+
+export type RelayRequestState = 'waiting' | 'pending' | 'success' | 'refund' | 'failure' | 'unknown';
+
+/** GET /intents/status/v3. Any read failure is 'unknown' (the caller keeps polling). */
+export async function relayRequestStatus(requestId: string): Promise<RelayRequestState> {
+  try {
+    const res = await relayDeps.fetch(
+      `${config.RELAY_API_URL}/intents/status/v3?requestId=${encodeURIComponent(requestId)}`,
+      { method: 'GET', signal: AbortSignal.timeout(10_000) },
+    );
+    if (!res.ok) return 'unknown';
+    const status = String(((await res.json()) as { status?: unknown })?.status ?? '').toLowerCase();
+    if (status === 'success') return 'success';
+    if (status === 'refund' || status === 'refunded') return 'refund';
+    if (status === 'failure' || status === 'failed') return 'failure';
+    if (status === 'waiting') return 'waiting';
+    if (status === 'pending' || status === 'submitted' || status === 'delayed') return 'pending';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}

@@ -50,7 +50,7 @@ const envSchema = z.object({
   ALERT_WEBHOOK_URL: z.string().default(''),
 
   // Verified on chain 2026-12-19 (research/rhc-facts-2026-12-19.md).
-  USDG_ADDRESS: optionalAddress,
+  USDG_ADDRESS: address.default('0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168'),
   PERMIT2_ADDRESS: address.default('0x000000000022D473030F116dDEE9F6B43aC78BA3'),
   FEE_SAFE_ADDRESS: optionalAddress,
 
@@ -65,6 +65,28 @@ const envSchema = z.object({
   PROVIDER_API_KEY: z.string().default(''),
   PROVIDER_API_SECRET: z.string().default(''),
   PROVIDER_WEBHOOK_SECRET: z.string().default(''),
+
+  // Todo 03: checkout (spec section 3). Relay is public, no key.
+  RELAY_API_URL: z.string().url().default('https://api.relay.link'),
+  /** Relay contracts the buyer's batch may call on 4663 (depository seen in a live quote 2026-12-19), lower case. */
+  RELAY_ALLOWED_TARGETS: z
+    .string()
+    .default('0x4cd00e387622c35bddb9b4c962c136462338bc31')
+    .transform((v) =>
+      v
+        .split(',')
+        .map((x) => x.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  /** Kestrel fee in bps of the card face value (decide-first 8). */
+  KESTREL_FEE_BPS: z.coerce.number().int().min(0).max(1000).default(150),
+  /** Most Relay may add above the Provider's price: flat (USD micros) plus bps of it; a dearer quote is refused. */
+  RELAY_MAX_FEE_MICROS: z.coerce.bigint().nonnegative().default(2_000_000n),
+  RELAY_MAX_FEE_BPS: z.coerce.number().int().min(0).max(1000).default(100),
+  /** Price lock (spec: 15 min). */
+  PRICE_LOCK_SEC: z.coerce.number().int().min(60).max(3600).default(900),
+  /** Never build a payment with less than this left on the Provider invoice (spec: 10 min). */
+  MIN_INVOICE_LEFT_SEC: z.coerce.number().int().min(60).max(3600).default(600),
 
   TELEGRAM_BOT_TOKEN: z.string().default(''),
 });
