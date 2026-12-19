@@ -24,3 +24,4 @@ account-abstraction: eth-infinitism/account-abstraction v0.7.0, from the npm pac
 (`npm pack`, 2026-12-08). Only `samples/VerifyingPaymaster.sol` and the core/interfaces files it imports are kept (GPL-3.0,
 see lib/account-abstraction/LICENSE.md). Fork only: todo 20's ForkDeploy deploys it on the local anvil (chain 31337) as
 the verifying paymaster the fork's sponsor proxy signs for; nothing here is deployed to a real chain.
+- openzeppelin-contracts: contracts/mocks/docs removed (example contracts, never imported).

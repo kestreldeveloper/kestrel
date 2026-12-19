@@ -14,5 +14,20 @@ Status: scaffold. Modules land one todo at a time.
 ## Requirements
 Bun 1.4.5, Foundry 1.8.4, Postgres (kestrel_test) and Redis on localhost for the app tests.
 
+### Configuration
+All settings are environment variables read in `app/src/config.ts`. The card Provider runs as a mock until
+`PROVIDER_MODE=live`; live money calls stay refused until `PROVIDER_LIVE_WRITES=true`. Production refuses the mock and
+sandbox keys at boot.
+
+## API
+- `GET /health`: liveness and chain id.
+- `POST /v1/webhooks/provider`: signed card Provider events (HMAC-SHA256 of the raw body in `x-provider-signature`).
+
+## Checks
+```bash
+cd app && bun run typecheck && bunx biome check . && bun test src
+cd contracts && forge build && forge test
+```
+
 ## Deployments
 None yet.
