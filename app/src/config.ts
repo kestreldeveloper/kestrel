@@ -97,6 +97,33 @@ const envSchema = z.object({
   /** Relay API key: set, quotes use POST /quote/v3 (keyless /quote is throttled since 2026-12-11, retired 2027-02-23). */
   RELAY_API_KEY: z.string().default(''),
 
+  // Fraud checks (spec section 7). Country lists are ISO 3166 alpha-2, upper case.
+  /** The country database (DB-IP Lite, mmdb) the server provision installs. */
+  GEOIP_DB_PATH: z.string().min(1).default('/var/lib/kestrel-geoip/dbip-country-lite.mmdb'),
+  /** A database built longer ago than this is stale and the country check treats every request as unknown. */
+  GEOIP_MAX_AGE_DAYS: z.coerce.number().int().min(1).max(365).default(75),
+  GEOIP_WARN_DAYS: z.coerce.number().int().min(1).max(364).default(21),
+  /** An unknown country refuses a card. Unset: true in production, false elsewhere (spec: fail closed in production). */
+  CARD_GEO_FAIL_CLOSED: z
+    .enum(['', 'true', 'false'])
+    .default('')
+    .transform((v) => (v === '' ? null : v === 'true')),
+  /** Card orders refused here, on top of the OFAC comprehensively sanctioned set; the Provider's region list adds more. */
+  CARD_BLOCKED_COUNTRIES: z
+    .string()
+    .default('RU,BY')
+    .transform((v) =>
+      v
+        .split(',')
+        .map((x) => x.trim().toUpperCase())
+        .filter(Boolean),
+    ),
+  /** Velocity per buyer wallet, recipient email, and client IP, per rolling 24 h. */
+  VELOCITY_CARDS_PER_DAY: z.coerce.number().int().min(1).max(10_000).default(10),
+  VELOCITY_USD_PER_DAY: z.coerce.bigint().positive().default(2_000_000_000n),
+  /** The same recipient email may get at most this many cards a day (batch anomaly, spec section 7). */
+  VELOCITY_CARDS_PER_EMAIL_DAY: z.coerce.number().int().min(1).max(1000).default(3),
+
   TELEGRAM_BOT_TOKEN: z.string().default(''),
 });
 

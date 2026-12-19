@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
+import { clientIpFrom } from '../../lib/ratelimit';
+import { countryOf, peerOf } from '../fraud/geofence';
 import { getProvider } from '../provider';
 import { type CheckoutOrder, createCheckout, getCheckout } from './service';
 import { createTopup, getTopup, TOPUP_SOURCES } from './topup';
@@ -100,6 +102,8 @@ export function checkoutRoutes(app: Hono<Env>): void {
       recipientEmail: b.recipientEmail,
       cardholderName: b.cardholderName,
       payWith: b.payWith,
+      ip: clientIpFrom(c, peerOf(c)) || null,
+      country: countryOf(c),
     });
     return c.json(view(order), 201);
   });

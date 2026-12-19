@@ -194,7 +194,11 @@ describe('ETH checkout and top-up through the API (mock provider, stubbed Relay 
   const realRead = priceDeps.read;
   let usdSkewBps = 0n;
   beforeEach(async () => {
-    const keys = [...(await getRedis().keys('checkout:*')), ...(await getRedis().keys('provider:*'))];
+    const keys = [
+      ...(await getRedis().keys('checkout:*')),
+      ...(await getRedis().keys('provider:*')),
+      ...(await getRedis().keys('fraud:vel:*')),
+    ];
     if (keys.length) await getRedis().del(...keys);
     checkoutSettings.feeSafe = () => FEE_SAFE;
     usdSkewBps = 0n;

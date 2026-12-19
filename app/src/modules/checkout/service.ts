@@ -3,6 +3,7 @@ import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
+import { assessCheckout, recordVelocity } from '../fraud';
 import { getProvider, ProviderError } from '../provider';
 import { NATIVE, quoteInvoicePay } from '../relay/client';
 import { assertQuoteIsSafe, QuoteRefused } from './guard';
@@ -67,11 +68,21 @@ export async function createCheckout(req: {
   recipientEmail: string;
   cardholderName?: string;
   payWith?: 'USDG' | 'ETH';
+  /** Client IP and country from the request (null when unknown); the fraud checks run before anything is created. */
+  ip?: string | null;
+  country?: string | null;
 }): Promise<CheckoutOrder> {
   const payWith = req.payWith ?? 'USDG';
   const feeSafe = checkoutSettings.feeSafe();
   if (!feeSafe) throw new AppError('NO_CAPACITY', 'Checkout is not open yet.');
   if (!EMAIL_RE.test(req.recipientEmail)) throw new AppError('VALIDATION', 'Recipient email is not valid.');
+  const subject = await assessCheckout({
+    buyer: req.buyer,
+    recipientEmail: req.recipientEmail,
+    ip: req.ip ?? null,
+    country: req.country ?? null,
+    amountMicros: req.amountMicros,
+  });
   const provider = getProvider();
   const orderId = `ord_${crypto.randomUUID().replaceAll('-', '')}`;
   const now = checkoutSettings.now();
@@ -189,6 +200,7 @@ export async function createCheckout(req: {
     // recorded before it is returned; NX keeps one payment per order
     if (!(await getRedis().set(orderKey(orderId), JSON.stringify(order), 'EX', ORDER_TTL_SEC, 'NX')))
       throw new AppError('CONFLICT', 'This order already has a payment.');
+    await recordVelocity(subject, orderId, req.amountMicros);
     return order;
   } catch (error) {
     if (error instanceof QuoteRefused || error instanceof DecodeRefused)

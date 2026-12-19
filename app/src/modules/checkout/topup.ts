@@ -3,6 +3,7 @@ import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
+import { assessTopup } from '../fraud';
 import { quoteRelay } from '../relay/client';
 import { assertQuoteIsSafe, QuoteRefused } from './guard';
 import { batchHash } from './service';
@@ -58,6 +59,7 @@ export async function createTopup(req: {
   if (!src) throw new AppError('VALIDATION', 'That chain is not supported.');
   if (req.usdgMicros < MIN_MICROS || req.usdgMicros > MAX_MICROS)
     throw new AppError('VALIDATION', 'Top up between 5 and 5,000 USD.');
+  await assessTopup(req.buyer);
   const scale = 10n ** BigInt(src.decimals - 6);
   const capMicros =
     req.usdgMicros +

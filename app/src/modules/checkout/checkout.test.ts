@@ -209,7 +209,11 @@ describe('checkout service and routes (mock provider, stubbed Relay)', () => {
   let relayExtra = 40_000n;
   beforeEach(async () => {
     const redis = getRedis();
-    const keys = [...(await redis.keys('checkout:*')), ...(await redis.keys('provider:*'))];
+    const keys = [
+      ...(await redis.keys('checkout:*')),
+      ...(await redis.keys('provider:*')),
+      ...(await redis.keys('fraud:vel:*')),
+    ];
     if (keys.length) await redis.del(...keys);
     checkoutSettings.feeSafe = () => FEE_SAFE;
     relayExtra = 40_000n;
