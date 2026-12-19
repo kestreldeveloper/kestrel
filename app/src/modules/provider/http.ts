@@ -1,0 +1,136 @@
+import { config, secrets } from '../../config';
+import { getRedis } from '../../lib/redis';
+import { parseProviderJson, readLimited, record, sha256, signRequest } from './domain';
+import { ProviderError } from './types';
+
+// Signed HTTP client for the live Provider (ported from the earlier card project). Never reached in mock mode.
+
+/** Injectable for tests; production uses the global fetch. */
+export const httpSettings = {
+  fetch: (input: string, init: RequestInit) => fetch(input, init),
+  baseUrl: () => config.PROVIDER_BASE_URL,
+  apiKey: () => secrets.PROVIDER_API_KEY,
+  apiSecret: () => secrets.PROVIDER_API_SECRET,
+  liveWrites: () => config.PROVIDER_LIVE_WRITES,
+  ratePerMin: () => config.PROVIDER_RATE_PER_MIN,
+};
+
+const FORK_CHAIN_IDS: readonly number[] = [31337];
+const LOOPBACK = new Set(['127.0.0.1', 'localhost']);
+
+/** https only; plain http only to a loopback mock on a fork chain outside production. */
+export function baseAllowed(base: URL, env: { nodeEnv: string; chainId: number }): boolean {
+  if (base.protocol === 'https:') return true;
+  return (
+    base.protocol === 'http:' &&
+    LOOPBACK.has(base.hostname) &&
+    env.nodeEnv !== 'production' &&
+    FORK_CHAIN_IDS.includes(env.chainId)
+  );
+}
+
+/** Money-moving calls are refused before any I/O while live writes are off. */
+export function assertWritesAllowed(): void {
+  if (!httpSettings.liveWrites()) throw new ProviderError('not_sent', 'writes_off');
+}
+
+const rateScript = `
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 60000)
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+redis.call('ZADD', KEYS[1], now, ARGV[1])
+redis.call('PEXPIRE', KEYS[1], 61000)
+return 1`;
+
+async function errorCode(response: Response): Promise<string | undefined> {
+  try {
+    const code = record(record(JSON.parse(await readLimited(response, 16 * 1024))).error).code;
+    return typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Codes where an earlier request with this key may still complete: never rejected, never re-keyed. */
+const IN_FLIGHT_CODES = new Set(['DUPLICATE_REQUEST', 'PENDING_REVIEW']);
+
+export async function providerRequest(
+  method: 'GET' | 'POST',
+  path: string,
+  body = '',
+  idempotencyKey?: string,
+): Promise<unknown> {
+  const apiKey = httpSettings.apiKey();
+  const apiSecret = httpSettings.apiSecret();
+  if (!apiKey || !apiSecret) throw new ProviderError('not_sent', 'unavailable');
+  const redis = getRedis();
+  let url: string;
+  let timestamp = '';
+  let signature = '';
+  try {
+    const base = new URL(httpSettings.baseUrl());
+    if (!baseAllowed(base, { nodeEnv: config.NODE_ENV, chainId: config.CHAIN_ID }))
+      throw new ProviderError('not_sent', 'invalid_response');
+    const prefix = base.pathname.replace(/\/+$/, '');
+    url = `${base.origin}${prefix}${path}`;
+    const allowed = await redis.eval(
+      rateScript,
+      2,
+      'provider:budget',
+      'provider:cooldown',
+      crypto.randomUUID(),
+      String(httpSettings.ratePerMin()),
+    );
+    if (allowed !== 1) throw new ProviderError('not_sent', 'rate');
+    // a signature is never sent twice: an identical request in the same second waits for the next second
+    for (let attempt = 0; ; attempt++) {
+      timestamp = Math.floor(Date.now() / 1000).toString();
+      signature = signRequest(apiSecret, timestamp, method, `${prefix}${path}`, body);
+      if (await redis.set(`provider:signature:${sha256(signature)}`, '1', 'EX', 305, 'NX')) break;
+      if (attempt >= 2) throw new ProviderError('not_sent', 'rate');
+      await new Promise((r) => setTimeout(r, 1005 - (Date.now() % 1000)));
+    }
+  } catch (error) {
+    if (error instanceof ProviderError) throw error;
+    throw new ProviderError('not_sent');
+  }
+  try {
+    const response = await httpSettings.fetch(url, {
+      method,
+      body: method === 'POST' ? body : undefined,
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        'content-type': 'application/json',
+        'x-timestamp': timestamp,
+        'x-signature': signature,
+        ...(idempotencyKey ? { 'x-idempotency-key': idempotencyKey } : {}),
+      },
+      signal: AbortSignal.timeout(config.PROVIDER_TIMEOUT_MS),
+      redirect: 'error',
+    });
+    if (!response.ok) {
+      const code = await errorCode(response);
+      if (response.status === 429) {
+        await redis.set('provider:cooldown', '1', 'EX', 60).catch(() => {});
+        throw new ProviderError('unknown', 'rate', code);
+      }
+      if (code && IN_FLIGHT_CODES.has(code)) throw new ProviderError('unknown', 'unavailable', code);
+      const rejected = [400, 401, 403, 404, 409, 422].includes(response.status);
+      throw new ProviderError(
+        rejected ? 'rejected' : 'unknown',
+        response.status === 400 || response.status === 422 ? 'validation' : 'unavailable',
+        code,
+      );
+    }
+    const envelope = record(parseProviderJson(await readLimited(response)));
+    if (envelope.success !== true || !('data' in envelope))
+      throw new ProviderError('unknown', 'invalid_response');
+    return envelope.data;
+  } catch (error) {
+    if (error instanceof ProviderError) throw error;
+    // never include fetch causes, response text, request bytes or secrets in errors
+    throw new ProviderError('unknown');
+  }
+}

@@ -54,12 +54,29 @@ const envSchema = z.object({
   PERMIT2_ADDRESS: address.default('0x000000000022D473030F116dDEE9F6B43aC78BA3'),
   FEE_SAFE_ADDRESS: optionalAddress,
 
+  // Todo 02: card Provider (spec section 2). Mock until a Provider is chosen (BACKLOG C1).
+  PROVIDER_MODE: z.enum(['mock', 'live']).default('mock'),
+  /** Live only: money-moving calls (invoice, issue, cancel) are refused before any I/O while this is false. */
+  PROVIDER_LIVE_WRITES: boolean(false),
+  PROVIDER_BASE_URL: z.string().default(''),
+  PROVIDER_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60_000).default(15_000),
+  /** Provider calls per minute (shared Redis budget, under the Provider's own limit). */
+  PROVIDER_RATE_PER_MIN: z.coerce.number().int().min(1).max(600).default(24),
+  PROVIDER_API_KEY: z.string().default(''),
+  PROVIDER_API_SECRET: z.string().default(''),
+  PROVIDER_WEBHOOK_SECRET: z.string().default(''),
+
   TELEGRAM_BOT_TOKEN: z.string().default(''),
 });
 
 type Env = z.infer<typeof envSchema>;
 
-const SECRET_KEYS = ['TELEGRAM_BOT_TOKEN'] as const;
+const SECRET_KEYS = [
+  'PROVIDER_API_KEY',
+  'PROVIDER_API_SECRET',
+  'PROVIDER_WEBHOOK_SECRET',
+  'TELEGRAM_BOT_TOKEN',
+] as const;
 
 type SecretKey = (typeof SECRET_KEYS)[number];
 export type Secrets = Readonly<Pick<Env, SecretKey>>;
