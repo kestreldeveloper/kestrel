@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Contracts: KestrelCheckout (one Permit2 or USDG-permit signature pays the Relay deposit and the fee in one transaction, buyer is always the depositor, each order paid once) and ReceiptAnchor (hourly write-once roots). 76 tests plus 5 fork tests on live Robinhood Chain; Cancun opcodes proven on both chains.
 - Orders are stored in Postgres and settled by a worker: landed check on chain (one batched or deposit+fee transactions for USDG, both exact for ETH), Relay status, Provider payment, one guarded card issue, review state with a support id, ledger rows, owner refund script that prints an unsigned Safe transaction.
 - POST /v1/checkout/:id/submitted records the payment hashes; top-up status shows the Relay route; CORS allowlist for the site (WEB_ORIGINS).
 - Website: storefront, checkout with decode-before-sign, pay from another chain, order and status pages, contracts page.

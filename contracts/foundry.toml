@@ -12,7 +12,7 @@ libs = ["lib"]
 test = "test"
 script = "script"
 solc = "0.8.28"
-# Robinhood Chain (Arbitrum Orbit): cancun assumed; VERIFY with a TSTORE/MCOPY call on 4663 and 46630 before the first deploy (todo 4).
+# Robinhood Chain (Arbitrum Orbit): cancun PROVEN on 4663 and 46630 with a PUSH0/TSTORE/TLOAD/MCOPY eth_call (VERSIONS.md).
 evm_version = "cancun"
 optimizer = true
 optimizer_runs = 10_000
