@@ -1,0 +1,20 @@
+[Unit]
+Description=Kestrel launch day: re-check the spooled token address and run the launch steps once (root)
+After=network-online.target
+Wants=network-online.target
+# without the bot credential (install.sh makes it from /etc/kestrel/telegram.env) or the settings nothing runs
+ConditionPathExists=/etc/kestrel/token-listen.env
+ConditionPathExists=/etc/kestrel/token-ca.json
+
+[Service]
+Type=oneshot
+User=root
+Environment=TZ=UTC
+Environment=TL_SETTINGS=/etc/kestrel/token-ca.json
+Environment=TL_HOME=/var/lib/kestrel-token-ca
+Environment=TL_SPOOL=/var/lib/kestrel/token-listen/spool/request.json
+Environment=SECRETS_ENV=/etc/kestrel/token-listen.env
+# the pipeline takes the lock itself; a second start while one runs exits at once
+ExecStart=/usr/local/sbin/kestrel-token-ca run
+TimeoutStartSec=5h
+Nice=5

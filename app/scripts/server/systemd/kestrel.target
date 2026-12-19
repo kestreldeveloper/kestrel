@@ -1,0 +1,6 @@
+[Unit]
+Description=Kestrel app (API and worker); deploy.sh restarts its services one by one
+Wants=kestrel-api.service kestrel-worker.service
+
+[Install]
+WantedBy=multi-user.target

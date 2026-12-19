@@ -1,0 +1,36 @@
+[Unit]
+Description=Kestrel launch day: listen in the team group for the token address (unprivileged, read-only checks)
+After=network-online.target
+Wants=network-online.target
+# without the two-line Telegram credential or the settings the listener does not start (install.sh writes both)
+ConditionPathExists=/etc/kestrel/token-listen.env
+ConditionPathExists=/etc/kestrel/token-ca.json
+
+[Service]
+Type=simple
+User=kestrel-tokenbot
+Group=kestrel-tokenbot
+Environment=TZ=UTC
+Environment=TL_SETTINGS=/etc/kestrel/token-ca.json
+Environment=TL_HOME=/var/lib/kestrel-token-ca
+Environment=TL_SPOOL=/var/lib/kestrel/token-listen/spool/request.json
+Environment=TL_LISTEN_STATE=/var/lib/kestrel/token-listen/listen.json
+# only the bot token and the team chat id (a root-made two-line copy), never the other secrets
+LoadCredential=tg.env:/etc/kestrel/token-listen.env
+ExecStart=/usr/bin/python3 -I /usr/local/lib/kestrel/token_ca.py listen
+Restart=on-failure
+RestartSec=10
+# exit 78 = refused configuration (incomplete settings or credential): stay stopped instead of a restart loop
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/kestrel/token-listen
+MemoryMax=200M
+TasksMax=50
+CPUWeight=20
+
+[Install]
+WantedBy=multi-user.target

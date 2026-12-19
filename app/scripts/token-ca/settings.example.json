@@ -1,0 +1,28 @@
+{
+  "_about": "Launch-day token address bot settings. Installed root-owned (0644, no secrets) at /etc/kestrel/token-ca.json. Kestrel deploys no token: the team launches one on a launchpad and an admin sends its address with /token. symbol stays null until the team names the token (check-settings and the listener refuse until it is set). decimals and totalSupply stay null: they are then read on chain at /token time (decimals 6 to 18, supply above 0); set them only if the team knows them before launch, and then they must match exactly. ownAddresses: USDG, Permit2 and the ETH/USD feed (the app's defaults); add the fee Safe once it exists. apiEnv stays null: the app reads no token key. sync.script and sync.state stay null until the public repo exists.",
+  "chainId": 4663,
+  "chainName": "Robinhood Chain",
+  "rpcUrl": "https://rpc.mainnet.chain.robinhood.com",
+  "symbol": null,
+  "decimals": null,
+  "totalSupply": null,
+  "explorerAddressUrl": "https://robinhoodchain.blockscout.com/address/",
+  "ownAddresses": [
+    "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168",
+    "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+    "0x78F3556b67E17Df817D51Ef5a990cDaF09E8d3A9"
+  ],
+  "repoDir": "/opt/kestrel/repo",
+  "releaseUser": "kestrel",
+  "releaseHomeDir": "/var/lib/kestrel-release/state",
+  "releaseArmedFlag": "/etc/kestrel-release/ALLOW_REAL_RELEASE",
+  "roadmapUrl": null,
+  "teamTz": "Europe/Moscow",
+  "ownerTz": "America/New_York",
+  "allowFile": "/etc/kestrel-release/ALLOW_REAL_RELEASE",
+  "signingKey": null,
+  "workDir": "/var/lib/kestrel-build/token-ca-work",
+  "siteUrl": null,
+  "sync": { "script": null, "state": null, "envFile": null },
+  "apiEnv": null
+}

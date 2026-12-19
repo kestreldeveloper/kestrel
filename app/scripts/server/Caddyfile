@@ -1,0 +1,45 @@
+# Kestrel API site for Caddy (a template: provision.sh replaces __API_HOST__ with api.<domain> and installs it as
+# /etc/caddy/kestrel-api.caddy, STAGED: not imported, so Caddy asks for no certificate before DNS points here).
+# After the A record api.<domain> -> this server exists and resolves:
+#   bash /usr/local/lib/kestrel/provision.sh --enable-caddy
+# which validates a copy of /etc/caddy/Caddyfile with "import /etc/caddy/kestrel-api.caddy" added, installs it and
+# reloads Caddy (the original comes back when the reload fails).
+__API_HOST__ {
+	encode zstd gzip
+	# The API trusts X-Forwarded-For only from this proxy (TRUST_PROXY=true). With no trusted_proxies Caddy REPLACES a
+	# client-sent X-Forwarded-For with the address it saw, so never touch that header here. DNS only, no CDN in front:
+	# a CDN client-address header is the client's own, so drop them.
+	# Wind-down switch (docs: runbook shutdown): while /etc/kestrel/ORDERS_CLOSED exists, NEW quotes are refused here
+	# (checked per request, no reload). Everything else stays open: order status, the submitted-payment call, the
+	# Provider webhook, so open orders still settle.
+	@orders_closed {
+		method POST
+		path /v1/checkout/quote /v1/topup/quote
+		file {
+			root /etc/kestrel
+			try_files /ORDERS_CLOSED
+		}
+	}
+	header @orders_closed Content-Type application/json
+	respond @orders_closed `{"error":{"code":"CLOSED","message":"Kestrel is closed to new orders. Open orders still complete."}}` 503
+	reverse_proxy 127.0.0.1:8080 {
+		header_up -CF-Connecting-IP
+		header_up -True-Client-IP
+		header_up -CF-IPCountry
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+	request_body {
+		max_size 2MB
+	}
+	log {
+		output file /var/log/caddy/kestrel-api.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+	}
+}

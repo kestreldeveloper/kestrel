@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Root-owned; root only (no sudo rule: the path unit runs it as root, and so does an admin by hand).
+#   kestrel-token-ca run [--dry-push]     the listener's spooled request: re-checked here, then the launch steps
+#                                         (started by kestrel-token-ca.path when the spool file appears)
+#   kestrel-token-ca resume [--dry-push]  continue after a failed step (finished steps are not repeated)
+#   kestrel-token-ca status               what was accepted, which steps are done
+#   kestrel-token-ca reset                forget the accepted address (the old state is archived)
+# The pipeline is /usr/local/lib/kestrel/token_ca.py (root-owned); settings /etc/kestrel/token-ca.json.
+# The bot token is read by the pipeline from /etc/kestrel/token-listen.env (install.sh makes it from
+# /etc/kestrel/telegram.env) and never printed.
+set -u
+LIB=/usr/local/lib/kestrel
+# a test sandbox may point at its own copy, never under sudo
+if [[ -z "${SUDO_UID:-}" && -n "${KESTREL_TOKEN_CA_LIB:-}" ]]; then LIB="$KESTREL_TOKEN_CA_LIB"; fi
+die() { echo "kestrel-token-ca: $*" >&2; exit 1; }
+U="usage: kestrel-token-ca run [--dry-push] | resume [--dry-push] | status | reset"
+[[ $# == 1 || ( $# == 2 && "${2:-}" == --dry-push && ( "$1" == run || "$1" == resume ) ) ]] || die "$U"
+case "$1" in run|resume|status|reset) ;; *) die "$U" ;; esac
+if [[ "$1" != status && "$(id -u)" != 0 && ( -n "${SUDO_UID:-}" || "${TL_ALLOW_NONROOT:-}" != 1 ) ]]; then
+  die "must run as root"
+fi
+TL_PY="$LIB/token_ca.py"
+[[ -r "$TL_PY" ]] || die "no $TL_PY"
+exec python3 -I "$TL_PY" "$@"

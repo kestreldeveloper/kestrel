@@ -1,0 +1,9 @@
+[Unit]
+Description=Kestrel launch day: start the token launch steps when the listener spools a checked address
+
+[Path]
+PathExists=/var/lib/kestrel/token-listen/spool/request.json
+Unit=kestrel-token-ca.service
+
+[Install]
+WantedBy=paths.target

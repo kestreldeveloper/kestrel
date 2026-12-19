@@ -1,0 +1,37 @@
+[Unit]
+Description=Kestrel worker (Bun, src/bin/worker.ts, ROLE=worker: order jobs, Provider events, sweeps)
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target
+PartOf=kestrel.target
+# deploy.sh enables it only for a release that has the worker entry point
+ConditionPathExists=/opt/kestrel/current/app/src/bin/worker.ts
+
+[Service]
+Type=simple
+User=kestrel-worker
+Group=kestrel-worker
+WorkingDirectory=/opt/kestrel/current/app
+EnvironmentFile=/etc/kestrel/db.env
+EnvironmentFile=/etc/kestrel/api.env
+EnvironmentFile=/etc/kestrel/worker.env
+EnvironmentFile=-/etc/kestrel/rehearsal.env
+EnvironmentFile=/opt/kestrel/current/release.env
+Environment=ROLE=worker TZ=UTC HOME=/tmp BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+ExecStart=/opt/kestrel/bin/bun src/bin/worker.ts
+# always: a worker that stops for any reason comes back; deploy.sh --check fails while it is not active
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+MemoryMax=1G
+TasksMax=200
+
+[Install]
+WantedBy=kestrel.target

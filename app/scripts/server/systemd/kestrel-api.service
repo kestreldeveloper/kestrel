@@ -1,0 +1,35 @@
+[Unit]
+Description=Kestrel API (Bun, src/bin/server.ts, ROLE=api, 127.0.0.1:8080 behind Caddy)
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target
+PartOf=kestrel.target
+
+[Service]
+Type=simple
+User=kestrel-api
+Group=kestrel-api
+WorkingDirectory=/opt/kestrel/current/app
+# A later file wins. rehearsal.env exists only in the rehearsal state; release.env (APP_VERSION=<sha>) is written by
+# deploy.sh for each release.
+EnvironmentFile=/etc/kestrel/db.env
+EnvironmentFile=/etc/kestrel/api.env
+EnvironmentFile=-/etc/kestrel/rehearsal.env
+EnvironmentFile=/opt/kestrel/current/release.env
+Environment=ROLE=api TZ=UTC HOME=/tmp BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+ExecStart=/opt/kestrel/bin/bun src/bin/server.ts
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+MemoryMax=1G
+TasksMax=200
+
+[Install]
+WantedBy=kestrel.target
