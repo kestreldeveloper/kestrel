@@ -7,6 +7,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ISignatureTransfer} from "permit2/src/interfaces/ISignatureTransfer.sol";
 import {KestrelCheckout} from "../src/KestrelCheckout.sol";
 import {ReceiptAnchor} from "../src/ReceiptAnchor.sol";
+import {ChainBlock} from "./ChainBlock.sol";
 
 /// @dev The Safe 1.4.1 views the deploy checks read.
 interface ISafeView {
@@ -25,7 +26,9 @@ interface ISafeView {
 /// Dry run: forge script script/Deploy.s.sol --rpc-url robinhood   (add --broadcast only with the owner's go)
 /// With --broadcast it writes the deployment record that VerifyDeploy reads and the README is generated from:
 /// app/deployments/<chainid>.json (or KESTREL_DEPLOYMENT_FILE), shape of test/fixtures/deployment.example.json.
-/// `block` is the block the run was simulated on (the transactions land at or after it). FIRST_HOUR comes from the
+/// `block` is the block the run was simulated on (the transactions land at or after it), in the chain's own numbering
+/// (ChainBlock.current(): ArbSys.arbBlockNumber() on 4663 and 46630, where `block.number` is the parent chain's), so
+/// VerifyDeploy can replay eth_getLogs from it and the README shows the block the explorer shows. FIRST_HOUR comes from the
 /// simulation too: if the transactions land in the next hour, VerifyDeploy fails on "first hour" and the record must
 /// be corrected from the chain before it is committed.
 ///
@@ -121,7 +124,7 @@ contract Deploy is Script {
         vm.serializeAddress(o, "depository", c.depository);
         vm.serializeAddress(o, "anchorer", c.anchorer);
         vm.serializeUint(o, "firstHour", anchor.FIRST_HOUR());
-        string memory json = vm.serializeUint(o, "block", block.number);
+        string memory json = vm.serializeUint(o, "block", ChainBlock.current());
         vm.writeJson(json, path);
     }
 

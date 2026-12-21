@@ -6,7 +6,8 @@
 
 The records have the shape written by contracts/script/Deploy.s.sol on --broadcast and read by VerifyDeploy.s.sol
 (contracts/test/fixtures/deployment.example.json):
-{chainId, checkout, anchor, owner, feeSafe, usdg, permit2, depository, anchorer, firstHour, block}.
+{chainId, checkout, anchor, owner, feeSafe, usdg, permit2, depository, anchorer, firstHour, block}. `block` is the
+chain's own block number (ArbSys.arbBlockNumber() on Robinhood Chain, the one the explorer shows), so it is printed as is.
 
 The section is the text between the `## Deployments` heading and the next heading (or the end of the file). Only chain
 files count (<chainId>.json, or mainnet.json / testnet.json); `*-fork.json` and anvil (31337) records are local and never

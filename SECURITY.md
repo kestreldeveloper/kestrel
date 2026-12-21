@@ -84,8 +84,13 @@ from the replay, or a depository allowlisted beyond the one the record pins. The
 creation (L-7 residual): the first `OwnershipTransferred` log of each contract in the replayed range must be its
 constructor's (previous owner zero), and the checkout's first `DepositoryUpdated` log must come from that same
 creation transaction, so a record pointing at a later re-emit of the pinned depository fails. The replay is only as
-complete as the logs the RPC returns. Regressions: `contracts/test/poc/L7VerifyDeployRegression.t.sol` (including the
-late-record-block case) and `contracts/test/VerifyDeploy.t.sol`. Every external function of `KestrelCheckout`, `ReceiptAnchor`
+complete as the logs the RPC returns. Block numbers (fork run finding F1): on Robinhood Chain the EVM's `block.number`
+is the parent chain's block number, while eth_getLogs counts the chain's own blocks, so the record's block, the
+replay's upper bound and the "future" check all use `ArbSys(0x64).arbBlockNumber()` on 4663 and 46630
+(`contracts/script/ChainBlock.sol`; `block.number` on a local chain), and a record whose block is at or below the parent
+chain's number fails by name before any log is read. Regressions: `contracts/test/poc/L7VerifyDeployRegression.t.sol`
+(including the late-record-block case), `contracts/test/poc/F1L2BlockRegression.t.sol` and
+`contracts/test/VerifyDeploy.t.sol`. Every external function of `KestrelCheckout`, `ReceiptAnchor`
 and `IRelayDepository` carries NatSpec.
 
 ### ReceiptAnchor
@@ -264,7 +269,11 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   order with no claimed deposit, one already refunded, and one whose Provider invoice is paid or unreadable; the
   amount is at most what the claims prove (the fee only with a claimed fee). They also refuse while the Relay route is
   not final (pending, waiting or unreadable), and after Relay refunded the deposit itself, so the buyer is never paid
-  back twice (audit MON-L2): an owner refund needs Relay's status `success` or `failure`. Marking a late delivery or a
+  back twice (audit MON-L2): an owner refund needs Relay's status `success` or `failure`. `recordOwnerRefund` also
+  reads the refund transaction on chain before recording it: a successful transaction whose logs hold exactly one USDG
+  Transfer from the fee Safe (`FEE_SAFE_ADDRESS`) to the order's payer for exactly the recorded amount, mined after the
+  order's claimed deposit, and not a transaction any order claimed as a payment; a hash cannot be recorded twice
+  (unique index). Refunds are USDG only, so an ETH transfer is not accepted as a refund. Marking a late delivery or a
   Relay refund also needs a claimed deposit.
 - **Owner attach.** A payment the worker could not tie to an order (an ETH fee nobody reported: the order goes to
   review as `deposit_without_fee`) is attached with

@@ -13,6 +13,7 @@ import {VerifyDeploy} from "../script/VerifyDeploy.s.sol";
 import {Permit2Signer} from "./utils/CheckoutBase.sol";
 import {SafeKit} from "./utils/SafeKit.sol";
 import {LogFedVerifyDeploy} from "./utils/LogFedVerifyDeploy.sol";
+import {ChainBlock} from "../script/ChainBlock.sol";
 
 /// @dev Runs against real Robinhood Chain 4663 state, forked at the latest block (the public RPC keeps only about
 /// ten minutes of state, so never pin an old block). Set ROBINHOOD_RPC_URL to run; skipped otherwise.
@@ -205,7 +206,7 @@ contract ForkTest is Permit2Signer, SafeKit {
             depository: RELAY_DEPOSITORY,
             anchorer: address(0),
             firstHour: anchor.FIRST_HOUR(),
-            deployBlock: block.number
+            deployBlock: ChainBlock.current()
         });
         assertFalse(v.check(d));
         // A module enabled on the owner Safe after deploy is caught on the next verification.

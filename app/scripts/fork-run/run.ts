@@ -32,7 +32,6 @@ import {
   DEPOSITORY,
   erc20,
   Fork,
-  finding,
   forgeScript,
   log,
   MULTICALL3,
@@ -93,29 +92,14 @@ async function roomInHour(): Promise<void> {
 }
 
 /**
- * VerifyDeploy against the fork. `l2` runs the same checks through test/fork/ForkRunVerify.s.sol, which first sets
- * block.number to the chain's own block number (see the finding on block numbers); `plain` runs the script as is.
+ * VerifyDeploy.s.sol as is against the fork (the same script and command as README Deploy step 4). Its block numbers
+ * come from ArbSys on 4663 (ChainBlock.current()), the numbering eth_getLogs uses, so no wrapper is needed.
  */
-async function verify(
-  area: string,
-  what: string,
-  record: string,
-  expected: string,
-  mode: 'l2' | 'plain' = 'l2',
-) {
-  const l2 = (await fork.pub.getBlockNumber({ cacheTime: 0 })).toString();
-  const r =
-    mode === 'plain'
-      ? forgeScript(fork, 'script/VerifyDeploy.s.sol', { KESTREL_DEPLOYMENT_FILE: record }, null)
-      : forgeScript(
-          fork,
-          'test/fork/ForkRunVerify.s.sol',
-          { KESTREL_DEPLOYMENT_FILE: record, KESTREL_L2_BLOCK: l2 },
-          null,
-          'runL2()',
-        );
-  const v = verdict(r);
-  check(area, `${what}${mode === 'plain' ? ' (VerifyDeploy.s.sol as is)' : ''}`, expected, v);
+async function verify(area: string, what: string, record: string, expected: string) {
+  const v = verdict(
+    forgeScript(fork, 'script/VerifyDeploy.s.sol', { KESTREL_DEPLOYMENT_FILE: record }, null),
+  );
+  check(area, what, expected, v);
   return v;
 }
 
@@ -196,28 +180,38 @@ async function phaseDeploy() {
   const rec = JSON.parse(readFileSync(join(CONTRACTS, RECORD), 'utf8'));
   meta.checkout = rec.checkout;
   meta.anchor = rec.anchor;
-  meta.deployBlock = String(rec.block);
   const hashes = broadcastHashes('Deploy.s.sol', 4663);
   const created = (await fork.pub.getTransactionReceipt({ hash: hashes[0]! })).blockNumber;
+  // the EVM's block.number on 4663 is the parent chain's (Multicall3.getBlockNumber reads it)
+  const parent = await fork.pub.readContract({
+    address: MULTICALL3,
+    abi: parseAbi(['function getBlockNumber() view returns (uint256)']),
+    functionName: 'getBlockNumber',
+  });
   meta.recordBlockWritten = String(rec.block);
-  meta.deployBlock = created.toString();
+  meta.deployBlock = String(rec.block);
   meta.checkoutCreatedInBlock = created.toString();
-  const plain = await verify(
+  meta.parentBlockAtCheck = parent.toString();
+  // F1 (fixed): the record carries the chain's own block (ArbSys.arbBlockNumber), at or before the creation receipt's
+  // block and nowhere near the parent chain's number
+  const own = BigInt(rec.block);
+  check(
     'deploy',
-    'VerifyDeploy on the record Deploy.s.sol wrote (known finding: parent-chain block number)',
-    RECORD,
-    'VerifyFailed: checkout creation not in the replayed range (record block after deploy)',
-    'plain',
+    "record block is the chain's own block (eth_getLogs numbering): at or before creation, within 1000 blocks",
+    'yes',
+    own <= created && created - own <= 1000n && own > parent
+      ? 'yes'
+      : `no (record ${own}, created ${created}, parent ${parent})`,
   );
-  finding(
-    `Deploy.s.sol writes block.number (${rec.block}) as the record's block, but on 4663 the EVM's block.number is the parent chain's block number; the checkout was created in Robinhood Chain block ${created}. VerifyDeploy.s.sol as is then fails on 4663 (${plain}): its log replay and its "deploy block in the future" check use the same parent-chain number against eth_getLogs, which counts Robinhood Chain blocks. Read on the live chain with an eth_call: Multicall3.getBlockNumber() is about 26.7M while eth_blockNumber is about 143.3M. Fix to decide: use ArbSys(0x64).arbBlockNumber() for the record and the replay on 4663 and 46630. The run continues with the same checks through test/fork/ForkRunVerify.s.sol and a copy of the record carrying block ${created}.`,
-  );
-  writeFileSync(join(CONTRACTS, RECORD), JSON.stringify({ ...rec, block: Number(created) }, null, 2));
+  await verify('deploy', 'VerifyDeploy.s.sol on the record Deploy.s.sol wrote', RECORD, 'VerifyDeploy: OK');
+  // the old mistake is refused by name: the same record carrying the parent chain's block number
+  const parentRecord = RECORD.replace(/\.json$/, '-parent-block.json');
+  writeFileSync(join(CONTRACTS, parentRecord), JSON.stringify({ ...rec, block: Number(parent) }, null, 2));
   await verify(
     'deploy',
-    'VerifyDeploy on the record, block = the creation block',
-    RECORD,
-    'VerifyDeploy: OK',
+    "VerifyDeploy on the record with the parent chain's block.number as its block (the pre-fix record)",
+    parentRecord,
+    'VerifyFailed: record block is a parent-chain block number',
   );
 
   // a second deployment with the deployer as interim owner: VerifyDeploy passes PENDING, then the Safe accepts
@@ -1059,18 +1053,35 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
       USDG,
       encodeFunctionData({ abi: erc20, functionName: 'transfer', args: [a.buyerRefund.address, amount] }),
     );
-    let ownerRow: string;
-    try {
-      ownerRow = (
-        await recordOwnerRefund(failed.o.orderId, {
-          txHash: ownerTx.hash,
-          amount,
-          reason: 'fork run: Relay failure',
-        })
-      ).status;
-    } catch (e) {
-      ownerRow = `refused: ${(e as Error).message}`;
-    }
+    const record = async (txHash: string, amt: bigint) => {
+      try {
+        return (
+          await recordOwnerRefund(failed.o.orderId, {
+            txHash,
+            amount: amt,
+            reason: 'fork run: Relay failure',
+          })
+        ).status;
+      } catch (e) {
+        return `refused: ${(e as Error).message}`;
+      }
+    };
+    // the refund transaction is read on chain before it is recorded
+    const refusedAs = (v: string, why: string) =>
+      v.startsWith('refused:') && v.includes(why) ? 'refused' : v;
+    check(
+      area,
+      "owner refund refused: the order's own payment transaction given as the refund",
+      'refused',
+      refusedAs(await record(failed.hash, amount), 'payment on record'),
+    );
+    check(
+      area,
+      'owner refund refused: the fee Safe transfer recorded as the deposit only (amount differs)',
+      'refused',
+      refusedAs(await record(ownerTx.hash, failed.depositAmount), 'no USDG transfer of exactly'),
+    );
+    const ownerRow = await record(ownerTx.hash, amount);
     check(area, 'owner refund (deposit + fee) recorded', 'refunded', ownerRow);
     conclude([ownerTx.hash], `owner refund: recordOwnerRefund -> ${ownerRow}`);
   }

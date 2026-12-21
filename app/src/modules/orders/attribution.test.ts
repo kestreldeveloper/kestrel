@@ -27,7 +27,7 @@ import { batchHash, type CheckoutOrder } from '../checkout/service';
 import { BSC_USDT, mockControl, mockProvider } from '../provider/mock';
 import { type RelayQuote, RelayQuoteResponse } from '../relay/client';
 import { reconcileDeps, runReconcile } from '../settlement/reconcile';
-import { advanceOrder as advanceOnce, orderDeps } from './advance';
+import { advanceOrder as advanceOnce, orderDeps, orderSettings } from './advance';
 import * as owner from './owner';
 import * as refund from './refund';
 import * as repo from './repository';
@@ -405,12 +405,24 @@ describe('r1b-money-03: refunds and owner exits need proven money', () => {
     const plan = (refund.refundPlan as any)(row, planOpts, evidence);
     expect(BigInt(plan.amountMicros)).toBe(AMOUNT_IN + FEE);
     expect(plan.depositTx).toBeTruthy();
-    const done = await repo.recordOwnerRefund(o.order.orderId, {
-      txHash: hash32('owner-refund-3'),
-      amount: AMOUNT_IN + FEE,
-      reason: 'Relay failed',
+    // the owners' refund from the fee Safe, mined after the deposit (recordOwnerRefund reads it on chain)
+    const realSafe = (orderSettings as any).feeSafe;
+    (orderSettings as any).feeSafe = () => FEE_SAFE;
+    const refundTx = chain.send({
+      from: FEE_SAFE,
+      to: USDG,
+      logs: [logs.transfer(USDG, FEE_SAFE, BUYER, AMOUNT_IN + FEE)],
     });
-    expect(done.status).toBe('refunded');
+    try {
+      const done = await repo.recordOwnerRefund(o.order.orderId, {
+        txHash: refundTx,
+        amount: AMOUNT_IN + FEE,
+        reason: 'Relay failed',
+      });
+      expect(done.status).toBe('refunded');
+    } finally {
+      (orderSettings as any).feeSafe = realSafe;
+    }
   });
 });
 

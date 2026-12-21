@@ -3,9 +3,12 @@ pragma solidity 0.8.28;
 
 import {Vm} from "forge-std/Vm.sol";
 import {VerifyDeploy} from "../../script/VerifyDeploy.s.sol";
+import {ChainBlock} from "../../script/ChainBlock.sol";
 
 /// @dev VerifyDeploy for local tests, which have no RPC for eth_getLogs: the test records logs with vm.recordLogs and
 /// feeds them here. Everything else (ownership, codehash, immutables, the allowlist replay) is the production code.
+/// Each fed log is numbered like eth_getLogs numbers it: the chain's own block (ChainBlock.current()), which on 4663 and
+/// 46630 is ArbSys.arbBlockNumber(), not the EVM's `block.number`.
 contract LogFedVerifyDeploy is VerifyDeploy {
     Vm.Log[] internal fed;
     uint64[] internal fedBlock;
@@ -14,7 +17,7 @@ contract LogFedVerifyDeploy is VerifyDeploy {
     function feed(Vm.Log[] memory logs) external {
         for (uint256 i; i < logs.length; ++i) {
             fed.push(logs[i]);
-            fedBlock.push(uint64(block.number));
+            fedBlock.push(uint64(ChainBlock.current()));
         }
     }
 

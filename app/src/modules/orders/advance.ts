@@ -61,6 +61,8 @@ export const orderSettings = {
   allowedDepositories: () => config.RELAY_ALLOWED_TARGETS,
   /** KestrelCheckout; empty: no order can land on the contract path. */
   checkout: () => config.CHECKOUT_ADDRESS,
+  /** The fee Safe: Kestrel fees go to it, and owner refunds (refund-review.ts) are paid from it. */
+  feeSafe: () => config.FEE_SAFE_ADDRESS,
   /** Robinhood Chain; a local fork (31337) carries 4663 state. */
   chainId: () => config.CHAIN_ID,
   /** A landed route or an unpaid invoice older than this goes to review (spec: 30 minutes). */

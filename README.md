@@ -108,14 +108,16 @@ Broadcast only with the owner's go.
    forge script script/Deploy.s.sol --rpc-url robinhood --broadcast --account <keystore-name>
    ```
    With `--broadcast` it writes `app/deployments/<chainId>.json` (or `KESTREL_DEPLOYMENT_FILE`), the record the API,
-   VerifyDeploy and this README read.
+   VerifyDeploy and this README read. Its `block` is Robinhood Chain's own block number (`ArbSys.arbBlockNumber()`,
+   the number the explorer and receipts show), not the EVM's `block.number`, which on 4663 is the parent chain's.
 4. **Verify (`contracts/script/VerifyDeploy.s.sol`, read-only, never `--broadcast`).** Checks the live chain against
    the record: code and codehash, every immutable, the owner and pending owner of both contracts (it fails on any
    owner other than the recorded Safe, except a pending hand-over from the `deployer` the record names), unpaused, the
    anchorer and the anchor start hour. The depository allowlist is a mapping, so it is rebuilt from the checkout's
-   `DepositoryUpdated` logs read from the record's `block` through the RPC: it fails when that replay finds a depository
-   beyond the recorded one, disagrees with live state, or does not start at or before both contracts' creation (the
-   constructors' ownership logs and the checkout's first allowlist entry must be inside it). It is only as complete as
+   `DepositoryUpdated` logs read from the record's `block` to the chain's current block through the RPC (both in
+   Robinhood Chain's own block numbers): it fails when that replay finds a depository beyond the recorded one, disagrees
+   with live state, or does not start at or before both contracts' creation (the constructors' ownership logs and the
+   checkout's first allowlist entry must be inside it), and on a record `block` that is the parent chain's number. It is only as complete as
    the logs the RPC returns, and it does not check what the recorded depository itself does.
    ```bash
    forge script script/VerifyDeploy.s.sol --rpc-url robinhood

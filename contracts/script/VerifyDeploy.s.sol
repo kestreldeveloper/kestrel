@@ -6,6 +6,7 @@ import {Vm} from "forge-std/Vm.sol";
 import {KestrelCheckout} from "../src/KestrelCheckout.sol";
 import {ReceiptAnchor} from "../src/ReceiptAnchor.sol";
 import {Deploy} from "./Deploy.s.sol";
+import {ChainBlock} from "./ChainBlock.sol";
 
 /// @notice Read-only check of a REAL deployment against the LIVE chain (never the simulated state of the deploy
 /// run). Reads app/deployments/<chainid>.json (or KESTREL_DEPLOYMENT_FILE) with the shape
@@ -26,6 +27,11 @@ import {Deploy} from "./Deploy.s.sol";
 /// entry added early. Both contracts' first OwnershipTransferred log in the range must be the constructor's
 /// (previous owner zero, which only a constructor emits), and the checkout's first DepositoryUpdated log must come
 /// from that same creation transaction. A record whose block is after the deploy fails.
+/// Block numbers (fork-run finding F1): the record's `block`, the replay's upper bound and the "future" check all use
+/// the chain's own numbering (ChainBlock.current(): ArbSys.arbBlockNumber() on 4663 and 46630), the numbering
+/// eth_getLogs uses. On those chains a record `block` at or below the EVM's `block.number` (the parent chain's number,
+/// about 26.7M on 4663 against about 143.3M of its own on 2026-12-21, and the own count grows far faster) is a parent
+/// chain number written by mistake: it fails before any log is read, instead of replaying ~116M blocks.
 /// Run: forge script script/VerifyDeploy.s.sol --rpc-url robinhood   (no --broadcast; it sends nothing)
 contract VerifyDeploy is Script {
     struct Deployment {
@@ -98,7 +104,10 @@ contract VerifyDeploy is Script {
     /// @return ownershipPending True when either contract still waits for the Safe to accept ownership.
     function check(Deployment memory d, address deployer) public returns (bool ownershipPending) {
         if (block.chainid != d.chainId) revert VerifyFailed("chain id");
-        if (d.deployBlock > block.number) revert VerifyFailed("deploy block in the future");
+        if (ChainBlock.isArbitrum(block.chainid) && d.deployBlock <= block.number) {
+            revert VerifyFailed("record block is a parent-chain block number");
+        }
+        if (d.deployBlock > ChainBlock.current()) revert VerifyFailed("deploy block in the future");
         if (d.checkout.code.length == 0) revert VerifyFailed("checkout has no code");
         if (d.anchor.code.length == 0) revert VerifyFailed("anchor has no code");
         if (_maskedCodehash(d.checkout, "KestrelCheckout") != _artifactCodehash("KestrelCheckout")) {
@@ -163,7 +172,7 @@ contract VerifyDeploy is Script {
         Vm.EthGetLogs memory created = _creation(address(k), d, "checkout");
         _creation(d.anchor, d, "anchor");
         Vm.EthGetLogs[] memory logs =
-            _eventLogs(address(k), KestrelCheckout.DepositoryUpdated.selector, d.deployBlock, block.number);
+            _eventLogs(address(k), KestrelCheckout.DepositoryUpdated.selector, d.deployBlock, ChainBlock.current());
         // the constructor's own entry comes first: a later re-emit of the recorded depository cannot stand in for it
         if (
             logs.length == 0 || logs[0].blockNumber != created.blockNumber
@@ -202,7 +211,7 @@ contract VerifyDeploy is Script {
         view
         returns (Vm.EthGetLogs memory created)
     {
-        Vm.EthGetLogs[] memory logs = _eventLogs(c, OWNERSHIP_TRANSFERRED, d.deployBlock, block.number);
+        Vm.EthGetLogs[] memory logs = _eventLogs(c, OWNERSHIP_TRANSFERRED, d.deployBlock, ChainBlock.current());
         if (
             logs.length == 0 || logs[0].emitter != c || logs[0].topics.length != 3 || logs[0].removed
                 || logs[0].topics[0] != OWNERSHIP_TRANSFERRED || logs[0].topics[1] != bytes32(0)

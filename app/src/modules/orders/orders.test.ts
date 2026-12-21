@@ -225,6 +225,7 @@ const issueCalls: { invoiceId: string; idemKey: string }[] = [];
 let issueImpl: CardProvider['issue'] = (invoiceId, idemKey) => mockProvider.issue(invoiceId, idemKey);
 
 const original = { ...orderDeps };
+const originalSettings = { ...orderSettings };
 const originalRelayRefund = { ...relayRefundDeps };
 let relayDetail: RelayStatusDetail | null = null;
 const SOLVER = '0xf70da97812cb96acdf810712aa562db8dfa3dbef' as const;
@@ -297,6 +298,8 @@ beforeEach(async () => {
     },
   });
   orderDeps.relayStatus = async () => relayState;
+  // owner refunds are paid from the fee Safe and read on chain (provenOwnerRefundTx)
+  orderSettings.feeSafe = () => FEE_SAFE;
   relayDetail = null;
   relayRefundDeps.status = async () => relayDetail;
   relayRefundDeps.solvers = async () => [SOLVER];
@@ -316,6 +319,7 @@ beforeEach(async () => {
 
 afterAll(async () => {
   Object.assign(orderDeps, original);
+  Object.assign(orderSettings, originalSettings);
   Object.assign(relayRefundDeps, originalRelayRefund);
   await closeOrdersQueue();
   await closeDb();
@@ -342,6 +346,21 @@ async function toBridged(f: Fixture): Promise<void> {
 }
 
 /** Mines the order's own payment (deposit event + fee) and lets the worker land it, so its claims exist. */
+/** The owners' refund from the fee Safe, mined after the deposit (block 10): USDG transfer(s) in one receipt. */
+function ownerRefundTx(
+  seed: string,
+  transfers: { from?: string; to?: string; value: bigint; token?: string }[],
+  o: { block?: bigint; status?: 'success' | 'reverted' } = {},
+): Hex {
+  const h = hash32(`owner-refund-${seed}`);
+  chainReceipts.set(h, {
+    status: o.status ?? 'success',
+    logs: transfers.map((t) => transferLog(t.token ?? USDG, t.from ?? FEE_SAFE, t.to ?? BUYER, t.value)),
+    blockNumber: o.block ?? 20n,
+  });
+  return h;
+}
+
 async function payOnChain(f: Fixture): Promise<void> {
   if (f.order.payWith === 'ETH') {
     await recordBuiltOrder(f.order);
@@ -1258,11 +1277,16 @@ describe('owner refund', () => {
     await expect(recordOwnerRefund(id, { txHash: hash32('r'), amount: 1n, reason: 'x' })).rejects.toThrow(
       'Refund amount',
     );
-    await recordOwnerRefund(id, { txHash: hash32('r'), amount: f.amountIn + f.fee, reason: 'relay failure' });
+    const r = ownerRefundTx('r', [{ value: f.amountIn + f.fee }]);
+    await recordOwnerRefund(id, { txHash: r, amount: f.amountIn + f.fee, reason: 'relay failure' });
     expect(await status(id)).toBe('refunded');
     expect((await getDb().select().from(refunds)).length).toBe(1);
     await expect(
-      recordOwnerRefund(id, { txHash: hash32('r2'), amount: f.amountIn, reason: 'again' }),
+      recordOwnerRefund(id, {
+        txHash: ownerRefundTx('r2', [{ value: f.amountIn }]),
+        amount: f.amountIn,
+        reason: 'again',
+      }),
     ).rejects.toThrow('not review');
     const audit = await getDb().select().from(auditLog).where(eq(auditLog.orderId, id));
     expect(audit.some((a) => a.actor === 'owner' && a.toStatus === 'refunded')).toBe(true);
@@ -1290,8 +1314,60 @@ describe('owner refund', () => {
     );
     expect(await status(id)).toBe('review');
     relayState = 'failure';
-    await recordOwnerRefund(id, { txHash: hash32('r'), amount: full, reason: 'relay failure' });
+    await recordOwnerRefund(id, {
+      txHash: ownerRefundTx('mon-l2', [{ value: full }]),
+      amount: full,
+      reason: 'relay failure',
+    });
     expect(await status(id)).toBe('refunded');
+  });
+  test('the refund transaction is read on chain: USDG from the fee Safe to the payer, exact, after the deposit, unclaimed', async () => {
+    const f = await inReview();
+    const id = f.order.orderId;
+    const full = f.amountIn + f.fee;
+    const refused = async (txHash: string, why: string, amount = full) => {
+      await expect(recordOwnerRefund(id, { txHash, amount, reason: 'x' })).rejects.toThrow(why);
+      expect(await status(id)).toBe('review');
+    };
+    const OTHER = '0x2222222222222222222222222222222222222222';
+    await refused(hash32('never-sent'), 'could not be read on this chain');
+    await refused(ownerRefundTx('reverted', [{ value: full }], { status: 'reverted' }), 'reverted on chain');
+    await refused(
+      ownerRefundTx('not-from-safe', [{ from: OTHER, value: full }]),
+      'no USDG transfer of exactly',
+    );
+    await refused(ownerRefundTx('not-to-payer', [{ to: OTHER, value: full }]), 'no USDG transfer of exactly');
+    await refused(ownerRefundTx('short', [{ value: full - 1n }]), 'no USDG transfer of exactly');
+    await refused(
+      ownerRefundTx('other-token', [{ token: OTHER, value: full }]),
+      'no USDG transfer of exactly',
+    );
+    await refused(
+      ownerRefundTx('deposit-only-sent', [{ value: f.amountIn }]),
+      'no USDG transfer of exactly',
+      full,
+    );
+    await refused(ownerRefundTx('twice', [{ value: full }, { value: full }]), 'more than one matching');
+    await refused(ownerRefundTx('same-block', [{ value: full }], { block: 10n }), 'not after the deposit');
+    await refused(ownerRefundTx('before', [{ value: full }], { block: 9n }), 'not after the deposit');
+    // the order's own payment transaction (claimed in payment_claims) is not a refund
+    const paid = hash32(`tx-${id}`);
+    chainReceipts.set(paid, {
+      ...ok(goodLogs(f)),
+      logs: [...goodLogs(f), transferLog(USDG, FEE_SAFE, BUYER, full)],
+    });
+    await refused(paid, 'payment on record');
+    // no fee Safe configured: the sender cannot be checked
+    orderSettings.feeSafe = () => '';
+    await refused(ownerRefundTx('no-safe', [{ value: full }]), 'FEE_SAFE_ADDRESS is not set');
+    orderSettings.feeSafe = () => FEE_SAFE;
+    expect((await getDb().select().from(refunds)).length).toBe(0);
+    // the real one: one exact USDG transfer from the fee Safe to the payer, after the deposit
+    const good = ownerRefundTx('good', [{ value: full }, { from: OTHER, to: OTHER, value: 1n }]);
+    await recordOwnerRefund(id, { txHash: good, amount: full, reason: 'relay failure' });
+    expect(await status(id)).toBe('refunded');
+    const [row] = await getDb().select().from(refunds);
+    expect(row?.txHash).toBe(good.toLowerCase());
   });
   test('the worker never leaves review', async () => {
     const f = await inReview();

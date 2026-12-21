@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
-import type { Hex } from 'viem';
-import { getDb } from '../../db/client';
-import { builtOps, cards } from '../../db/schema';
+import { erc20Abi, type Hex, parseEventLogs } from 'viem';
+import { type DbOrTx, getDb } from '../../db/client';
+import { builtOps, cards, paymentClaims } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { countPaidCard } from '../fraud/velocity';
@@ -110,6 +110,62 @@ export async function refundEvidence(orderId: string): Promise<RefundEvidence> {
     refunded: refs.has('refund') || refs.has('relay-refund'),
     relayState,
   };
+}
+
+/**
+ * The owner's refund transaction, read on chain before recordOwnerRefund records it (fork run 2026-12-21: the hash was
+ * recorded as typed). Refunds are paid in USDG from the fee Safe (refund.ts, spec section 11), so the transaction must
+ * be a successful one on this chain whose logs hold exactly one USDG Transfer from the fee Safe to the order's payer
+ * for exactly `amount`, mined after the order's claimed deposit, and it must not be a transaction any order claimed as
+ * a payment (payment_claims). A second recording of the same hash is refused by the refunds table's unique index.
+ * Throws AppError (nothing changed) on any miss; reads only.
+ */
+export async function provenOwnerRefundTx(
+  order: OrderRow,
+  txHash: string,
+  amount: bigint,
+  db: DbOrTx = getDb(),
+): Promise<{ blockNumber: bigint; logIndex: number }> {
+  const refuse = (why: string): never => {
+    throw new AppError('CONFLICT', `Refund transaction refused: ${why}. Nothing changed.`);
+  };
+  const hash = txHash.toLowerCase();
+  const feeSafe = (orderSettings.feeSafe() ?? '').toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(feeSafe))
+    refuse('FEE_SAFE_ADDRESS is not set, so the sender cannot be checked');
+  const claimed = await db
+    .select({ orderId: paymentClaims.orderId })
+    .from(paymentClaims)
+    .where(eq(paymentClaims.txHash, hash));
+  if (claimed.length) refuse('it is a payment on record (payment_claims), not a refund');
+  const deposits = (await claimsForOrder(order.id, db)).filter((c) => c.kind === 'deposit');
+  if (!deposits.length) refuse('no deposit of this order is claimed on chain');
+  let depositBlock = 0n; // bigint: Math.max does not apply
+  for (const c of deposits) if (c.block > depositBlock) depositBlock = c.block;
+  let receipt: Awaited<ReturnType<ReturnType<typeof orderDeps.receipts>['getTransactionReceipt']>>;
+  try {
+    receipt = await orderDeps.receipts().getTransactionReceipt({ hash: hash as Hex });
+  } catch {
+    return refuse('it could not be read on this chain (wrong hash, another chain, or not mined yet)');
+  }
+  if (receipt.status !== 'success') refuse('it reverted on chain');
+  if (receipt.blockNumber <= depositBlock)
+    refuse(`it was mined in block ${receipt.blockNumber}, not after the deposit (block ${depositBlock})`);
+  const usdg = orderSettings.usdg().toLowerCase();
+  const payer = order.payerAddress.toLowerCase();
+  const hits = parseEventLogs({
+    abi: erc20Abi,
+    eventName: 'Transfer',
+    logs: receipt.logs.filter((l) => l.address.toLowerCase() === usdg),
+    strict: true,
+  }).filter(
+    (t) =>
+      t.args.from.toLowerCase() === feeSafe && t.args.to.toLowerCase() === payer && t.args.value === amount,
+  );
+  if (hits.length === 0)
+    refuse(`it holds no USDG transfer of exactly ${amount} micros from the fee Safe to the buyer`);
+  if (hits.length > 1) refuse('it holds more than one matching USDG transfer');
+  return { blockNumber: receipt.blockNumber, logIndex: hits[0]?.logIndex ?? -1 };
 }
 
 /**

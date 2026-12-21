@@ -630,7 +630,9 @@ export async function markEventProcessed(eventId: string, db: DbOrTx = getDb()):
  * Owner script only: records a USDG refund the owner already sent (by tx hash) and closes the review. Writes nothing
  * on chain. Refused (security review r1b-money-03) unless this order's deposit is claimed on chain and the Provider
  * invoice is not paid; the amount (USD micros = USDG micros) must be the deposit only, or the full amount paid when the
- * fee is claimed too. `evidence` is read here when not given (owner.ts refundEvidence).
+ * fee is claimed too. `evidence` is read here when not given (owner.ts refundEvidence). The refund transaction itself is
+ * read on chain (owner.ts provenOwnerRefundTx): exactly one USDG Transfer from the fee Safe to the payer for exactly
+ * the amount, mined after the deposit, and not a claimed payment.
  */
 export async function recordOwnerRefund(
   orderId: string,
@@ -657,6 +659,9 @@ export async function recordOwnerRefund(
         ? 'Refund amount must equal the deposit (no fee is proven on chain for this order).'
         : 'Refund amount must equal the full amount paid or the deposit only.',
     );
+  // the refund itself, read on chain: USDG from the fee Safe to the payer, exact amount, after the deposit, not a
+  // claimed payment (owner.ts provenOwnerRefundTx)
+  const onChain = await (await import('./owner')).provenOwnerRefundTx(order, r.txHash, r.amount, db);
   return transition(
     orderId,
     'review',
@@ -664,7 +669,12 @@ export async function recordOwnerRefund(
     {
       actor: 'owner',
       reason: r.reason,
-      detail: { refundTx: lower(r.txHash), amount: r.amount.toString() },
+      detail: {
+        refundTx: lower(r.txHash),
+        amount: r.amount.toString(),
+        block: onChain.blockNumber.toString(),
+        logIndex: onChain.logIndex,
+      },
       also: async (tx) => {
         await tx.insert(refunds).values({
           orderId,
