@@ -42,6 +42,7 @@ import {
   createApprovalRequest,
   emailHashOf,
   getApprovalRequest,
+  listOpenApprovalRequests,
   liveStatus,
   walletApprovalMessage,
 } from './approvals';
@@ -670,6 +671,25 @@ export function orgRoutes(app: Hono<Env>): void {
       },
       201,
     );
+  });
+
+  r.get('/v1/orgs/:id/approvals', async (c) => {
+    const a = allow(c, [...MEMBERS, 'api'], 'orders:read');
+    const open = await listOpenApprovalRequests(a.orgId);
+    return c.json({
+      approvals: open.map(({ request: q, status, live }) => ({
+        approvalRequestId: q.id,
+        kind: q.kind,
+        status,
+        approvals: live,
+        threshold: q.threshold,
+        totalMicros: q.totalMicros.toString(),
+        batchId: q.batchId,
+        requestedBy: q.requestedBy,
+        createdAt: q.createdAt.toISOString(),
+        expiresAt: q.expiresAt.toISOString(),
+      })),
+    });
   });
 
   r.get('/v1/orgs/:id/approvals/:requestId', async (c) => {

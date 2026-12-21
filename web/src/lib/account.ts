@@ -125,6 +125,14 @@ export type ApprovalRequest = {
   orderId: string | null;
   expiresAt: string;
 };
+export type OpenApproval = {
+  approvalRequestId: string;
+  kind: string;
+  status: string;
+  approvals: number;
+  threshold: number;
+  totalMicros: string;
+};
 export type Proposal =
   | { decision: "allow"; subjectHash: string }
   | {
@@ -418,6 +426,7 @@ export const orgApi = {
     authed<import("./api").Checkout>(org(id, "/checkout/quote"), { body }),
   propose: (id: string, body: Record<string, unknown>) =>
     authed<Proposal>(org(id, "/approvals"), { body }),
+  openApprovals: (id: string) => authed<{ approvals: OpenApproval[] }>(org(id, "/approvals")),
   approval: (id: string, rid: string) =>
     authed<ApprovalRequest>(org(id, `/approvals/${encodeURIComponent(rid)}`)),
   async approve(id: string, rid: string, request: ApprovalRequest, how: "passkey" | "wallet") {

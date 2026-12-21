@@ -310,6 +310,11 @@ function orgPaths() {
       },
     },
     '/v1/orgs/{id}/approvals': {
+      get: {
+        summary: 'Open approval requests, newest first (up to 50): waiting, or approved and not spent yet',
+        parameters: [orgId],
+        responses: { '200': ok('Open requests'), ...orgAuth },
+      },
       post: {
         summary: 'Check an order against the policy; opens an approval request when approvals are needed',
         parameters: [orgId],

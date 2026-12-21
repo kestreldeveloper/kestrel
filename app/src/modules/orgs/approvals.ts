@@ -1,5 +1,5 @@
 import { isoBase64URL } from '@simplewebauthn/server/helpers';
-import { and, eq, gt, inArray, isNull, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, notInArray, sql } from 'drizzle-orm';
 import { encodeAbiParameters, type Hex, hexToBytes, keccak256, toHex, verifyMessage } from 'viem';
 import { config } from '../../config';
 import { type DbOrTx, getDb } from '../../db/client';
@@ -206,6 +206,26 @@ export async function getApprovalRequest(orgId: string, id: string, db: DbOrTx =
     .where(eq(approvals.requestId, id))
     .orderBy(approvals.ts);
   return { request: r, approvals: signed };
+}
+
+/** The org's requests still in play (waiting for approvers, or approved and not spent yet), newest first. */
+export async function listOpenApprovalRequests(orgId: string, limit = 50, now = new Date()) {
+  const db = getDb();
+  const rows = await db
+    .select()
+    .from(approvalRequests)
+    .where(
+      and(
+        eq(approvalRequests.orgId, orgId),
+        inArray(approvalRequests.status, ['pending', 'approved']),
+        gt(approvalRequests.expiresAt, now),
+      ),
+    )
+    .orderBy(desc(approvalRequests.createdAt), desc(approvalRequests.id))
+    .limit(limit);
+  const out: { request: RequestRow; status: ApprovalStatus; live: number }[] = [];
+  for (const request of rows) out.push({ request, ...(await standingStatus(request, now, db)) });
+  return out;
 }
 
 export type ApprovalProof =

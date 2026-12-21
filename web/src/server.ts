@@ -3,6 +3,7 @@ import "./lib/error-capture";
 import { consumeLastCapturedError } from "./lib/error-capture";
 import { renderErrorPage } from "./lib/error-page";
 import { robotsTxt, siteHeaders, type SiteEnv } from "../site-headers";
+import { isSitePath } from "../site-paths";
 
 const env = (): SiteEnv => ({
   SITE_LAUNCHED: process.env["SITE_LAUNCHED"],
@@ -73,7 +74,14 @@ export default {
     try {
       const handler = await getServerEntry();
       const response = await handler.fetch(request, platformEnv, ctx);
-      return withSiteHeaders(await normalizeCatastrophicSsrResponse(response));
+      const page = await normalizeCatastrophicSsrResponse(response);
+      const missing =
+        page.status === 200 &&
+        (page.headers.get("content-type") ?? "").includes("text/html") &&
+        !isSitePath(new URL(request.url).pathname);
+      return withSiteHeaders(
+        missing ? new Response(page.body, { status: 404, headers: page.headers }) : page,
+      );
     } catch (error) {
       console.error(error);
       return withSiteHeaders(

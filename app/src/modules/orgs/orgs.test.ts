@@ -490,6 +490,23 @@ describe('policy, approvals and the org checkout path', () => {
         payWith: 'USDG',
       }),
     );
+    const listed = async (token: string) =>
+      (await get(`/v1/orgs/${o.orgId}/approvals`, token)).body.approvals;
+    expect(await listed(a1.token)).toMatchObject([
+      {
+        approvalRequestId: id,
+        kind: 'order',
+        status: 'pending',
+        approvals: 0,
+        threshold: 2,
+        totalMicros: expect.any(String),
+      },
+    ]);
+    // another org sees none of it, and cannot read this org's list
+    await clearLimits();
+    const stranger = await newOrg();
+    expect((await get(`/v1/orgs/${stranger.orgId}/approvals`, stranger.token)).body.approvals).toEqual([]);
+    expect((await get(`/v1/orgs/${o.orgId}/approvals`, stranger.token)).status).toBe(403);
     // the buyer cannot approve
     expect(
       (
@@ -541,6 +558,7 @@ describe('policy, approvals and the org checkout path', () => {
       a2.token,
     );
     expect(second.body).toMatchObject({ status: 'approved', approvals: 2 });
+    expect(await listed(buyer.token)).toMatchObject([{ status: 'approved', approvals: 2 }]);
     // the approval is for this exact order only
     const other = await post(
       `/v1/orgs/${o.orgId}/checkout/quote`,
@@ -558,6 +576,7 @@ describe('policy, approvals and the org checkout path', () => {
     expect(built.status).toBe(201);
     const status = await get(`/v1/orgs/${o.orgId}/approvals/${id}`, o.token);
     expect(status.body).toMatchObject({ status: 'used', orderId: built.body.orderId });
+    expect(await listed(o.token)).toEqual([]);
     const twice = await post(
       `/v1/orgs/${o.orgId}/checkout/quote`,
       order('150', { approvalRequestId: id }),

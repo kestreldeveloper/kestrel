@@ -11,6 +11,7 @@ const API = (process.env.API_URL || "https://api.get-kestrel.com").replace(/\/$/
 const WIDTHS = (process.env.WIDTHS || "390,768,1280,1920").split(",").map(Number);
 const ORG = "org_" + "a".repeat(32);
 const ORDER = "ord_" + "b".repeat(32);
+const APPROVAL = "apr_" + "d".repeat(32);
 const TOKEN = "kss_" + "x".repeat(43);
 const now = new Date().toISOString();
 const later = new Date(Date.now() + 3600_000).toISOString();
@@ -116,6 +117,31 @@ function api(route) {
       accountKind: null,
       createdAt: now,
       you: { memberId: "mem_1", role: "owner" },
+    });
+  if (p === `/v1/orgs/${ORG}/approvals`)
+    return json({
+      approvals: [
+        {
+          approvalRequestId: APPROVAL,
+          kind: "order",
+          status: "pending",
+          approvals: 1,
+          threshold: 2,
+          totalMicros: "160200000",
+        },
+      ],
+    });
+  if (p === `/v1/orgs/${ORG}/approvals/${APPROVAL}`)
+    return json({
+      approvalRequestId: APPROVAL,
+      kind: "order",
+      status: "pending",
+      threshold: 2,
+      approvals: [{ memberId: "mem_2", kind: "passkey", at: now }],
+      totalMicros: "160200000",
+      summary: { productId: "visa_online", memo: "Approval sample" },
+      orderId: null,
+      expiresAt: later,
     });
   if (p === `/v1/orgs/${ORG}/orders`)
     return json({
@@ -247,6 +273,10 @@ function api(route) {
     );
     assert.match(await (await fetch(url + "/robots.txt")).text(), /Disallow: \//);
 
+    const gone = await fetch(url + "/no-such-page");
+    assert.equal(gone.status, 404);
+    assert.match(await gone.text(), /<html/i);
+
     for (const width of WIDTHS) {
       const context = await browser.newContext({
         viewport: { width, height: 900 },
@@ -325,7 +355,7 @@ function api(route) {
       await p.screenshot({ path: path.join(results, `dashboard-${width}.png`), fullPage: true });
       for (const [slug, marker] of [
         ["cards", "Design fee"],
-        ["approvals", "Approval rule"],
+        ["approvals", "1 of 2 approvals"],
         ["pools", "Not available at launch"],
         ["ledger", "policy.set"],
         ["team", "Finance lead"],

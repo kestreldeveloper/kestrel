@@ -572,7 +572,6 @@ function LiveDashboard({ membership, principal, onSignOut, onSwitchOrg }) {
               {...shared}
               canApprove={canApprove}
               policy={policy}
-              pending={pending}
               searchStr={searchStr}
             />
           )}
@@ -857,10 +856,23 @@ function ApprovalCard({ orgId, requestId, canApprove, onDone }) {
   );
 }
 
-function ApprovalsScreen({ orgId, role, canApprove, policy, pending, searchStr, reload }) {
+function ApprovalsScreen({ orgId, role, canApprove, policy, searchStr, reload }) {
+  const [open, setOpen] = useState([]);
+  const [error, setError] = useState(null);
   const [lookup, setLookup] = useState(() => new URLSearchParams(searchStr).get("request") || "");
   const [opened, setOpened] = useState(() => new URLSearchParams(searchStr).get("request") || "");
-  const ids = pending.map((b) => b.approvalRequestId).filter(Boolean);
+  const load = useCallback(() => {
+    orgApi
+      .openApprovals(orgId)
+      .then((r) => {
+        setOpen(r.approvals);
+        setError(null);
+      })
+      .catch(setError);
+  }, [orgId]);
+  useEffect(load, [load]);
+  const pending = open.filter((r) => r.status === "pending");
+  const ids = open.map((r) => r.approvalRequestId);
   if (opened && !ids.includes(opened)) ids.unshift(opened);
   return (
     <div className="approval-desk">
@@ -871,10 +883,10 @@ function ApprovalsScreen({ orgId, role, canApprove, policy, pending, searchStr, 
             Awaiting approval
           </h2>
           <div className="ws-total">
-            {money(pending.reduce((t, b) => t + Number(b.totalUsd || 0), 0))}
+            {money(pending.reduce((t, r) => t + microsToUsd(r.totalMicros), 0))}
           </div>
           <p>
-            {pending.length} {pending.length === 1 ? "batch" : "batches"} waiting for approvers
+            {pending.length} {pending.length === 1 ? "request" : "requests"} waiting for approvers
           </p>
         </section>
         <section className="ws-panel approval-rule">
@@ -928,16 +940,19 @@ function ApprovalsScreen({ orgId, role, canApprove, policy, pending, searchStr, 
             orgId={orgId}
             requestId={id}
             canApprove={canApprove}
-            onDone={reload}
+            onDone={() => {
+              load();
+              reload();
+            }}
           />
         ))}
-        {!ids.length && (
+        <Problem error={error} />
+        {!ids.length && !error && (
           <div className="empty-queue">
             <CheckCheck size={23} />
             <h3>You’re all caught up.</h3>
             <p>
-              Batches waiting for approval appear here. A single payout that needs approval comes
-              with its own request id; open it above.
+              Payouts and batches appear here while they wait for approval, and until they are paid.
             </p>
           </div>
         )}
