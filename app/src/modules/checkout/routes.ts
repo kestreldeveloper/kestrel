@@ -27,9 +27,12 @@ const SubmittedBody = z
   .object({ txHashes: z.array(TxHash).min(1).max(2), userOpHash: TxHash.optional() })
   .strict();
 
+/** Card product ids: the mock catalog uses dashes, izipay card types use underscores (`visa_online`). */
+export const ProductId = z.string().regex(/^[a-z0-9_-]{1,64}$/);
+
 export const QuoteBody = z.object({
   buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
-  productId: z.string().regex(/^[a-z0-9-]{1,64}$/),
+  productId: ProductId,
   /** USD, up to 2 decimals, as text. */
   amountUsd: z.string().regex(/^\d{1,6}(\.\d{1,2})?$/),
   recipientEmail: z.string().max(254),

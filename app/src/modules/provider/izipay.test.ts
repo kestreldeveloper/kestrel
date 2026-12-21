@@ -18,6 +18,7 @@ import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
 import { logger } from '../../lib/logger';
 import { closeRedis, getRedis } from '../../lib/redis';
+import { ProductId, QuoteBody } from '../checkout/routes';
 import { drainProviderEvents } from '../orders/events';
 import { signRequest } from './domain';
 import { httpSettings } from './http';
@@ -213,6 +214,17 @@ describe('izipay adapter against the recorded-response mock', () => {
     expect(s.last4).toMatch(/^\d{4}$/);
     await rejects(izipayProvider.cancel(inv.invoiceId), 'rejected', 'ALREADY_DELIVERED');
     await rejects(izipayProvider.resend(inv.invoiceId), 'not_sent', 'RESEND_UNSUPPORTED');
+  });
+  test('every card type sold passes the public checkout body, underscores included', async () => {
+    const ids = (await izipayProvider.catalog()).map((p) => p.id);
+    expect(ids).toContain('visa_online');
+    for (const productId of ids) {
+      const body = { buyer: `0x${'1'.repeat(40)}`, productId, amountUsd: '50', recipientEmail: 'a@b.co' };
+      expect(QuoteBody.safeParse(body).success).toBe(true);
+    }
+    // the rule still refuses anything that is not a plain id
+    expect(ProductId.safeParse('visa online').success).toBe(false);
+    expect(ProductId.safeParse('../visa_online').success).toBe(false);
   });
   test('the request is signed once per call and carries the team email, the order key and usdtbsc', async () => {
     useFetch(() =>

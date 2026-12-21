@@ -32,7 +32,7 @@ import {
   verifyNewPasskey,
 } from '../auth/service';
 import { requireStepUp, type StepUpResult } from '../auth/stepup';
-import { QuoteBody, usdToMicros, view } from '../checkout/routes';
+import { ProductId, QuoteBody, usdToMicros, view } from '../checkout/routes';
 import { createCheckout } from '../checkout/service';
 import { countryOf, peerOf } from '../fraud/geofence';
 import { API_SCOPES, authenticateKey, createApiKey, listApiKeys, revokeApiKey } from './apikeys';
@@ -97,11 +97,7 @@ const PolicyBody = z
     budgetUsd: usd.nullable().default(null),
     approvalThreshold: z.number().int().min(0).max(20).default(0),
     approvalAboveUsd: usd.nullable().default(null),
-    allowedProducts: z
-      .array(z.string().regex(/^[a-z0-9-]{1,64}$/))
-      .max(100)
-      .nullable()
-      .default(null),
+    allowedProducts: z.array(ProductId).max(100).nullable().default(null),
     allowedRegions: z
       .array(z.string().regex(/^([A-Z]{2}|GLOBAL)$/))
       .max(250)
