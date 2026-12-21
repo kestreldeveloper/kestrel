@@ -55,6 +55,8 @@ export function view(o: CheckoutOrder) {
     relayRequestId: o.relayRequestId,
     batchHash: o.batchHash,
     calls: o.calls,
+    // wallets without atomic batching: one permit signature, then this one transaction (CHECKOUT_ADDRESS set only)
+    ...(o.contract ? { contract: o.contract } : {}),
   };
 }
 

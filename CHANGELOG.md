@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Outgoing webhooks for organizations: order paid or in review, card delivered, activated or failed; signed, encrypted secrets, address checks before every send, retries for about a day; verify helpers in both SDKs.
+- Checkout through the Kestrel contract for wallets that cannot batch: one permit signature and one transaction, checked before signing in the site and SDKs and matched on chain before the order counts as paid. Off until the contract address is set.
 - Organizations: passkey and wallet sign-in, members and roles, spending rules (per-card max, budgets, products, regions, memo, cost center), n-of-m approvals bound to the order, API keys with scopes and rate limits. Passkey smart accounts and capped gas sponsorship are built and switched off.
 - Settlement: daily reconciliation of orders, ledger, Provider invoices and receipts; strict Relay refund matching; ledger statements as JSON or CSV (GET /v1/ledger, API key with ledger:read); Idempotency-Key on payment POSTs; owner exits for a card delivered late.
 - Python SDK in the repo with the same pre-signing check as the TypeScript SDK (shared test vectors).

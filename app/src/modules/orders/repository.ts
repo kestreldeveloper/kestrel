@@ -14,6 +14,7 @@ import {
 } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import type { CheckoutOrder } from '../checkout/service';
+import { emitCardStatus, emitOrderTransition } from '../webhooks/events';
 import { type Actor, assertTransition, TERMINAL, type TransitionProof } from './states';
 
 export type OrderRow = typeof orders.$inferSelect;
@@ -239,7 +240,7 @@ export async function transition(
   db: DbOrTx = getDb(),
 ): Promise<OrderRow> {
   assertTransition(from, to, opts.actor, opts.proof);
-  return db.transaction(async (tx) => {
+  const moved = await db.transaction(async (tx) => {
     const now = new Date();
     const set: Record<string, unknown> = {
       ...opts.patch,
@@ -282,6 +283,9 @@ export async function transition(
     if (opts.also) await opts.also(tx, row);
     return row;
   });
+  // committed: order.paid / order.review webhooks for org orders (never throws)
+  await emitOrderTransition(moved);
+  return moved;
 }
 
 /**
@@ -481,7 +485,11 @@ export async function updateCardStatus(
   db: DbOrTx = getDb(),
 ): Promise<void> {
   const now = new Date();
-  await db
+  const [before] = await db
+    .select({ status: cards.status })
+    .from(cards)
+    .where(eq(cards.providerCardId, providerCardId));
+  const [after] = await db
     .update(cards)
     .set({
       status,
@@ -489,7 +497,10 @@ export async function updateCardStatus(
       ...(status === 'delivered' ? { deliveredAt: now } : {}),
       updatedAt: now,
     })
-    .where(eq(cards.providerCardId, providerCardId));
+    .where(eq(cards.providerCardId, providerCardId))
+    .returning({ id: cards.id, orderId: cards.orderId, status: cards.status });
+  // card.delivered / card.activated / card.failed webhooks when the status changed (never throws)
+  if (after && before?.status !== after.status) await emitCardStatus(after);
 }
 
 /** Stores a sanitized Provider event once (the event id is the key). True when it was new. */

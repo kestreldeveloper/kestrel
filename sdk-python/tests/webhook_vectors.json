@@ -1,0 +1,224 @@
+{
+  "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+  "t": 1797811200,
+  "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+  "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+  "cases": [
+    {
+      "name": "valid",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": true
+    },
+    {
+      "name": "valid at the edge of the tolerance",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811500,
+      "tolerance": 300,
+      "expect": true
+    },
+    {
+      "name": "too old",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811501,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "from the future",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797810899,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "wider tolerance",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797814800,
+      "tolerance": 3600,
+      "expect": true
+    },
+    {
+      "name": "wrong secret",
+      "secret": "whsec_YW5vdGhlci10ZXN0LW9ubHktc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "body changed",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4243\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "body with a trailing newline",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}\n",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "timestamp changed",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811201,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "second v1 matches",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=0000000000000000000000000000000000000000000000000000000000000000,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": true
+    },
+    {
+      "name": "only a wrong v1",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=0000000000000000000000000000000000000000000000000000000000000000",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "upper case hex is refused",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97A398FF1AA627711D5FD73D6A21CE8E9E1615E620E71816C1B777E7DE8095F6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "spaces after commas",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200, v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": true
+    },
+    {
+      "name": "unknown scheme only",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v0=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "unknown scheme beside v1",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v0=abc,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": true
+    },
+    {
+      "name": "no timestamp",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "two timestamps",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "timestamp not a number",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=abc,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "truncated signature",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "empty header",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "missing header",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": null,
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "garbage header",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "garbage",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "empty secret",
+      "secret": "",
+      "header": "t=1797811200,v1=97a398ff1aa627711d5fd73d6a21ce8e9e1615e620e71816c1b777e7de8095f6",
+      "body": "{\"id\":\"evt_0123456789abcdef0123456789abcdef\",\"type\":\"card.delivered\",\"created\":1797811200,\"data\":{\"orderId\":\"ord_00000000000000000000000000000001\",\"status\":\"delivered\",\"cardId\":\"7\",\"last4\":\"4242\"}}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": false
+    },
+    {
+      "name": "non-ascii body",
+      "secret": "whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz",
+      "header": "t=1797811200,v1=916e7079f22eb4be22e1e6550eb194520847906a7d5613250bfa15c007d1e3e0",
+      "body": "{\"memo\":\"café ☕\"}",
+      "now": 1797811200,
+      "tolerance": 300,
+      "expect": true
+    }
+  ]
+}

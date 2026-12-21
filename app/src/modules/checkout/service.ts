@@ -1,14 +1,29 @@
-import { encodeFunctionData, erc20Abi, type Hex, keccak256, toHex } from 'viem';
+import { decodeFunctionData, encodeFunctionData, erc20Abi, type Hex, keccak256, toHex } from 'viem';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
+import { logger } from '../../lib/logger';
 import { getRedis } from '../../lib/redis';
-import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
+import {
+  type Call,
+  type ContractOrder,
+  DecodeRefused,
+  decodeCheckoutBatch,
+  type WireContract,
+} from '../../shared/decode';
 import { assessCheckout, recordVelocity } from '../fraud';
 import { recordBuiltOrder } from '../orders/repository';
 import { type OrgCheckout, orgCheckoutGate } from '../orgs/gate';
 import { getProvider, ProviderError } from '../provider';
 import { NATIVE, quoteInvoicePay } from '../relay/client';
-import { assertQuoteIsSafe, QuoteRefused } from './guard';
+import {
+  buildPermit,
+  contractDeps,
+  contractToWire,
+  hashOrder,
+  orderIdBytes32,
+  payWithPermitCall,
+} from './contract';
+import { assertQuoteIsSafe, depositoryAbi, QuoteRefused } from './guard';
 import {
   ethUsdPrice8,
   microsToWeiDown,
@@ -49,7 +64,21 @@ export type CheckoutOrder = {
   lockedUntil: number;
   batchHash: Hex;
   calls: { to: `0x${string}`; data: Hex; value: string }[];
+  /**
+   * USDG orders while CHECKOUT_ADDRESS is set: the one-transaction path through KestrelCheckout for wallets without
+   * atomic batching. The buyer signs `permitTypedData`, fills v, r, s into `call` and sends that one transaction.
+   */
+  contract?: CheckoutContract;
   createdAt: number;
+};
+
+export type CheckoutContract = {
+  address: `0x${string}`;
+  order: WireContract['order'];
+  orderHash: Hex;
+  permitTypedData: WireContract['permitTypedData'];
+  /** payWithPermit(order, deadline, v, r, s) with v, r, s zero: the client fills them from the permit signature. */
+  call: { to: `0x${string}`; data: Hex; value: string };
 };
 
 const ORDER_TTL_SEC = 3 * 24 * 3600;
@@ -196,6 +225,24 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       payWith,
     );
     const fee = feeMicros;
+    const lockedUntil = Math.min(
+      now + config.PRICE_LOCK_SEC * 1000,
+      invoice.expiresAt.getTime() - config.MIN_INVOICE_LEFT_SEC * 1000,
+    );
+    const contract =
+      payWith === 'USDG'
+        ? await buildContractPath({
+            orderId,
+            buyer: req.buyer,
+            deposit: checked.deposit.data,
+            depository: checked.depository,
+            amountIn: checked.amountIn,
+            feeMicros,
+            feeSafe,
+            lockedUntil,
+            total,
+          })
+        : undefined;
     const order: CheckoutOrder = {
       orderId,
       status: 'built',
@@ -215,12 +262,10 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       kestrelFeeMicros: fee.toString(),
       totalMicros: (inMicros + fee).toString(),
       maxTotalMicros: (maxInMicros + fee).toString(),
-      lockedUntil: Math.min(
-        now + config.PRICE_LOCK_SEC * 1000,
-        invoice.expiresAt.getTime() - config.MIN_INVOICE_LEFT_SEC * 1000,
-      ),
+      lockedUntil,
       batchHash: batchHash(calls),
       calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value.toString() })),
+      ...(contract ? { contract } : {}),
       createdAt: now,
     };
     // recorded before it is returned; NX keeps one payment per order
@@ -245,6 +290,69 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       );
     throw error;
   }
+}
+
+/**
+ * The KestrelCheckout section of a USDG order, or undefined while CHECKOUT_ADDRESS is empty. The Order carries the
+ * deposit id Relay settles by (the same id the batch's depositErc20 uses) and deadline = the price lock. The server
+ * runs the contract-mode decode on it before returning it. A USDG domain that cannot be read or does not match
+ * DOMAIN_SEPARATOR() leaves the section out (the batch path still works); a decode refusal fails the order.
+ */
+async function buildContractPath(p: {
+  orderId: string;
+  buyer: `0x${string}`;
+  deposit: Hex;
+  depository: `0x${string}`;
+  amountIn: bigint;
+  feeMicros: bigint;
+  feeSafe: string;
+  lockedUntil: number;
+  total: bigint;
+}): Promise<CheckoutContract | undefined> {
+  const checkout = contractDeps.checkout();
+  if (!checkout) return undefined;
+  const d = decodeFunctionData({ abi: depositoryAbi, data: p.deposit });
+  if (d.functionName !== 'depositErc20') throw new DecodeRefused('not a USDG deposit');
+  const [, , , depositId] = d.args as readonly [string, string, bigint, Hex];
+  const order: ContractOrder = {
+    orderId: orderIdBytes32(p.orderId),
+    relayRequestId: depositId.toLowerCase() as Hex,
+    payer: p.buyer.toLowerCase(),
+    depository: p.depository,
+    depositAmount: p.amountIn,
+    feeAmount: p.feeMicros,
+    feeSafe: p.feeSafe.toLowerCase(),
+    deadline: BigInt(Math.floor(p.lockedUntil / 1000)),
+  };
+  let permit: Awaited<ReturnType<typeof buildPermit>>;
+  try {
+    permit = await buildPermit(checkout, order);
+  } catch (e) {
+    logger.warn({ err: (e as Error).message }, 'USDG permit domain unavailable; contract path not offered');
+    return undefined;
+  }
+  const call = payWithPermitCall(checkout, order, order.deadline);
+  decodeCheckoutBatch(
+    [call],
+    {
+      buyer: p.buyer,
+      usdg: config.USDG_ADDRESS,
+      depositories: config.RELAY_ALLOWED_TARGETS,
+      feeSafe: p.feeSafe,
+      checkout,
+    },
+    p.total,
+    'USDG',
+    { order, permit },
+  );
+  const wire = contractToWire(order, permit);
+  return {
+    address: checkout.toLowerCase() as `0x${string}`,
+    order: wire.order,
+    orderHash: hashOrder(order),
+    permitTypedData: wire.permitTypedData,
+    call: { to: call.to, data: call.data, value: '0' },
+  };
 }
 
 export async function getCheckout(orderId: string): Promise<CheckoutOrder | null> {

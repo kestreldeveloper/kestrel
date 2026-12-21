@@ -1,6 +1,29 @@
-import { type Allowed, type Call, decodeCheckoutBatch } from './decode';
+import { decodeFunctionData, encodeFunctionData, type Hex, parseSignature } from 'viem';
+import {
+  type Allowed,
+  type Call,
+  checkoutPayAbi,
+  contractFromWire,
+  DecodeRefused,
+  decodeCheckoutBatch,
+  type WireContract,
+} from './decode';
 
-export { type Allowed, type Call, type DecodedBatch, DecodeRefused, decodeCheckoutBatch } from './decode';
+export {
+  type Allowed,
+  type Call,
+  type ContractMode,
+  type ContractOrder,
+  checkoutPayAbi,
+  contractFromWire,
+  type DecodedBatch,
+  DecodeRefused,
+  decodeCheckoutBatch,
+  PERMIT_TYPES,
+  type PermitTypedData,
+  type WireContract,
+} from './decode';
+export { DEFAULT_TOLERANCE_SEC, parseSignatureHeader, signWebhook, verifyWebhook } from './webhooks';
 
 /** A card product. Money is USD with 6 decimals, as strings. */
 export type Product = {
@@ -38,6 +61,18 @@ export type Order = {
   relayRequestId: string;
   batchHash: string;
   calls: WireCall[];
+  /**
+   * The KestrelCheckout path (present for USDG orders once the contract is live): for wallets without atomic
+   * batching. Sign `permitTypedData`, put v, r, s into `call` (fillPermitSignature), check, send that one transaction.
+   */
+  contract?: OrderContract;
+};
+export type OrderContract = {
+  address: `0x${string}`;
+  order: WireContract['order'];
+  orderHash: `0x${string}`;
+  permitTypedData: WireContract['permitTypedData'];
+  call: WireCall;
 };
 export type Topup = {
   topupId: string;
@@ -151,4 +186,41 @@ export function verifyTopup(t: Topup, buyer: string) {
     feeSafe: '0x0000000000000000000000000000000000000000',
   };
   return decodeCheckoutBatch(toCalls(t.calls), allowed, BigInt(t.amountIn));
+}
+
+/**
+ * The same check for the KestrelCheckout path: the one payWithPermit call (the template, or the call after
+ * fillPermitSignature) must carry exactly the order shown, and the permit must let only `checkout` take exactly deposit +
+ * fee for this buyer on Robinhood Chain. Throws DecodeRefused otherwise.
+ */
+export function verifyContractOrder(
+  order: Order,
+  buyer: string,
+  feeSafe: string,
+  checkout: string,
+  call: WireCall | undefined = order.contract?.call,
+) {
+  const c = order.contract;
+  const allowed: Allowed = {
+    buyer,
+    usdg: ROBINHOOD.usdg,
+    depositories: [ROBINHOOD.relayDepository],
+    feeSafe,
+    checkout,
+  };
+  const mode = c ? contractFromWire({ order: c.order, permitTypedData: c.permitTypedData }) : undefined;
+  if (!mode || !call) throw new DecodeRefused('this order has no contract payment');
+  return decodeCheckoutBatch(toCalls([call]), allowed, BigInt(order.pay.amount), 'USDG', mode);
+}
+
+/** Puts the buyer's permit signature (65 bytes, hex) into the payWithPermit call template. */
+export function fillPermitSignature(call: WireCall, signature: Hex): WireCall {
+  const d = decodeFunctionData({ abi: checkoutPayAbi, data: call.data });
+  const [order, deadline] = d.args;
+  const sig = parseSignature(signature);
+  const v = Number(sig.v ?? BigInt(sig.yParity + 27));
+  return {
+    ...call,
+    data: encodeFunctionData({ abi: checkoutPayAbi, functionName: 'payWithPermit', args: [order, deadline, v, sig.r, sig.s] }),
+  };
 }

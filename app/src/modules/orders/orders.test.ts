@@ -1036,6 +1036,7 @@ describe('worker', () => {
         'orders-topups',
         'settlement-reconcile',
         'settlement-relay-refunds',
+        'webhooks-sweep',
       ]);
     } finally {
       await w.close();

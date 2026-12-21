@@ -10,6 +10,7 @@ import { apiKeyAuthorizer } from './modules/orgs/apikeys';
 import { orgRoutes } from './modules/orgs/routes';
 import { providerWebhooks } from './modules/provider/webhooks';
 import { mountLedgerRoutes } from './modules/settlement/routes';
+import { webhookRoutes } from './modules/webhooks/routes';
 
 /** Browser origins the site may call /v1 from (injectable for tests). */
 export const corsSettings = { origins: (): readonly string[] => config.WEB_ORIGINS };
@@ -39,6 +40,7 @@ export function createApp() {
   checkoutRoutes(app);
   authRoutes(app);
   orgRoutes(app);
+  webhookRoutes(app);
   mountLedgerRoutes(app, { authorize: apiKeyAuthorizer('ledger:read') });
   apiDocs(app);
   return app;

@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from kestrel.decode import Allowed, Call, DecodeRefused, decode_checkout_batch
+from kestrel.decode import Allowed, Call, DecodeRefused, contract_from_wire, decode_checkout_batch
 
 VECTORS = json.loads((Path(__file__).parent / "vectors.json").read_text())
 
@@ -17,6 +17,14 @@ def _allowed(a: dict) -> Allowed:
         fee_safe=a["feeSafe"],
         checkout=a.get("checkout"),
     )
+
+
+def _joined(w: dict) -> dict:
+    """vectors.json stores bytes32 order fields as two halves (see gen_vectors.ts)."""
+    o = dict(w["order"])
+    o["orderId"] = "".join(o["orderId"])
+    o["relayRequestId"] = "".join(o["relayRequestId"])
+    return {**w, "order": o}
 
 
 class DecodeParity(unittest.TestCase):
@@ -32,7 +40,10 @@ class DecodeParity(unittest.TestCase):
                 calls = [Call(to=c["to"], data="".join(c["data"]), value=int(c["value"])) for c in v["calls"]]
                 want = v["expect"]
                 try:
-                    got = decode_checkout_batch(calls, _allowed(v["allowed"]), int(v["shownTotal"]), v["unit"])
+                    mode = contract_from_wire(_joined(v["contract"])) if "contract" in v else None
+                    got = decode_checkout_batch(
+                        calls, _allowed(v["allowed"]), int(v["shownTotal"]), v["unit"], mode
+                    )
                 except DecodeRefused as e:
                     self.assertIn("refused", want, f"refused ({e.why}) but TypeScript accepted")
                     self.assertEqual(e.why, want["refused"])
@@ -43,6 +54,23 @@ class DecodeParity(unittest.TestCase):
                     [(line.kind, line.amount) for line in got.lines],
                     [(line["kind"], int(line["amount"])) for line in want["ok"]["lines"]],
                 )
+
+    def test_there_are_contract_mode_vectors_both_ways(self) -> None:
+        c = [v for v in VECTORS if "contract" in v]
+        self.assertGreaterEqual(len(c), 40)
+        self.assertTrue(any("ok" in v["expect"] for v in c))
+        self.assertTrue(any("refused" in v["expect"] for v in c))
+        good = next(v for v in c if v["name"] == "contract: good")
+        self.assertEqual([x["kind"] for x in good["expect"]["ok"]["lines"]], ["permit", "deposit", "fee"])
+
+    def test_chain_id_must_be_the_number(self) -> None:
+        v = next(x for x in VECTORS if x["name"] == "contract: good")
+        w = _joined(v["contract"])
+        w["permitTypedData"] = {**w["permitTypedData"], "domain": {**w["permitTypedData"]["domain"], "chainId": "4663"}}
+        calls = [Call(to=c["to"], data="".join(c["data"]), value=int(c["value"])) for c in v["calls"]]
+        with self.assertRaises(DecodeRefused) as ctx:
+            decode_checkout_batch(calls, _allowed(v["allowed"]), int(v["shownTotal"]), "USDG", contract_from_wire(w))
+        self.assertEqual(ctx.exception.why, "permit for another chain")
 
     def test_depositNative_in_a_usdg_batch_message(self) -> None:
         v = next(x for x in VECTORS if x["name"] == "usdg depositNative in a USDG batch")

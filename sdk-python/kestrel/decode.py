@@ -7,15 +7,19 @@ tests/test_decode.py replays them here.
 
 Standard library only: every argument in these calls is a static 32-byte ABI word, and the function selectors below
 were computed with viem (keccak-256 of the signature) and are pinned by the vectors.
+
+Contract mode (KestrelCheckout): pass ``contract`` (see ``contract_from_wire``) and the one call is checked as
+payWithPermit(order, deadline, v, r, s) carrying exactly that order, with a USDG permit for exactly deposit + fee.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from typing import Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 Unit = Literal["USDG", "ETH"]
-LineKind = Literal["approve", "deposit", "fee"]
+LineKind = Literal["approve", "permit", "deposit", "fee"]
 
 # ERC-20 (viem's erc20Abi) and the Relay depository. Signature -> (name, number of static words).
 _ERC20: dict[str, tuple[str, int]] = {
@@ -33,6 +37,29 @@ _DEPOSITORY: dict[str, tuple[str, int]] = {
     "0xe8017952": ("depositErc20", 4),  # (address depositor, address token, uint256 amount, bytes32 id)
     "0x49290c1c": ("depositNative", 2),  # (address depositor, bytes32 id)
 }
+# KestrelCheckout.payWithPermit((bytes32,bytes32,address,address,uint256,uint256,address,uint256),uint256,uint8,
+# bytes32,bytes32): the Order tuple is all static, so 8 words, then deadline, v, r, s.
+_CHECKOUT: dict[str, tuple[str, int]] = {
+    "0xcf406189": ("payWithPermit", 12),
+}
+
+#: Robinhood Chain mainnet: a permit for any other chain is refused.
+PERMIT_CHAIN_ID = 4663
+PERMIT_TYPES: dict[str, list[dict[str, str]]] = {
+    "Permit": [
+        {"name": "owner", "type": "address"},
+        {"name": "spender", "type": "address"},
+        {"name": "value", "type": "uint256"},
+        {"name": "nonce", "type": "uint256"},
+        {"name": "deadline", "type": "uint256"},
+    ]
+}
+_EIP712_DOMAIN_TYPE = [
+    {"name": "name", "type": "string"},
+    {"name": "version", "type": "string"},
+    {"name": "chainId", "type": "uint256"},
+    {"name": "verifyingContract", "type": "address"},
+]
 
 
 @dataclass(frozen=True)
@@ -63,6 +90,43 @@ class DecodedBatch:
     lines: list[Line] = field(default_factory=list)
     #: What leaves the buyer, in the batch's unit (USDG micros or wei): the deposit plus the fee.
     total_out: int = 0
+
+
+@dataclass(frozen=True)
+class ContractOrder:
+    """The order KestrelCheckout settles, as the server stored it (USDG micros; deadline in unix seconds)."""
+
+    order_id: str
+    relay_request_id: str
+    payer: str
+    depository: str
+    deposit_amount: int
+    fee_amount: int
+    fee_safe: str
+    deadline: int
+
+
+@dataclass(frozen=True)
+class Permit:
+    """The USDG EIP-2612 permit typed data the buyer signs before the one transaction."""
+
+    domain_name: str
+    domain_version: str
+    chain_id: Any
+    verifying_contract: str
+    types: Mapping[str, Sequence[Mapping[str, str]]]
+    primary_type: str
+    owner: str
+    spender: str
+    value: int
+    nonce: int
+    deadline: int
+
+
+@dataclass(frozen=True)
+class ContractMode:
+    order: ContractOrder
+    permit: Permit
 
 
 class DecodeRefused(Exception):
@@ -104,11 +168,158 @@ def _uint(word: bytes) -> int:
     return int.from_bytes(word, "big")
 
 
+_AMOUNT = re.compile(r"[0-9]{1,78}")
+
+
+def contract_from_wire(w: Mapping[str, Any]) -> ContractMode:
+    """The ``contract`` section of an order response (amounts as decimal strings) in the decode's form."""
+
+    def num(x: Any) -> int:
+        if not isinstance(x, str) or not _AMOUNT.fullmatch(x):
+            raise ValueError("not an amount")
+        return int(x)
+
+    try:
+        o = w["order"]
+        p = w["permitTypedData"]
+        d = p["domain"]
+        m = p["message"]
+        return ContractMode(
+            order=ContractOrder(
+                order_id=o["orderId"],
+                relay_request_id=o["relayRequestId"],
+                payer=o["payer"],
+                depository=o["depository"],
+                deposit_amount=num(o["depositAmount"]),
+                fee_amount=num(o["feeAmount"]),
+                fee_safe=o["feeSafe"],
+                deadline=num(o["deadline"]),
+            ),
+            permit=Permit(
+                domain_name=d["name"],
+                domain_version=d["version"],
+                chain_id=d["chainId"],
+                verifying_contract=d["verifyingContract"],
+                types=p["types"],
+                primary_type=p["primaryType"],
+                owner=m["owner"],
+                spender=m["spender"],
+                value=num(m["value"]),
+                nonce=num(m["nonce"]),
+                deadline=num(m["deadline"]),
+            ),
+        )
+    except (KeyError, TypeError, ValueError):
+        raise DecodeRefused("the contract payment does not parse") from None
+
+
+def _same_fields(a: Any, b: Sequence[Mapping[str, str]]) -> bool:
+    if not isinstance(a, (list, tuple)) or len(a) != len(b):
+        return False
+    return all(
+        isinstance(f, Mapping) and f.get("name") == g["name"] and f.get("type") == g["type"] for f, g in zip(a, b)
+    )
+
+
+def _bytes32(word: bytes) -> str:
+    return "0x" + word.hex()
+
+
+def _decode_contract(
+    calls: Sequence[Call], allowed: Allowed, shown_total: int, unit: Unit, c: ContractMode
+) -> DecodedBatch:
+    """One payWithPermit call carrying exactly ``c.order``, and a USDG permit for exactly deposit + fee."""
+    if unit != "USDG":
+        raise DecodeRefused("the checkout contract takes USDG only")
+    checkout = allowed.checkout
+    if not checkout:
+        raise DecodeRefused("no checkout contract is configured")
+    if len(calls) != 1:
+        raise DecodeRefused("unexpected number of calls")
+    call = calls[0]
+    if not _eq(call.to, checkout):
+        raise DecodeRefused("call to an unknown contract")
+    if call.value != 0:
+        raise DecodeRefused("sends ETH")
+    try:
+        _, w = _decode(_CHECKOUT, call.data)
+    except _BadData:
+        raise DecodeRefused("unknown checkout call") from None
+    order_id, relay_id = _bytes32(w[0]), _bytes32(w[1])
+    payer, depository = _address(w[2]), _address(w[3])
+    deposit, fee = _uint(w[4]), _uint(w[5])
+    fee_safe, deadline = _address(w[6]), _uint(w[7])
+    permit_deadline = _uint(w[8])
+    want = c.order
+    checks = [
+        (_eq(order_id, want.order_id), "order id differs"),
+        (_eq(relay_id, want.relay_request_id), "order Relay request id differs"),
+        (_eq(payer, want.payer), "order payer differs"),
+        (_eq(depository, want.depository), "order depository differs"),
+        (deposit == want.deposit_amount, "order deposit differs"),
+        (fee == want.fee_amount, "order fee differs"),
+        (_eq(fee_safe, want.fee_safe), "order fee Safe differs"),
+        (deadline == want.deadline, "order deadline differs"),
+        (_eq(payer, allowed.buyer), "order payer is not the buyer"),
+        (any(_eq(x, depository) for x in allowed.depositories), "order depository unknown"),
+        (_eq(fee_safe, allowed.fee_safe), "order fee Safe unknown"),
+        (deposit != 0, "no deposit"),
+    ]
+    for ok, why in checks:
+        if not ok:
+            raise DecodeRefused(why)
+
+    p = c.permit
+    names = sorted(p.types.keys())
+    types_ok = (
+        p.primary_type == "Permit"
+        and _same_fields(p.types.get("Permit"), PERMIT_TYPES["Permit"])
+        and (
+            len(names) == 1
+            or (
+                len(names) == 2
+                and names[0] == "EIP712Domain"
+                and _same_fields(p.types.get("EIP712Domain"), _EIP712_DOMAIN_TYPE)
+            )
+        )
+    )
+    if not types_ok:
+        raise DecodeRefused("the signature asked for is not a USDG permit")
+    # the TypeScript check compares with ===: a number 4663, never a string or a bool
+    if type(p.chain_id) is not int or p.chain_id != PERMIT_CHAIN_ID:
+        raise DecodeRefused("permit for another chain")
+    if not _eq(p.verifying_contract, allowed.usdg):
+        raise DecodeRefused("permit for another token")
+    if not _eq(p.owner, allowed.buyer):
+        raise DecodeRefused("permit owner is not the buyer")
+    if not _eq(p.spender, checkout):
+        raise DecodeRefused("permit spender is not the checkout")
+    total = deposit + fee
+    if p.value != total:
+        raise DecodeRefused("permit amount is not deposit plus fee")
+    if p.deadline > deadline:
+        raise DecodeRefused("permit outlives the order")
+    if permit_deadline != p.deadline:
+        raise DecodeRefused("permit deadline differs from the call")
+    if total > shown_total:
+        raise DecodeRefused("more than the total shown")
+    return DecodedBatch(
+        lines=[Line("permit", p.value), Line("deposit", deposit), Line("fee", fee)], total_out=total
+    )
+
+
 def decode_checkout_batch(
-    calls: Sequence[Call], allowed: Allowed, shown_total: int, unit: Unit = "USDG"
+    calls: Sequence[Call],
+    allowed: Allowed,
+    shown_total: int,
+    unit: Unit = "USDG",
+    contract: ContractMode | None = None,
 ) -> DecodedBatch:
     """USDG: approve + depositErc20 + USDG fee transfer, no ETH anywhere.
-    ETH: depositNative carrying the ETH + a plain ETH transfer of the fee to the fee Safe, no token calls."""
+    ETH: depositNative carrying the ETH + a plain ETH transfer of the fee to the fee Safe, no token calls.
+    ``contract`` given: contract mode (one KestrelCheckout.payWithPermit call and its USDG permit)."""
+    if contract is not None:
+        return _decode_contract(calls, allowed, shown_total, unit, contract)
 
     def refuse(why: str) -> DecodeRefused:
         return DecodeRefused(why)

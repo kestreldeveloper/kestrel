@@ -67,6 +67,8 @@ const envSchema = z.object({
   USDG_ADDRESS: address.default('0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168'),
   PERMIT2_ADDRESS: address.default('0x000000000022D473030F116dDEE9F6B43aC78BA3'),
   FEE_SAFE_ADDRESS: optionalAddress,
+  /** KestrelCheckout on this chain. Set: USDG orders also offer the one-transaction permit path. Empty: batch only. */
+  CHECKOUT_ADDRESS: optionalAddress,
 
   // Todo 02: card Provider (spec section 2). Mock until a Provider is chosen (BACKLOG C1).
   PROVIDER_MODE: z.enum(['mock', 'live']).default('mock'),
@@ -178,6 +180,19 @@ const envSchema = z.object({
   SPONSOR_PER_ORG_DAILY_OPS: z.coerce.number().int().min(0).max(1000).default(10),
   /** ERC-4337 bundler (and paymaster) JSON-RPC URL. It carries an API key, so it is a secret. */
   BUNDLER_URL: z.string().default(''),
+
+  // Outgoing webhooks (spec section 5). The key encrypts each endpoint's signing secret (AES-256-GCM): 32 bytes as 64
+  // hex characters or base64. Empty: endpoints cannot be created and nothing is delivered.
+  WEBHOOK_SECRET_KEY: z
+    .string()
+    .default('')
+    .refine(
+      (v) =>
+        v === '' ||
+        /^[0-9a-fA-F]{64}$/.test(v) ||
+        (/^[A-Za-z0-9+/_-]{43}=?$/.test(v) && Buffer.from(v, 'base64').length === 32),
+      'WEBHOOK_SECRET_KEY: 32 bytes as hex or base64',
+    ),
 });
 
 type Env = z.infer<typeof envSchema>;
@@ -189,6 +204,7 @@ const SECRET_KEYS = [
   'PROVIDER_WEBHOOK_SECRET',
   'TELEGRAM_BOT_TOKEN',
   'BUNDLER_URL',
+  'WEBHOOK_SECRET_KEY',
 ] as const;
 
 type SecretKey = (typeof SECRET_KEYS)[number];

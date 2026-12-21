@@ -21,9 +21,11 @@ export function DecodedLines({
   const label = (kind: string) =>
     kind === 'approve'
       ? 'Approve the Relay depository to take'
-      : kind === 'deposit'
-        ? 'Deposit to Relay (pays the card invoice)'
-        : `Kestrel fee to the fee Safe${feeTo ? ` ${feeTo.slice(0, 6)}…${feeTo.slice(-4)}` : ''}`;
+      : kind === 'permit'
+        ? 'Permit signature: the Kestrel checkout contract may take, once'
+        : kind === 'deposit'
+          ? 'Deposit to Relay (pays the card invoice)'
+          : `Kestrel fee to the fee Safe${feeTo ? ` ${feeTo.slice(0, 6)}…${feeTo.slice(-4)}` : ''}`;
   return (
     <table className="decoded">
       <caption>What your wallet will be asked to sign, decoded by this site</caption>

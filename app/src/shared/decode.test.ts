@@ -1,6 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { encodeFunctionData, erc20Abi, type Hex, parseAbi } from 'viem';
-import { type Allowed, type Call, DecodeRefused, decodeCheckoutBatch } from './decode';
+import { encodeFunctionData, erc20Abi, type Hex, pad, parseAbi } from 'viem';
+import {
+  type Allowed,
+  type Call,
+  type ContractMode,
+  type ContractOrder,
+  checkoutPayAbi,
+  contractFromWire,
+  DecodeRefused,
+  decodeCheckoutBatch,
+  PERMIT_TYPES,
+  type PermitTypedData,
+} from './decode';
 
 const USDG = '0x5fc5360d0400a0fd4f2af552add042d716f1d168' as const;
 const DEP = '0x4cd00e387622c35bddb9b4c962c136462338bc31' as const;
@@ -50,5 +61,270 @@ describe('decodeCheckoutBatch', () => {
       value: 0n,
     };
     expect(decodeCheckoutBatch([approve, dep], allowed, 10n).totalOut).toBe(10n);
+  });
+});
+
+describe('decodeCheckoutBatch, contract mode (KestrelCheckout.payWithPermit)', () => {
+  const CHECKOUT = '0x00000000000000000000000000000000c0ffee01' as const;
+  const OTHER = '0x2222222222222222222222222222222222222222' as const;
+  const DEPOSIT = 52_330_000n;
+  const FEE = 750_000n;
+  const DEADLINE = 1_800_000_000n;
+  const cAllowed: Allowed = { ...allowed, checkout: CHECKOUT };
+  const order = (over: Partial<ContractOrder> = {}): ContractOrder => ({
+    orderId: pad('0x0123456789abcdef0123456789abcdef', { size: 32 }),
+    relayRequestId: ID,
+    payer: BUYER,
+    depository: DEP,
+    depositAmount: DEPOSIT,
+    feeAmount: FEE,
+    feeSafe: SAFE,
+    deadline: DEADLINE,
+    ...over,
+  });
+  const permit = (
+    m: Partial<PermitTypedData['message']> = {},
+    over: Partial<PermitTypedData> = {},
+  ): PermitTypedData => ({
+    domain: { name: 'Global Dollar', version: '1', chainId: 4663, verifyingContract: USDG },
+    types: PERMIT_TYPES,
+    primaryType: 'Permit',
+    message: { owner: BUYER, spender: CHECKOUT, value: DEPOSIT + FEE, nonce: 0n, deadline: DEADLINE, ...m },
+    ...over,
+  });
+  const call = (o = order(), permitDeadline = DEADLINE, to: Hex = CHECKOUT, value = 0n): Call => ({
+    to,
+    data: encodeFunctionData({
+      abi: checkoutPayAbi,
+      functionName: 'payWithPermit',
+      args: [
+        { ...o, payer: o.payer as Hex, depository: o.depository as Hex, feeSafe: o.feeSafe as Hex },
+        permitDeadline,
+        27,
+        pad('0x11', { size: 32 }),
+        pad('0x22', { size: 32 }),
+      ],
+    }),
+    value,
+  });
+  const run = (
+    calls: Call[],
+    o: { allowed?: Allowed; shown?: bigint; unit?: 'USDG' | 'ETH'; mode?: ContractMode } = {},
+  ) =>
+    refusal(() =>
+      decodeCheckoutBatch(
+        calls,
+        o.allowed ?? cAllowed,
+        o.shown ?? DEPOSIT + FEE,
+        o.unit ?? 'USDG',
+        o.mode ?? { order: order(), permit: permit() },
+      ),
+    );
+
+  test('the call template and its permit pass: permit, deposit, fee; total is deposit + fee', () => {
+    const d = decodeCheckoutBatch([call()], cAllowed, DEPOSIT + FEE, 'USDG', {
+      order: order(),
+      permit: permit(),
+    });
+    expect(d.totalOut).toBe(DEPOSIT + FEE);
+    expect(d.lines).toEqual([
+      { kind: 'permit', amount: DEPOSIT + FEE },
+      { kind: 'deposit', amount: DEPOSIT },
+      { kind: 'fee', amount: FEE },
+    ]);
+  });
+  test('the selector is payWithPermit (0xcf406189)', () => {
+    expect(call().data.slice(0, 10)).toBe('0xcf406189');
+  });
+  test('an EIP712Domain entry in types is fine when it is the standard one', () => {
+    const types = {
+      EIP712Domain: [
+        { name: 'name', type: 'string' },
+        { name: 'version', type: 'string' },
+        { name: 'chainId', type: 'uint256' },
+        { name: 'verifyingContract', type: 'address' },
+      ],
+      ...PERMIT_TYPES,
+    };
+    expect(run([call()], { mode: { order: order(), permit: permit({}, { types }) } })).toBe('accepted');
+  });
+  test('the wire form parses to the same mode', () => {
+    const w = {
+      order: {
+        orderId: order().orderId,
+        relayRequestId: ID,
+        payer: BUYER,
+        depository: DEP,
+        depositAmount: DEPOSIT.toString(),
+        feeAmount: FEE.toString(),
+        feeSafe: SAFE,
+        deadline: DEADLINE.toString(),
+      },
+      permitTypedData: {
+        domain: permit().domain,
+        types: { Permit: PERMIT_TYPES.Permit.map((f) => ({ ...f })) },
+        primaryType: 'Permit',
+        message: {
+          owner: BUYER,
+          spender: CHECKOUT,
+          value: (DEPOSIT + FEE).toString(),
+          nonce: '0',
+          deadline: DEADLINE.toString(),
+        },
+      },
+    };
+    expect(run([call()], { mode: contractFromWire(w) })).toBe('accepted');
+    expect(refusal(() => contractFromWire({ ...w, order: { ...w.order, depositAmount: 'lots' } }))).toBe(
+      'the contract payment does not parse',
+    );
+  });
+
+  const refusals: [string, () => string][] = [
+    ['the checkout contract takes USDG only', () => run([call()], { unit: 'ETH' })],
+    ['no checkout contract is configured', () => run([call()], { allowed })],
+    ['unexpected number of calls', () => run([call(), call()])],
+    ['unexpected number of calls', () => run([])],
+    ['call to an unknown contract', () => run([call(order(), DEADLINE, OTHER)])],
+    ['sends ETH', () => run([call(order(), DEADLINE, CHECKOUT, 1n)])],
+    ['unknown checkout call', () => run([{ to: CHECKOUT, data: '0xdeadbeef', value: 0n }])],
+    [
+      'unknown checkout call',
+      () => run([{ to: CHECKOUT, data: call().data.slice(0, -2) as Hex, value: 0n }]),
+    ],
+    [
+      'unknown checkout call',
+      () =>
+        run([
+          {
+            to: CHECKOUT,
+            data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [CHECKOUT, 1n] }),
+            value: 0n,
+          },
+        ]),
+    ],
+    ['order id differs', () => run([call(order({ orderId: pad('0x01', { size: 32 }) }))])],
+    [
+      'order Relay request id differs',
+      () => run([call(order({ relayRequestId: pad('0x02', { size: 32 }) }))]),
+    ],
+    ['order payer differs', () => run([call(order({ payer: OTHER }))])],
+    ['order depository differs', () => run([call(order({ depository: OTHER }))])],
+    ['order deposit differs', () => run([call(order({ depositAmount: DEPOSIT + 1n }))])],
+    ['order fee differs', () => run([call(order({ feeAmount: FEE + 1n }))])],
+    ['order fee Safe differs', () => run([call(order({ feeSafe: OTHER }))])],
+    ['order deadline differs', () => run([call(order({ deadline: DEADLINE + 1n }))])],
+    [
+      'order payer is not the buyer',
+      () =>
+        run([call(order({ payer: OTHER }))], {
+          mode: { order: order({ payer: OTHER }), permit: permit({ owner: OTHER }) },
+        }),
+    ],
+    [
+      'order depository unknown',
+      () =>
+        run([call(order({ depository: OTHER }))], {
+          mode: { order: order({ depository: OTHER }), permit: permit() },
+        }),
+    ],
+    [
+      'order fee Safe unknown',
+      () =>
+        run([call(order({ feeSafe: OTHER }))], {
+          mode: { order: order({ feeSafe: OTHER }), permit: permit() },
+        }),
+    ],
+    [
+      'no deposit',
+      () =>
+        run([call(order({ depositAmount: 0n }))], {
+          mode: { order: order({ depositAmount: 0n }), permit: permit({ value: FEE }) },
+        }),
+    ],
+    [
+      'the signature asked for is not a USDG permit',
+      () => run([call()], { mode: { order: order(), permit: permit({}, { primaryType: 'Transfer' }) } }),
+    ],
+    [
+      'the signature asked for is not a USDG permit',
+      () =>
+        run([call()], {
+          mode: {
+            order: order(),
+            permit: permit(
+              {},
+              {
+                types: { Permit: [...PERMIT_TYPES.Permit.slice(0, 4), { name: 'expiry', type: 'uint256' }] },
+              },
+            ),
+          },
+        }),
+    ],
+    [
+      'the signature asked for is not a USDG permit',
+      () =>
+        run([call()], {
+          mode: {
+            order: order(),
+            permit: permit({}, { types: { ...PERMIT_TYPES, Extra: [{ name: 'x', type: 'uint256' }] } }),
+          },
+        }),
+    ],
+    [
+      'permit for another chain',
+      () =>
+        run([call()], {
+          mode: { order: order(), permit: permit({}, { domain: { ...permit().domain, chainId: 1 } }) },
+        }),
+    ],
+    [
+      'permit for another token',
+      () =>
+        run([call()], {
+          mode: {
+            order: order(),
+            permit: permit({}, { domain: { ...permit().domain, verifyingContract: OTHER } }),
+          },
+        }),
+    ],
+    [
+      'permit owner is not the buyer',
+      () => run([call()], { mode: { order: order(), permit: permit({ owner: OTHER }) } }),
+    ],
+    [
+      'permit spender is not the checkout',
+      () => run([call()], { mode: { order: order(), permit: permit({ spender: DEP }) } }),
+    ],
+    [
+      'permit amount is not deposit plus fee',
+      () => run([call()], { mode: { order: order(), permit: permit({ value: DEPOSIT + FEE + 1n }) } }),
+    ],
+    [
+      'permit amount is not deposit plus fee',
+      () => run([call()], { mode: { order: order(), permit: permit({ value: DEPOSIT + FEE - 1n }) } }),
+    ],
+    [
+      'permit outlives the order',
+      () =>
+        run([call(order(), DEADLINE + 1n)], {
+          mode: { order: order(), permit: permit({ deadline: DEADLINE + 1n }) },
+        }),
+    ],
+    ['permit deadline differs from the call', () => run([call(order(), DEADLINE - 1n)])],
+    ['more than the total shown', () => run([call()], { shown: DEPOSIT + FEE - 1n })],
+  ];
+  for (const [why, f] of refusals) test(`refuses: ${why}`, () => expect(f()).toBe(why));
+
+  test('a shorter permit deadline than the order is fine when the call carries it', () => {
+    expect(
+      run([call(order(), DEADLINE - 60n)], {
+        mode: { order: order(), permit: permit({ deadline: DEADLINE - 60n }) },
+      }),
+    ).toBe('accepted');
+  });
+  test('without a contract section the batch mode is unchanged (a payWithPermit call is unknown)', () => {
+    expect(refusal(() => decodeCheckoutBatch([call()], cAllowed, 10n ** 12n))).toBe(
+      'call to an unknown contract',
+    );
   });
 });

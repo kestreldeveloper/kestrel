@@ -11,9 +11,17 @@ import { ErrorBox, Loading, Notice } from '../components/ui';
 import { WalletButton } from '../components/WalletButton';
 import { CHAIN_ID, config } from '../config';
 import { ApiError, api, type PayAsset, type Checkout as Quote } from '../lib/api';
-import { type DecodedBatch, DecodeRefused, decodeCheckoutBatch } from '../lib/decode';
+import { type Allowed, type DecodedBatch, DecodeRefused, decodeCheckoutBatch } from '../lib/decode';
 import { describeFee, eth, ethWithUsd, parseUsd, usd, usdg } from '../lib/money';
-import { decodeAndSend, paymentHashes, toCalls, walletError } from '../lib/pay';
+import {
+  decodeAndSend,
+  decodeContract,
+  paymentHashes,
+  signAndSendContract,
+  supportsAtomic,
+  toCalls,
+  walletError,
+} from '../lib/pay';
 
 const EMAIL_RE = /^[^\s@,]{1,64}@[^\s@,]+\.[^\s@,]{2,}$/;
 
@@ -28,6 +36,14 @@ function shownTotalOf(q: Quote): { unit: PayAsset; total: bigint } {
   // biome-ignore lint/complexity/useMathMinMax: bigint, Math.min does not take bigints
   return { unit, total: fromPay < fromFees ? fromPay : fromFees };
 }
+
+const allowedFor = (buyer: string): Allowed => ({
+  buyer,
+  usdg: config.usdg,
+  depositories: config.relayDepositories,
+  feeSafe: config.feeSafe ?? '',
+  checkout: config.checkout,
+});
 
 export function Checkout() {
   const [params] = useSearchParams();
@@ -111,25 +127,30 @@ export function Checkout() {
     }
   }, [address, productId, amount, email, name, payWith]);
 
+  // Wallets that batch atomically sign the 3-call batch; others use the KestrelCheckout path when the quote offers it
+  // (one permit signature, one transaction). Unknown until the wallet answers: the batch decode is shown meanwhile.
+  const [atomic, setAtomic] = useState<boolean | null>(null);
+  useEffect(() => {
+    setAtomic(null);
+    if (!address) return;
+    let live = true;
+    void supportsAtomic(address, CHAIN_ID).then((a) => {
+      if (live) setAtomic(a);
+    });
+    return () => {
+      live = false;
+    };
+  }, [address]);
+  const contractPath = !!quote?.contract && !!config.checkout && atomic === false;
+
   // decode before sign: run on the exact calls the API returned, for the wallet that is connected now
   const decode = useMemo((): { ok: DecodedBatch } | { refused: string } | null => {
     if (!quote || !address) return null;
     const { unit, total } = shownTotalOf(quote);
     try {
-      return {
-        ok: decodeCheckoutBatch(
-          toCalls(quote.calls),
-          {
-            buyer: address,
-            usdg: config.usdg,
-            depositories: config.relayDepositories,
-            feeSafe: config.feeSafe ?? '',
-            checkout: config.checkout,
-          },
-          total,
-          unit,
-        ),
-      };
+      if (contractPath && quote.contract)
+        return { ok: decodeContract(quote.contract, allowedFor(address), total).decoded };
+      return { ok: decodeCheckoutBatch(toCalls(quote.calls), allowedFor(address), total, unit) };
     } catch (e) {
       return {
         refused:
@@ -138,7 +159,7 @@ export function Checkout() {
             : 'Will not ask for a signature: the payment could not be read.',
       };
     }
-  }, [quote, address]);
+  }, [quote, address, contractPath]);
 
   // re-quote once when the 15-minute lock ends while the buyer is still reviewing
   useEffect(() => {
@@ -168,22 +189,28 @@ export function Checkout() {
     setPayError(null);
     setPhase('signing');
     try {
-      const res = await decodeAndSend({
-        account: address,
-        chainId: CHAIN_ID,
-        calls: quote.calls,
-        allowed: {
-          buyer: address,
-          usdg: config.usdg,
-          depositories: config.relayDepositories,
-          feeSafe: config.feeSafe ?? '',
-          checkout: config.checkout,
-        },
-        shownTotal: total,
-        unit,
-        stillValid: () => msLeft(quote.lockedUntil, Date.now()) > 0,
-        onStep: setStep,
-      });
+      const stillValid = () => msLeft(quote.lockedUntil, Date.now()) > 0;
+      const res =
+        contractPath && quote.contract
+          ? await signAndSendContract({
+              account: address,
+              chainId: CHAIN_ID,
+              contract: quote.contract,
+              allowed: allowedFor(address),
+              shownTotal: total,
+              stillValid,
+              onStep: setStep,
+            })
+          : await decodeAndSend({
+              account: address,
+              chainId: CHAIN_ID,
+              calls: quote.calls,
+              allowed: allowedFor(address),
+              shownTotal: total,
+              unit,
+              stillValid,
+              onStep: setStep,
+            });
       const sentHashes = paymentHashes(decode.ok, res);
       let note = '';
       if (sentHashes.length > 0) {
@@ -419,6 +446,13 @@ export function Checkout() {
                 </p>
               )}
               {decode && 'ok' in decode && <DecodedLines decoded={decode.ok} unit={unit} />}
+              {decode && 'ok' in decode && contractPath && (
+                <p className="small muted">
+                  Your wallet signs one USDG permit for exactly this amount, then sends one transaction to the
+                  Kestrel checkout contract, which pays the Relay deposit and the fee in that same
+                  transaction.
+                </p>
+              )}
               {decode && 'refused' in decode && (
                 <Notice tone="error">
                   <strong>{decode.refused}.</strong> The payment returned by the server does not match what

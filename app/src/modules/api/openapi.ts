@@ -35,6 +35,51 @@ const error = {
 } as const;
 const json = (schema: object) => ({ 'application/json': { schema } });
 
+const hex32 = { type: 'string', pattern: '^0x[0-9a-fA-F]{64}$' } as const;
+const units = { type: 'string', pattern: '^\\d+$' } as const;
+/** KestrelCheckout path (USDG orders while the contract is configured): one permit signature, one transaction. */
+const CheckoutContract = {
+  type: 'object',
+  description:
+    'For wallets without atomic batching. Decode `call` against `order` and `permitTypedData` (decode before sign), ' +
+    'sign `permitTypedData` (EIP-2612 USDG permit: owner = buyer, spender = `address`, value = deposit + fee), put ' +
+    'v, r, s into `call` (zero in the template), send that one transaction, then POST its hash to /submitted.',
+  required: ['address', 'order', 'orderHash', 'permitTypedData', 'call'],
+  properties: {
+    address,
+    order: {
+      type: 'object',
+      properties: {
+        orderId: hex32,
+        relayRequestId: hex32,
+        payer: address,
+        depository: address,
+        depositAmount: units,
+        feeAmount: units,
+        feeSafe: address,
+        deadline: units,
+      },
+    },
+    orderHash: hex32,
+    permitTypedData: {
+      type: 'object',
+      properties: {
+        domain: {
+          type: 'object',
+          properties: { name: str, version: str, chainId: { type: 'integer' }, verifyingContract: address },
+        },
+        types: { type: 'object' },
+        primaryType: { const: 'Permit' },
+        message: {
+          type: 'object',
+          properties: { owner: address, spender: address, value: units, nonce: units, deadline: units },
+        },
+      },
+    },
+    call,
+  },
+} as const;
+
 const Order = {
   type: 'object',
   required: ['orderId', 'status', 'lockedUntil', 'fees', 'pay', 'relayRequestId', 'batchHash', 'calls'],
@@ -61,6 +106,7 @@ const Order = {
     relayRequestId: str,
     batchHash: str,
     calls: { type: 'array', items: call },
+    contract: CheckoutContract,
   },
 } as const;
 
@@ -310,6 +356,191 @@ function orgPaths() {
         responses: { '200': ok('Revoked key'), '404': error, ...orgAuth },
       },
     },
+    ...webhookPaths(),
+  };
+}
+
+// Outgoing webhooks (spec section 5). Managed by an org owner (signed in) or an API key with `webhooks:write`.
+const WEBHOOK_EVENT_TYPES = [
+  'card.delivered',
+  'card.activated',
+  'card.failed',
+  'batch.completed',
+  'order.paid',
+  'order.review',
+] as const;
+const Webhook = {
+  type: 'object',
+  properties: {
+    webhookId: str,
+    url: str,
+    events: { type: 'array', items: { enum: WEBHOOK_EVENT_TYPES } },
+    active: { type: 'boolean' },
+    disabledReason: { type: ['string', 'null'], enum: ['owner', 'failing', null] },
+    disabledAt: { type: ['string', 'null'], format: 'date-time' },
+    consecutiveFailures: { type: 'integer' },
+    createdAt: { type: 'string', format: 'date-time' },
+    secretRotatedAt: { type: ['string', 'null'], format: 'date-time' },
+  },
+} as const;
+const WebhookWithSecret = {
+  ...Webhook,
+  properties: {
+    ...Webhook.properties,
+    secret: {
+      type: 'string',
+      pattern: '^whsec_',
+      description: 'The signing secret. Shown only in this answer.',
+    },
+    notice: str,
+  },
+} as const;
+const webhookHeaders = {
+  'kestrel-signature': {
+    description:
+      't=<unix seconds>,v1=<hex HMAC-SHA256(secret, t + "." + raw body)>. Reject t more than 300 s off.',
+    required: true,
+    schema: str,
+  },
+  'kestrel-event-id': {
+    description: 'The event id (evt_...); the same on every retry.',
+    required: true,
+    schema: str,
+  },
+} as const;
+
+function webhookEvent(type: string, data: object, description: string) {
+  return {
+    post: {
+      summary: type,
+      description:
+        `${description} POSTed as JSON to every active endpoint subscribed to ${type}, one at a time per endpoint, ` +
+        'oldest event first; a 2xx within 10 s is success. Up to 8 attempts over about 24 hours; redirects are not ' +
+        'followed. Ids, statuses and last 4 only: never a card number, an email or a name.',
+      parameters: Object.entries(webhookHeaders).map(([name, h]) => ({ name, in: 'header', ...h })),
+      requestBody: {
+        required: true,
+        content: json({
+          type: 'object',
+          required: ['id', 'type', 'created', 'data'],
+          properties: {
+            id: { type: 'string', pattern: '^evt_[0-9a-f]{32}$' },
+            type: { const: type },
+            created: { type: 'integer', description: 'Unix seconds when the event happened' },
+            data,
+          },
+        }),
+      },
+      responses: { '200': { description: 'Any 2xx acknowledges the event' } },
+    },
+  };
+}
+
+const orderEventData = (status: string, extra: Record<string, unknown> = {}) => ({
+  type: 'object',
+  required: ['orderId', 'status'],
+  properties: { orderId: str, status: { const: status }, ...extra },
+});
+const cardEventData = (status: string) => ({
+  type: 'object',
+  required: ['orderId', 'status', 'cardId'],
+  properties: { orderId: str, status: { const: status }, cardId: str, last4: str, supportId: str },
+});
+
+/** OpenAPI 3.1 `webhooks`: the events Kestrel sends. */
+export function webhookEvents() {
+  return {
+    'order.paid': webhookEvent(
+      'order.paid',
+      orderEventData('paid'),
+      'The card Provider was paid for the order.',
+    ),
+    'order.review': webhookEvent(
+      'order.review',
+      orderEventData('review', { supportId: str }),
+      'The order needs a person (do not pay again); quote the support id.',
+    ),
+    'card.delivered': webhookEvent('card.delivered', cardEventData('delivered'), 'The card was emailed.'),
+    'card.activated': webhookEvent(
+      'card.activated',
+      cardEventData('activated'),
+      'The recipient activated the card.',
+    ),
+    'card.failed': webhookEvent(
+      'card.failed',
+      cardEventData('failed'),
+      'The card could not be issued or delivered.',
+    ),
+    'batch.completed': webhookEvent(
+      'batch.completed',
+      {
+        type: 'object',
+        required: ['batchId', 'status', 'rows', 'ok', 'failed'],
+        properties: {
+          batchId: str,
+          status: str,
+          rows: { type: 'integer' },
+          ok: { type: 'integer' },
+          failed: { type: 'integer' },
+        },
+      },
+      'Every row of a bulk batch reached a final state.',
+    ),
+  };
+}
+
+function webhookPaths() {
+  const hookId = pathId('hookId');
+  return {
+    '/v1/orgs/{id}/webhooks': {
+      get: {
+        summary: 'Webhook endpoints (no secrets)',
+        parameters: [orgId],
+        responses: {
+          '200': {
+            description: 'Endpoints',
+            content: json({ type: 'object', properties: { webhooks: { type: 'array', items: Webhook } } }),
+          },
+          ...orgAuth,
+        },
+      },
+      post: {
+        summary: 'Add a webhook endpoint; the signing secret is shown once',
+        description:
+          'https on port 443 only, no user name or password in the URL, and the host must resolve to public ' +
+          'addresses only (checked again before every delivery). 409 when the server has no webhook signing key.',
+        parameters: [orgId],
+        requestBody: body(['url', 'events'], {
+          url: { type: 'string', format: 'uri' },
+          events: { type: 'array', minItems: 1, items: { enum: WEBHOOK_EVENT_TYPES } },
+        }),
+        responses: {
+          '201': { description: 'Endpoint and its secret', content: json(WebhookWithSecret) },
+          '400': error,
+          '409': error,
+          ...orgAuth,
+        },
+      },
+    },
+    '/v1/orgs/{id}/webhooks/{hookId}/disable': {
+      post: {
+        summary: 'Disable an endpoint; deliveries still waiting are dropped',
+        parameters: [orgId, hookId],
+        responses: { '200': { description: 'Endpoint', content: json(Webhook) }, '404': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/webhooks/{hookId}/rotate': {
+      post: {
+        summary: 'Replace the signing secret; the new one is shown once and the old one stops at once',
+        parameters: [orgId, hookId],
+        responses: {
+          '200': { description: 'Endpoint and its new secret', content: json(WebhookWithSecret) },
+          '404': error,
+          '409': error,
+          ...orgAuth,
+        },
+      },
+    },
   };
 }
 
@@ -467,6 +698,7 @@ export function openApiDocument() {
       },
       ...orgPaths(),
     },
+    webhooks: webhookEvents(),
   };
 }
 

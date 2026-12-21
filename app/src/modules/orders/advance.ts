@@ -1,22 +1,27 @@
-import type { Hex } from 'viem';
+import { decodeFunctionData, type Hex } from 'viem';
 import { config } from '../../config';
 import type { OrderStatus } from '../../db/schema';
 import { sendAlert } from '../../lib/alerts';
 import { logger } from '../../lib/logger';
 import { getRedis } from '../../lib/redis';
 import { publicClient } from '../../lib/viem';
+import { hashOrder, orderIdBytes32 } from '../checkout/contract';
+import { depositoryAbi } from '../checkout/guard';
 import { type CardProvider, getProvider, ProviderError } from '../provider';
 import { type RelayRequestState, relayRequestStatus } from '../relay/client';
 import {
+  checkContractLanded,
   checkLanded,
   checkNativeLanded,
   type LandedResult,
   type ReceiptReader,
   readReceipt,
   readSent,
+  touchesCheckout,
 } from './landed';
 import { matchRelayRefund } from './relay-refund';
 import {
+  type BuiltOpRow,
   claimIssueAttempt,
   getOpenBuiltOp,
   getOrder,
@@ -37,6 +42,8 @@ import {
 export const orderSettings = {
   usdg: () => config.USDG_ADDRESS,
   allowedDepositories: () => config.RELAY_ALLOWED_TARGETS,
+  /** KestrelCheckout; empty: no order can land on the contract path. */
+  checkout: () => config.CHECKOUT_ADDRESS,
   /** Robinhood Chain; a local fork (31337) carries 4663 state. */
   chainId: () => config.CHAIN_ID,
   /** A landed route or an unpaid invoice older than this goes to review (spec: 30 minutes). */
@@ -90,6 +97,33 @@ async function toReview(order: OrderRow, reason: ReviewReason, detail: Record<st
 /** USD micros of the Relay deposit (for ETH, priced at the order's Chainlink price). */
 const depositUsd = (o: OrderRow) => o.totalMicros - o.kestrelFeeMicros;
 
+/**
+ * The KestrelCheckout order rebuilt from the stored row (what the service signed off and the buyer's call carries):
+ * the deposit id comes from the stored depositErc20 call, deadline = the price lock in seconds. Null if unreadable.
+ */
+function contractOrderHash(order: OrderRow, op: BuiltOpRow): { orderHash: Hex; depositId: Hex } | null {
+  const deposit = (op.calls as { data: Hex }[])[1];
+  if (!deposit) return null;
+  try {
+    const d = decodeFunctionData({ abi: depositoryAbi, data: deposit.data });
+    if (d.functionName !== 'depositErc20') return null;
+    const depositId = (d.args as readonly [string, string, bigint, Hex])[3].toLowerCase() as Hex;
+    const orderHash = hashOrder({
+      orderId: orderIdBytes32(order.id),
+      relayRequestId: depositId,
+      payer: order.payerAddress,
+      depository: op.depository,
+      depositAmount: op.amountIn,
+      feeAmount: op.feeAmount,
+      feeSafe: op.feeRecipient,
+      deadline: BigInt(Math.floor(order.lockedUntil.getTime() / 1000)),
+    });
+    return { orderHash, depositId };
+  } catch {
+    return null;
+  }
+}
+
 const ageSec = (since: Date | null) => (since ? (orderDeps.now() - since.getTime()) / 1000 : 0);
 
 /** built: landed check on the submitted tx, else expiry. */
@@ -100,6 +134,7 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
 
   if (op.txHash && (op.txState === 'submitted' || op.txState === 'none')) {
     let result: LandedResult | null;
+    let path: 'batch' | 'contract' = 'batch';
     if (order.payWith === 'ETH') {
       const hashes = [op.txHash, op.feeTxHash].filter((h): h is string => !!h) as Hex[];
       const sent = await Promise.all(hashes.map((h) => readSent(orderDeps.receipts(), h)));
@@ -128,17 +163,37 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
             logs: receipts.flatMap((r) => r?.logs ?? []),
             blockNumber: receipts.reduce((m, r) => (r && r.blockNumber > m ? r.blockNumber : m), 0n),
           };
-      result = receipt
-        ? checkLanded(receipt, {
-            usdg: orderSettings.usdg(),
-            buyer: order.payerAddress,
-            depository: op.depository,
-            amountIn: op.amountIn,
-            feeRecipient: op.feeRecipient,
-            feeAmount: op.feeAmount,
-            allowedDepositories: orderSettings.allowedDepositories(),
-          })
-        : null;
+      const checkout = orderSettings.checkout();
+      if (receipt && hashes.length === 1 && touchesCheckout(receipt.logs, checkout)) {
+        // KestrelCheckout path (payWithPermit): judged by the r1a 6-point receipt rule, never by the batch rule
+        path = 'contract';
+        const rebuilt = contractOrderHash(order, op);
+        result = rebuilt
+          ? checkContractLanded(receipt, {
+              checkout,
+              usdg: orderSettings.usdg(),
+              buyer: order.payerAddress,
+              orderHash: rebuilt.orderHash,
+              depositId: rebuilt.depositId,
+              depository: op.depository,
+              depositAmount: op.amountIn,
+              feeSafe: op.feeRecipient,
+              feeAmount: op.feeAmount,
+              allowedDepositories: orderSettings.allowedDepositories(),
+            })
+          : { landed: false, reason: 'order_hash_mismatch' };
+      } else
+        result = receipt
+          ? checkLanded(receipt, {
+              usdg: orderSettings.usdg(),
+              buyer: order.payerAddress,
+              depository: op.depository,
+              amountIn: op.amountIn,
+              feeRecipient: op.feeRecipient,
+              feeAmount: op.feeAmount,
+              allowedDepositories: orderSettings.allowedDepositories(),
+            })
+          : null;
     }
     if (!result) {
       // Unknown yet. Past the invoice expiry plus the grace time, a person must look ("do not pay again").
@@ -156,6 +211,7 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
           {
             orderId: order.id,
             reason: result.reason,
+            path,
           },
         );
       return getOrder(order.id);
@@ -163,7 +219,8 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
     await setTxState(op.id, 'landed', null);
     const landed = await transition(order.id, 'built', 'landed', {
       actor: 'worker',
-      detail: { txHash: op.txHash, feeTxHash: op.feeTxHash, block: result.blockNumber.toString() },
+      // which way it was paid (batch or KestrelCheckout); built_ops has no column for it yet
+      detail: { txHash: op.txHash, feeTxHash: op.feeTxHash, block: result.blockNumber.toString(), path },
       also: async (tx) => {
         await postLedger(tx, {
           ref: `deposit:${order.id}`,

@@ -480,8 +480,51 @@ export const webhookEndpoints = pgTable(
     events: jsonb('events').$type<string[]>().notNull(),
     active: boolean('active').notNull().default(true),
     createdAt: ts('created_at').notNull().defaultNow(),
+    /** Failed delivery attempts in a row (reset by any success); at 20 the endpoint is disabled. */
+    consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+    disabledAt: ts('disabled_at'),
+    /** 'owner' (disabled by a member or key) or 'failing' (20 failed attempts in a row). */
+    disabledReason: text('disabled_reason'),
+    secretRotatedAt: ts('secret_rotated_at'),
   },
   (t) => [index('webhook_endpoints_org_idx').on(t.orgId)],
+);
+
+export const WEBHOOK_DELIVERY_STATUSES = ['pending', 'delivered', 'failed'] as const;
+
+/**
+ * One event for one endpoint. `body` is the exact JSON that is signed and sent (ids, statuses and last 4 only: never a
+ * card number, an email or a name). Attempts are made one at a time per endpoint, oldest event first.
+ */
+export const webhookDeliveries = pgTable(
+  'webhook_deliveries',
+  {
+    id: bigserial('id', { mode: 'bigint' }).primaryKey(),
+    endpointId: text('endpoint_id')
+      .notNull()
+      .references(() => webhookEndpoints.id),
+    orgId: text('org_id').notNull(),
+    /** evt_ + 32 hex, the same for every endpoint that gets the event. */
+    eventId: text('event_id').notNull(),
+    eventType: text('event_type').notNull(),
+    body: text('body').notNull(),
+    eventAt: ts('event_at').notNull(),
+    status: text('status', { enum: WEBHOOK_DELIVERY_STATUSES }).notNull().default('pending'),
+    attempts: integer('attempts').notNull().default(0),
+    /** HTTP status of the last attempt (null: no answer). */
+    lastCode: integer('last_code'),
+    /** Short reason of the last failed attempt (timeout, blocked_address, http_500, ...). */
+    lastError: text('last_error'),
+    nextAttemptAt: ts('next_attempt_at').notNull().defaultNow(),
+    lastAttemptAt: ts('last_attempt_at'),
+    deliveredAt: ts('delivered_at'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('webhook_deliveries_endpoint_event_uq').on(t.endpointId, t.eventId),
+    index('webhook_deliveries_due_idx').on(t.status, t.nextAttemptAt),
+    index('webhook_deliveries_endpoint_idx').on(t.endpointId, t.status, t.eventAt),
+  ],
 );
 
 /** A bulk CSV order (filled by the bulk lane). */

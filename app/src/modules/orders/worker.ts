@@ -3,6 +3,7 @@ import type { Redis } from 'ioredis';
 import { logger } from '../../lib/logger';
 import { createRedis } from '../../lib/redis';
 import { isSettlementJob, runSettlementJob, scheduleSettlementJobs } from '../settlement/jobs';
+import { isWebhookJob, runWebhookJob, scheduleWebhookJobs } from '../webhooks/jobs';
 import { advanceOrder, orderSettings } from './advance';
 import { drainProviderEvents } from './events';
 import { listByStatus } from './repository';
@@ -65,6 +66,7 @@ export async function processOrderJob(job: Job): Promise<unknown> {
       return pollTopups();
     default:
       if (isSettlementJob(job.name)) return runSettlementJob(job);
+      if (isWebhookJob(job.name)) return runWebhookJob(job);
       throw new Error(`unknown orders job ${job.name}`);
   }
 }
@@ -82,6 +84,7 @@ export async function startOrderWorker(opts: { concurrency?: number } = {}): Pro
   );
   await q.upsertJobScheduler('orders-topups', { every: orderSettings.topupsEveryMs }, { name: JOBS.topups });
   await scheduleSettlementJobs(q);
+  await scheduleWebhookJobs(q);
   const connection = createRedis();
   const worker = new Worker(ORDERS_QUEUE, processOrderJob, {
     connection,

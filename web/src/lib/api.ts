@@ -1,4 +1,5 @@
 import { config } from '../config';
+import type { WireContract } from './decode';
 import type { Fees } from './money';
 
 export type Product = {
@@ -56,6 +57,17 @@ export type Checkout = {
   relayRequestId: string;
   batchHash: `0x${string}`;
   calls: ApiCall[];
+  /** KestrelCheckout path (USDG, once the contract is live): one permit signature, then one transaction. */
+  contract?: CheckoutContract;
+};
+
+export type CheckoutContract = {
+  address: `0x${string}`;
+  order: WireContract['order'];
+  orderHash: `0x${string}`;
+  permitTypedData: WireContract['permitTypedData'];
+  /** payWithPermit with v, r, s zero; the site fills them from the permit signature. */
+  call: ApiCall;
 };
 
 export type Health = { ok: boolean; chainId?: number; version?: string };

@@ -249,3 +249,13 @@ describe('decodeCheckoutBatch, top-up from another chain', () => {
     );
   });
 });
+
+describe('contract mode (same file as the server)', () => {
+  it('this file is the server decode apart from its header comment', async () => {
+    const { readFileSync } = await import('node:fs');
+    const strip = (t: string) => t.split('\n').slice(5).join('\n');
+    const here = readFileSync(new URL('./decode.ts', import.meta.url), 'utf8');
+    const server = readFileSync(new URL('../../../app/src/shared/decode.ts', import.meta.url), 'utf8');
+    expect(strip(here)).toBe(strip(server));
+  });
+});

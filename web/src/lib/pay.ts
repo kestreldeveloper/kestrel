@@ -1,22 +1,34 @@
+import { decodeFunctionData, encodeFunctionData, type Hex, parseSignature } from 'viem';
 import {
   getCapabilities,
   sendCalls,
   sendTransaction,
+  signTypedData,
   waitForCallsStatus,
   waitForTransactionReceipt,
 } from 'wagmi/actions';
-import type { ApiCall } from './api';
-import { type Allowed, type Call, type DecodedBatch, decodeCheckoutBatch } from './decode';
+import type { ApiCall, CheckoutContract } from './api';
+import {
+  type Allowed,
+  type Call,
+  type ContractMode,
+  checkoutPayAbi,
+  contractFromWire,
+  type DecodedBatch,
+  decodeCheckoutBatch,
+  PERMIT_TYPES,
+} from './decode';
 import { wagmiConfig } from './wagmi';
 
 export const toCalls = (calls: ApiCall[]): Call[] =>
   calls.map((c) => ({ to: c.to, data: c.data, value: BigInt(c.value) }));
 
-export type SendResult = { hashes: `0x${string}`[]; batched: boolean };
+/** `contract`: the one KestrelCheckout transaction (its hash is the payment). */
+export type SendResult = { hashes: `0x${string}`[]; batched: boolean; contract?: boolean };
 
 type Step = (msg: string) => void;
 
-async function supportsAtomic(account: `0x${string}`, chainId: number): Promise<boolean> {
+export async function supportsAtomic(account: `0x${string}`, chainId: number): Promise<boolean> {
   try {
     const caps = (await getCapabilities(wagmiConfig, { account, chainId })) as {
       atomic?: { status?: string };
@@ -93,10 +105,93 @@ export async function decodeAndSend(opts: {
  * The hashes the server checks: the one batch hash, or (sent one by one) the deposit and fee transactions in that
  * order. The approve transaction is not sent: the deposit's own transfer proves it worked.
  */
-export function paymentHashes(decoded: DecodedBatch, res: { batched: boolean; hashes: string[] }): string[] {
-  if (res.batched) return res.hashes.slice(-1);
+export function paymentHashes(
+  decoded: DecodedBatch,
+  res: { batched: boolean; hashes: string[]; contract?: boolean },
+): string[] {
+  if (res.batched || res.contract) return res.hashes.slice(-1);
   const pick = (kind: 'deposit' | 'fee') => res.hashes[decoded.lines.findIndex((l) => l.kind === kind)];
   return [pick('deposit'), pick('fee')].filter((h): h is string => typeof h === 'string');
+}
+
+/** Puts the buyer's permit signature into the payWithPermit call template (v, r, s were zero). */
+export function fillPermitSignature(call: ApiCall, signature: Hex): ApiCall {
+  const d = decodeFunctionData({ abi: checkoutPayAbi, data: call.data });
+  const [order, deadline] = d.args;
+  const sig = parseSignature(signature);
+  const v = Number(sig.v ?? BigInt(sig.yParity + 27));
+  return {
+    ...call,
+    data: encodeFunctionData({
+      abi: checkoutPayAbi,
+      functionName: 'payWithPermit',
+      args: [order, deadline, v, sig.r, sig.s],
+    }),
+  };
+}
+
+/** The decode the screen shows for the contract path: the template call with its order and permit. */
+export function decodeContract(
+  contract: CheckoutContract,
+  allowed: Allowed,
+  shownTotal: bigint,
+  call: ApiCall = contract.call,
+): { mode: ContractMode; decoded: DecodedBatch } {
+  const mode = contractFromWire({ order: contract.order, permitTypedData: contract.permitTypedData });
+  return { mode, decoded: decodeCheckoutBatch(toCalls([call]), allowed, shownTotal, 'USDG', mode) };
+}
+
+/**
+ * KestrelCheckout path for wallets without atomic batching: decode, ONE permit signature (no transaction), decode the
+ * filled call again, then ONE transaction. Nothing reaches the wallet that the decode did not pass.
+ */
+export async function signAndSendContract(opts: {
+  account: `0x${string}`;
+  chainId: number;
+  contract: CheckoutContract;
+  allowed: Allowed;
+  shownTotal: bigint;
+  stillValid: () => boolean;
+  onStep: Step;
+}): Promise<SendResult> {
+  const { mode } = decodeContract(opts.contract, opts.allowed, opts.shownTotal);
+  if (!opts.stillValid()) throw new Error('The price lock ended before signing. Get a new quote.');
+  opts.onStep('Sign the USDG permit in your wallet (a signature, not a transaction)');
+  const p = mode.permit;
+  const signature = await signTypedData(wagmiConfig, {
+    account: opts.account,
+    domain: {
+      name: p.domain.name,
+      version: p.domain.version,
+      chainId: p.domain.chainId,
+      verifyingContract: p.domain.verifyingContract as `0x${string}`,
+    },
+    types: PERMIT_TYPES,
+    primaryType: 'Permit',
+    message: {
+      owner: p.message.owner as `0x${string}`,
+      spender: p.message.spender as `0x${string}`,
+      value: p.message.value,
+      nonce: p.message.nonce,
+      deadline: p.message.deadline,
+    },
+  });
+  const call = fillPermitSignature(opts.contract.call, signature);
+  decodeContract(opts.contract, opts.allowed, opts.shownTotal, call);
+  if (!opts.stillValid())
+    throw new Error('The price lock ended after the permit signature. Nothing was sent; get a new quote.');
+  opts.onStep('Confirm the payment in your wallet');
+  const hash = await sendTransaction(wagmiConfig, {
+    account: opts.account,
+    chainId: opts.chainId as never,
+    to: call.to,
+    data: call.data,
+    value: 0n,
+  });
+  opts.onStep('Waiting for Robinhood Chain to include the payment');
+  const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, chainId: opts.chainId as never });
+  if (receipt.status !== 'success') throw new Error('The payment transaction reverted. No USDG moved.');
+  return { hashes: [hash], batched: false, contract: true };
 }
 
 export function walletError(e: unknown): string {
