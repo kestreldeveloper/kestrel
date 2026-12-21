@@ -54,6 +54,16 @@ cd sdk && bun test && cd ../sdk-python && python3 -I -m unittest discover -s tes
 .github/scripts/ci-local.sh   # every CI job on this machine (logs and the commit sha in .ci-local/logs/<time>/)
 ```
 
+Fork run (not a CI job: it reads the public RPCs to fork them, and sends only to its own local anvil):
+```bash
+bash contracts/script/fork-run.sh   # every transaction Kestrel sends or asks a user to sign, on local forks of 4663 and Arbitrum
+```
+It starts anvil (4663 at the latest block on 127.0.0.1:18700, Arbitrum One on :18701), Postgres (:5483) and Redis
+(:6433), deploys with `Deploy.s.sol`, checks with VerifyDeploy, runs the owner Safe setters, every buyer path through
+the app's own builders, SDK checks and worker (Relay API and Provider mocked), refund matching and anchoring, then stops
+each process by its pid. Results: `contracts/cache/fork-run/result.json` and `tables.md`. Keys come from anvil's public
+test mnemonic (indexes 40 to 56) and are fork-only.
+
 ### Git hooks
 The hooks are committed in `.githooks/`; point each clone at them once:
 ```bash
