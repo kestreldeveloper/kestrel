@@ -47,3 +47,54 @@ So an invalid opcode is reported as such, and BLOBHASH (Cancun) executes. Result
 4663, read with `cast code` on 2026-12-19 (stored without the 0x prefix). Unit tests etch it at the canonical address
 so every signature test runs through the real Permit2 code. Its keccak256 at capture:
 `0x5208783f52488f7d3493e5e38311ab707c1d75457fe472a19b0b4d57d66a7fca` # not-a-key
+
+## Safe and Relay depository test fixtures (read from 4663 on 2026-12-20)
+
+Runtime code stored without the 0x prefix, read with `cast code --rpc-url https://rpc.mainnet.chain.robinhood.com`.
+Unit tests etch them so the deploy script's Safe checks run against the real Safe 1.4.1 code (fork tests use the
+contracts already on chain and the official SafeProxyFactory instead). keccak256 at capture, equal to `cast codehash`:
+
+- `test/fixtures/safe-l2-1.4.1.runtime.hex`: SafeL2 1.4.1 singleton 0x29fcB43b46531BcA003ddC8FCB67FFE91900C762
+  `0xb1f926978a0f44a2c0ec8fe822418ae969bd8c3f18d61e5103100339894f81ff` # not-a-key
+- `test/fixtures/safe-proxy-1.4.1.runtime.hex`: SafeProxy runtime (made by SafeProxyFactory 1.4.1), from the live
+  Safe 0x8a8643e604e71436b5bb1fd37e48e9d7751847b0
+  `0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c` # not-a-key
+- `test/fixtures/relay-depository.runtime.hex`: Relay depository 0x4cD00E387622C35bDDB9b4c962C136462338BC31
+  `0xc8b9128d5bc2534ff2b2d7a45fd35a657ec345f5b9ad1d7a05b47b73d1ef4b07` # not-a-key
+- `test/fixtures/deployment.example.json`: shape of `app/deployments/<chainid>.json` read by VerifyDeploy (dummy
+  checkout/anchor/Safe addresses).
+
+## Post-deploy verification and source publication
+
+After a real deploy, write `app/deployments/<chainid>.json`
+(`{chainId, checkout, anchor, owner, feeSafe, usdg, permit2, depository, anchorer, firstHour, block}`) and run the
+read-only check against the LIVE chain (it sends nothing):
+
+```
+forge build
+forge script script/VerifyDeploy.s.sol --rpc-url robinhood
+# another file: KESTREL_DEPLOYMENT_FILE=path/to/file.json forge script script/VerifyDeploy.s.sol --rpc-url robinhood
+```
+
+It fails unless the runtime codehash of both contracts equals this build's artifact (immutables masked, so build with
+this foundry.toml), owners are the Safe with no pending owner (or, before acceptance, pendingOwner is the Safe, reported
+as PENDING), every immutable, the allowlist, the anchorer and FIRST_HOUR match the file, and Deploy.checkConfig passes
+on live state (real-Safe checks included).
+
+Publish source to Sourcify (documented here, NOT run yet; run after the deploy, then re-check):
+
+```
+# KestrelCheckout(owner, permit2, usdg, feeSafe, depository)
+forge verify-contract --verifier sourcify --chain-id 4663 --compiler-version 0.8.28 \
+  --constructor-args $(cast abi-encode "constructor(address,address,address,address,address)" \
+    $OWNER_SAFE 0x000000000022D473030F116dDEE9F6B43aC78BA3 0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168 \
+    $FEE_SAFE 0x4cD00E387622C35bDDB9b4c962C136462338BC31) \
+  $CHECKOUT src/KestrelCheckout.sol:KestrelCheckout
+# ReceiptAnchor(owner, anchorer)
+forge verify-contract --verifier sourcify --chain-id 4663 --compiler-version 0.8.28 \
+  --constructor-args $(cast abi-encode "constructor(address,address)" $OWNER_SAFE $ANCHORER) \
+  $ANCHOR src/ReceiptAnchor.sol:ReceiptAnchor
+# re-check: match, creationMatch and runtimeMatch must all be exact_match
+curl -s https://sourcify.dev/server/v2/contract/4663/$CHECKOUT
+curl -s https://sourcify.dev/server/v2/contract/4663/$ANCHOR
+```

@@ -9,12 +9,14 @@ import {ISignatureTransfer} from "permit2/src/interfaces/ISignatureTransfer.sol"
 import {KestrelCheckout} from "../src/KestrelCheckout.sol";
 import {ReceiptAnchor} from "../src/ReceiptAnchor.sol";
 import {Deploy} from "../script/Deploy.s.sol";
+import {VerifyDeploy} from "../script/VerifyDeploy.s.sol";
 import {Permit2Signer} from "./utils/CheckoutBase.sol";
+import {SafeKit} from "./utils/SafeKit.sol";
 
 /// @dev Runs against real Robinhood Chain 4663 state, forked at the latest block (the public RPC keeps only about
 /// ten minutes of state, so never pin an old block). Set ROBINHOOD_RPC_URL to run; skipped otherwise.
 /// Nothing is broadcast; the buyer is a test key from makeAddrAndKey and its USDG balance is dealt on the fork.
-contract ForkTest is Permit2Signer {
+contract ForkTest is Permit2Signer, SafeKit {
     address internal constant USDG = 0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168;
     address internal constant RELAY_DEPOSITORY = 0x4cD00E387622C35bDDB9b4c962C136462338BC31;
 
@@ -22,8 +24,8 @@ contract ForkTest is Permit2Signer {
     KestrelCheckout internal checkout;
     ReceiptAnchor internal anchor;
     Deploy internal script;
-    address internal ownerSafe = makeAddr("ownerSafe");
-    address internal feeSafe = makeAddr("feeSafe");
+    address internal ownerSafe;
+    address internal feeSafe;
     address internal buyer;
     uint256 internal buyerKey;
 
@@ -44,9 +46,10 @@ contract ForkTest is Permit2Signer {
         vm.createSelectFork(rpc);
         live = true;
         require(block.chainid == 4663, "not Robinhood Chain mainnet");
-        // Stand-ins for the two Safes: the deploy script requires code at both on a real chain.
-        vm.etch(ownerSafe, hex"00");
-        vm.etch(feeSafe, hex"00");
+        // Two real 2-of-3 Safes made by the official Safe 1.4.1 factory on the fork (test owners only): the deploy
+        // script requires real Safes on 4663.
+        ownerSafe = _makeSafe("forkOwner", 3, 2);
+        feeSafe = _makeSafe("forkFee", 3, 2);
         script = new Deploy();
         (checkout, anchor) = script.deploy(_cfg());
         (buyer, buyerKey) = makeAddrAndKey("forkBuyer");
@@ -69,6 +72,7 @@ contract ForkTest is Permit2Signer {
         return KestrelCheckout.Order({
             orderId: id,
             relayRequestId: keccak256(abi.encode("kestrel-fork-relay", id, block.timestamp)),
+            payer: buyer,
             depository: RELAY_DEPOSITORY,
             depositAmount: DEPOSIT,
             feeAmount: FEE,
@@ -181,10 +185,36 @@ contract ForkTest is Permit2Signer {
         script.deploy(c);
     }
 
+    /// VerifyDeploy on real 4663 state: pinned USDG and depository, real Safes, live codehash against the artifact.
+    function test_fork_verifyDeploy() public onlyFork {
+        VerifyDeploy v = new VerifyDeploy();
+        VerifyDeploy.Deployment memory d = VerifyDeploy.Deployment({
+            chainId: 4663,
+            checkout: address(checkout),
+            anchor: address(anchor),
+            owner: ownerSafe,
+            feeSafe: feeSafe,
+            usdg: USDG,
+            permit2: PERMIT2_ADDR,
+            depository: RELAY_DEPOSITORY,
+            anchorer: address(0),
+            firstHour: anchor.FIRST_HOUR(),
+            deployBlock: block.number
+        });
+        assertFalse(v.check(d));
+        // A module enabled on the owner Safe after deploy is caught on the next verification.
+        _enableModule(ownerSafe, makeAddr("lateModule"));
+        vm.expectRevert(abi.encodeWithSelector(Deploy.NotASafe.selector, "ownerSafe", ownerSafe, "module enabled"));
+        v.check(d);
+    }
+
     function test_fork_anchor() public onlyFork {
-        uint64 h = uint64(block.timestamp / 3600) - 1;
+        uint64 h = anchor.FIRST_HOUR();
+        assertEq(h, uint64(block.timestamp / 3600));
+        vm.warp((uint256(h) + 1) * 3600);
         vm.prank(ownerSafe);
         anchor.anchor(h, keccak256("fork-root"));
         assertEq(anchor.rootOf(h), keccak256("fork-root"));
+        assertEq(anchor.nextHour(), h + 1);
     }
 }

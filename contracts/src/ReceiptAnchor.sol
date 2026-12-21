@@ -4,40 +4,83 @@ pragma solidity 0.8.28;
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 /// @title ReceiptAnchor
-/// @notice Append-only anchor of HOURLY Merkle roots over Kestrel CheckoutReceipt events. Each hour is keyed by
-/// hourIndex = (unix time of the period) / 3600 and can be written exactly once, only after that hour has ended,
-/// by the owner (a Safe) or the anchorer the owner names. A written root can never be changed or removed.
+/// @notice Anchor of HOURLY Merkle roots over Kestrel CheckoutReceipt events. Each hour is keyed by
+/// hourIndex = (unix time of the period) / 3600. Anchoring is contiguous: the first hour is FIRST_HOUR (the hour this
+/// contract was deployed in) and every anchor must be for exactly the next hour (`nextHour`), only after that hour
+/// has ended. An hour with no receipts is anchored with the zero root, so the sequence has no gaps and nothing before
+/// deploy can ever be written. Writers: the owner (a Safe) or the anchorer the owner names.
+/// A wrong root can be corrected only by the owner with `supersede`, which keeps every earlier root in `history` and
+/// emits `Superseded`; the anchorer cannot supersede.
 contract ReceiptAnchor is Ownable2Step {
-    /// @notice The account allowed to write roots besides the owner (the hourly anchoring job). Zero = owner only.
+    /// @notice The hour this contract was deployed in: the first and lowest hour that can ever be anchored.
+    uint64 public immutable FIRST_HOUR;
+
+    /// @notice The account allowed to append roots besides the owner (the hourly anchoring job). Zero = owner only.
     address public anchorer;
 
+    /// @notice The only hour that can be anchored next (lastAnchored + 1). Starts at FIRST_HOUR.
+    uint64 public nextHour;
+
+    /// @notice Current root of an anchored hour (zero for an empty hour, or for an hour not yet anchored; use
+    /// `isAnchored` to tell them apart).
     mapping(uint64 hourIndex => bytes32 root) public rootOf;
+    /// @notice When the hour was first anchored (unchanged by `supersede`).
     mapping(uint64 hourIndex => uint256 timestamp) public anchoredAt;
+    mapping(uint64 hourIndex => bytes32[] roots) internal _history;
 
     event Anchored(uint64 indexed hourIndex, bytes32 indexed root, address indexed by, uint256 timestamp);
+    event Superseded(uint64 indexed hourIndex, bytes32 oldRoot, bytes32 newRoot, string reason);
     event AnchorerUpdated(address indexed previous, address indexed current);
 
     error NotAnchorer(address caller);
-    error ZeroRoot();
     error HourNotOver(uint64 hourIndex);
-    error AlreadyAnchored(uint64 hourIndex, bytes32 root);
+    error OutOfOrder(uint64 expected, uint64 got);
+    error NotAnchored(uint64 hourIndex);
+    error SameRoot();
+    error NoReason();
     error RenounceDisabled();
 
     constructor(address owner_, address anchorer_) Ownable(owner_) {
+        uint64 first = uint64(block.timestamp / 3600);
+        FIRST_HOUR = first;
+        nextHour = first;
         _setAnchorer(anchorer_);
     }
 
-    /// @notice Anchor the receipt root for a finished hour. Reverts if that hour already has a root.
+    /// @notice Anchor the receipt root for the next finished hour (`hourIndex` must equal `nextHour`). Use the zero
+    /// root for an hour with no receipts.
     function anchor(uint64 hourIndex, bytes32 root) external {
         address a = anchorer;
         if (msg.sender != owner() && (a == address(0) || msg.sender != a)) revert NotAnchorer(msg.sender);
-        if (root == bytes32(0)) revert ZeroRoot();
+        uint64 expected = nextHour;
+        if (hourIndex != expected) revert OutOfOrder(expected, hourIndex);
         if (uint256(hourIndex) >= block.timestamp / 3600) revert HourNotOver(hourIndex);
-        bytes32 existing = rootOf[hourIndex];
-        if (existing != bytes32(0)) revert AlreadyAnchored(hourIndex, existing);
+        nextHour = expected + 1;
         rootOf[hourIndex] = root;
         anchoredAt[hourIndex] = block.timestamp;
         emit Anchored(hourIndex, root, msg.sender, block.timestamp);
+    }
+
+    /// @notice Owner only: replace the root of an already anchored hour. The old root is kept in `history(hourIndex)`
+    /// and the change is logged with a reason. The anchorer cannot call this.
+    function supersede(uint64 hourIndex, bytes32 newRoot, string calldata reason) external onlyOwner {
+        if (!isAnchored(hourIndex)) revert NotAnchored(hourIndex);
+        if (bytes(reason).length == 0) revert NoReason();
+        bytes32 oldRoot = rootOf[hourIndex];
+        if (oldRoot == newRoot) revert SameRoot();
+        _history[hourIndex].push(oldRoot);
+        rootOf[hourIndex] = newRoot;
+        emit Superseded(hourIndex, oldRoot, newRoot, reason);
+    }
+
+    /// @notice True once `hourIndex` has been anchored.
+    function isAnchored(uint64 hourIndex) public view returns (bool) {
+        return hourIndex >= FIRST_HOUR && hourIndex < nextHour;
+    }
+
+    /// @notice Every root an hour had before its current one, oldest first (empty if never superseded).
+    function history(uint64 hourIndex) external view returns (bytes32[] memory) {
+        return _history[hourIndex];
     }
 
     /// @notice Name (or clear, with zero) the anchoring account. It can only append roots; it cannot edit them.

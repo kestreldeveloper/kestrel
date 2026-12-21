@@ -37,10 +37,11 @@ abstract contract Permit2Signer is Test {
         return keccak256(
             abi.encode(
                 keccak256(
-                    "Order(bytes32 orderId,bytes32 relayRequestId,address depository,uint256 depositAmount,uint256 feeAmount,address feeSafe,uint256 deadline)"
+                    "Order(bytes32 orderId,bytes32 relayRequestId,address payer,address depository,uint256 depositAmount,uint256 feeAmount,address feeSafe,uint256 deadline)"
                 ),
                 o.orderId,
                 o.relayRequestId,
+                o.payer,
                 o.depository,
                 o.depositAmount,
                 o.feeAmount,

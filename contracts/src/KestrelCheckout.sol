@@ -23,10 +23,12 @@ import {IRelayDepository} from "./interfaces/IRelayDepository.sol";
 contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    /// @notice What the buyer signs (as the Permit2 witness). `feeSafe` must equal FEE_SAFE.
+    /// @notice What the buyer signs (as the Permit2 witness). `payer` must be msg.sender; `feeSafe` must equal
+    /// FEE_SAFE. Field order is part of the signed type: off-chain order builders depend on it.
     struct Order {
         bytes32 orderId;
         bytes32 relayRequestId;
+        address payer;
         address depository;
         uint256 depositAmount;
         uint256 feeAmount;
@@ -35,20 +37,23 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
     }
 
     bytes32 public constant ORDER_TYPEHASH = keccak256(
-        "Order(bytes32 orderId,bytes32 relayRequestId,address depository,uint256 depositAmount,uint256 feeAmount,address feeSafe,uint256 deadline)"
+        "Order(bytes32 orderId,bytes32 relayRequestId,address payer,address depository,uint256 depositAmount,uint256 feeAmount,address feeSafe,uint256 deadline)"
     );
 
     /// @notice Permit2 witness type string: everything after "...,uint256 deadline," in the full Permit2 type.
+    /// Referenced struct types follow in alphabetical order (Order before TokenPermissions), as EIP-712 requires.
     string public constant WITNESS_TYPE_STRING =
-        "Order witness)Order(bytes32 orderId,bytes32 relayRequestId,address depository,uint256 depositAmount,uint256 feeAmount,address feeSafe,uint256 deadline)TokenPermissions(address token,uint256 amount)";
+        "Order witness)Order(bytes32 orderId,bytes32 relayRequestId,address payer,address depository,uint256 depositAmount,uint256 feeAmount,address feeSafe,uint256 deadline)TokenPermissions(address token,uint256 amount)";
 
     ISignatureTransfer public immutable PERMIT2;
     IERC20 public immutable USDG;
     address public immutable FEE_SAFE;
 
     mapping(address depository => bool allowed) public isDepository;
-    mapping(bytes32 orderId => bool used) public orderPaid;
-    mapping(bytes32 relayRequestId => bool used) public relayIdUsed;
+    /// @dev Used ids are keyed by keccak256(abi.encode(payer, id)): an id is only ever used up by its own payer, so a
+    /// stranger who learns a buyer's order id or Relay request id cannot spend it first.
+    mapping(bytes32 payerOrderKey => bool used) internal _orderPaid;
+    mapping(bytes32 payerRelayKey => bool used) internal _relayIdUsed;
 
     /// @notice One per checkout. From pay/payWithPermit `payer` is the buyer whose USDG moved; from recordReceipt it
     /// is whoever called (a self-reported receipt: match it against the USDG Transfer logs before trusting it).
@@ -67,6 +72,7 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
     error WrongFeeSafe();
     error WrongToken();
     error WrongPermitAmount();
+    error NotPayer(address payer, address caller);
     error OrderAlreadyPaid(bytes32 orderId);
     error RelayIdAlreadyUsed(bytes32 relayRequestId);
     error UnexpectedBalance();
@@ -87,8 +93,8 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
 
     // ---------------------------------------------------------------- buyer
 
-    /// @notice Pay an order with a Permit2 witness signature. msg.sender is the buyer: the Permit2 owner and the
-    /// Relay depositor.
+    /// @notice Pay an order with a Permit2 witness signature. msg.sender is the buyer and must equal order.payer: the
+    /// Permit2 owner and the Relay depositor.
     /// @param order The signed order (witness).
     /// @param permit Permit2 permit for USDG, amount exactly depositAmount + feeAmount, spender = this contract.
     /// @param signature The buyer's Permit2 PermitWitnessTransferFrom signature.
@@ -118,8 +124,8 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
 
     /// @notice Pay an order with USDG's own EIP-2612 permit (spender = this contract, value = deposit + fee).
     /// The order is not inside the permit signature; it is authorised by the buyer sending this transaction
-    /// (msg.sender is the only account whose funds can move). If the permit was already used (for example a
-    /// third party submitted it first), an existing allowance of at least deposit + fee is used instead.
+    /// (order.payer must equal msg.sender, the only account whose funds can move). If the permit was already used (for
+    /// example a third party submitted it first), an existing allowance of at least deposit + fee is used instead.
     function payWithPermit(Order calldata order, uint256 permitDeadline, uint8 v, bytes32 r, bytes32 s)
         external
         nonReentrant
@@ -148,6 +154,7 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
                 ORDER_TYPEHASH,
                 order.orderId,
                 order.relayRequestId,
+                order.payer,
                 order.depository,
                 order.depositAmount,
                 order.feeAmount,
@@ -155,6 +162,16 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
                 order.deadline
             )
         );
+    }
+
+    /// @notice True once `payer` has paid an order with this id (through either pay path).
+    function orderPaid(address payer, bytes32 orderId) external view returns (bool) {
+        return _orderPaid[_usedKey(payer, orderId)];
+    }
+
+    /// @notice True once `payer` has used this Relay request id (through either pay path).
+    function relayIdUsed(address payer, bytes32 relayRequestId) external view returns (bool) {
+        return _relayIdUsed[_usedKey(payer, relayRequestId)];
     }
 
     // ---------------------------------------------------------------- owner
@@ -184,17 +201,21 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
         revert RenounceDisabled();
     }
 
-    /// @dev Order checks shared by both pay paths; marks the order id and Relay request id used (before any call out).
+    /// @dev Order checks shared by both pay paths; marks the payer's order id and Relay request id used (before any
+    /// call out).
     function _checkAndMark(Order calldata order) internal returns (uint256 total) {
+        if (order.payer != msg.sender) revert NotPayer(order.payer, msg.sender);
         if (block.timestamp > order.deadline) revert DeadlinePassed();
         if (!isDepository[order.depository]) revert DepositoryNotAllowed(order.depository);
         if (order.depositAmount == 0) revert ZeroAmount();
         if (order.orderId == bytes32(0) || order.relayRequestId == bytes32(0)) revert ZeroId();
         if (order.feeSafe != FEE_SAFE) revert WrongFeeSafe();
-        if (orderPaid[order.orderId]) revert OrderAlreadyPaid(order.orderId);
-        if (relayIdUsed[order.relayRequestId]) revert RelayIdAlreadyUsed(order.relayRequestId);
-        orderPaid[order.orderId] = true;
-        relayIdUsed[order.relayRequestId] = true;
+        bytes32 orderKey = _usedKey(msg.sender, order.orderId);
+        bytes32 relayKey = _usedKey(msg.sender, order.relayRequestId);
+        if (_orderPaid[orderKey]) revert OrderAlreadyPaid(order.orderId);
+        if (_relayIdUsed[relayKey]) revert RelayIdAlreadyUsed(order.relayRequestId);
+        _orderPaid[orderKey] = true;
+        _relayIdUsed[relayKey] = true;
         total = order.depositAmount + order.feeAmount;
     }
 
@@ -211,6 +232,10 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
         if (USDG.balanceOf(address(this)) != balanceBefore) revert UnexpectedBalance();
 
         emit CheckoutReceipt(orderHash, order.relayRequestId, msg.sender, order.depositAmount, order.feeAmount);
+    }
+
+    function _usedKey(address payer, bytes32 id) internal pure returns (bytes32) {
+        return keccak256(abi.encode(payer, id));
     }
 
     function _setDepository(address depository, bool allowed) internal {

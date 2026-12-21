@@ -55,6 +55,7 @@ contract KestrelCheckoutTest is Permit2Signer {
         return KestrelCheckout.Order({
             orderId: id,
             relayRequestId: keccak256(abi.encode("relay", id)),
+            payer: buyer,
             depository: address(depo),
             depositAmount: DEPOSIT,
             feeAmount: FEE,
@@ -147,8 +148,8 @@ contract KestrelCheckoutTest is Permit2Signer {
         assertEq(usdg.balanceOf(feeSafe), FEE);
         assertEq(usdg.balanceOf(address(checkout)), 0);
         assertEq(usdg.allowance(address(checkout), address(depo)), 0);
-        assertTrue(checkout.orderPaid(o.orderId));
-        assertTrue(checkout.relayIdUsed(o.relayRequestId));
+        assertTrue(checkout.orderPaid(buyer, o.orderId));
+        assertTrue(checkout.relayIdUsed(buyer, o.relayRequestId));
 
         MockDepository.Deposit memory d = depo.last();
         assertEq(d.depositor, buyer);
@@ -170,7 +171,7 @@ contract KestrelCheckoutTest is Permit2Signer {
         KestrelCheckout.Order memory o = _order(bytes32("order-edge"));
         o.deadline = block.timestamp;
         _pay(o, 0);
-        assertTrue(checkout.orderPaid(o.orderId));
+        assertTrue(checkout.orderPaid(buyer, o.orderId));
     }
 
     function test_pay_strayBalanceDoesNotBlock() public {
@@ -280,6 +281,53 @@ contract KestrelCheckoutTest is Permit2Signer {
         _expectPayRevert(o2, 1, abi.encodeWithSelector(KestrelCheckout.RelayIdAlreadyUsed.selector, o.relayRequestId));
     }
 
+    function test_revert_notPayer_bothPaths() public {
+        address eve = makeAddr("eve");
+        usdg.mint(eve, 1_000e6);
+        vm.prank(eve);
+        usdg.approve(address(checkout), type(uint256).max);
+        KestrelCheckout.Order memory o = _order(bytes32("mine")); // payer = buyer
+        (ISignatureTransfer.PermitTransferFrom memory p, bytes memory sig) = _signed(o, 0);
+        bytes memory err = abi.encodeWithSelector(KestrelCheckout.NotPayer.selector, buyer, eve);
+        vm.startPrank(eve);
+        vm.expectRevert(err);
+        checkout.pay(o, p, sig);
+        vm.expectRevert(err);
+        checkout.payWithPermit(o, 0, 0, 0, 0);
+        vm.stopPrank();
+        assertFalse(checkout.orderPaid(buyer, o.orderId));
+        assertFalse(checkout.orderPaid(eve, o.orderId));
+        _pay(o, 0); // the buyer still pays
+    }
+
+    function test_ids_arePerPayer() public {
+        (address b2, uint256 k2) = makeAddrAndKey("buyer2");
+        usdg.mint(b2, 1_000e6);
+        vm.prank(b2);
+        usdg.approve(PERMIT2_ADDR, type(uint256).max);
+        KestrelCheckout.Order memory o = _order(bytes32("shared-id"));
+        _pay(o, 0);
+        // Another payer with the same ids is a different order (different orderHash); it does not touch the first.
+        KestrelCheckout.Order memory o2 = _order(bytes32("shared-id")); // fresh copy (memory structs alias)
+        o2.payer = b2;
+        ISignatureTransfer.PermitTransferFrom memory p = _permit(address(usdg), DEPOSIT + FEE, 0, o2.deadline);
+        bytes memory sig = _sign(k2, address(checkout), p, o2);
+        vm.prank(b2);
+        bytes32 h2 = checkout.pay(o2, p, sig);
+        assertTrue(h2 != _orderHash(o));
+        assertTrue(checkout.orderPaid(buyer, o.orderId) && checkout.orderPaid(b2, o.orderId));
+        assertTrue(checkout.relayIdUsed(buyer, o.relayRequestId) && checkout.relayIdUsed(b2, o.relayRequestId));
+        // Each payer still cannot reuse its own ids.
+        _expectPayRevert(o, 1, abi.encodeWithSelector(KestrelCheckout.OrderAlreadyPaid.selector, o.orderId));
+    }
+
+    function test_hashOrder_coversPayer() public view {
+        KestrelCheckout.Order memory o = _order(bytes32("h"));
+        bytes32 h = checkout.hashOrder(o);
+        o.payer = address(0xBEEF);
+        assertTrue(checkout.hashOrder(o) != h);
+    }
+
     // ------------------------------------------------------------ signature checks (real Permit2)
 
     function test_revert_permit2NonceReuse() public {
@@ -312,6 +360,11 @@ contract KestrelCheckoutTest is Permit2Signer {
         KestrelCheckout.Order memory o = _order(bytes32("steal"));
         (ISignatureTransfer.PermitTransferFrom memory p, bytes memory sig) = _signed(o, 0);
         address attacker = makeAddr("attacker");
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(KestrelCheckout.NotPayer.selector, buyer, attacker));
+        checkout.pay(o, p, sig);
+        // Rewriting the payer to the attacker breaks the buyer's signature (payer is part of the witness).
+        o.payer = attacker;
         vm.prank(attacker);
         vm.expectRevert(abi.encodeWithSignature("InvalidSigner()"));
         checkout.pay(o, p, sig);
@@ -372,7 +425,7 @@ contract KestrelCheckoutTest is Permit2Signer {
         uint256 before = usdg.balanceOf(buyer);
         _expectPayRevert(o, 0, bytes("relay down"));
         assertEq(usdg.balanceOf(buyer), before);
-        assertFalse(checkout.orderPaid(o.orderId));
+        assertFalse(checkout.orderPaid(buyer, o.orderId));
     }
 
     function test_revert_reentrantPay() public {
@@ -537,7 +590,7 @@ contract KestrelCheckoutTest is Permit2Signer {
         vm.prank(buyer);
         vm.expectRevert(); // ERC20InsufficientAllowance from the transferFrom
         checkout.payWithPermit(o, o.deadline, v, r, s);
-        assertFalse(checkout.orderPaid(o.orderId));
+        assertFalse(checkout.orderPaid(buyer, o.orderId));
     }
 
     function test_payWithPermit_permitForLessReverts() public {
@@ -592,7 +645,7 @@ contract KestrelCheckoutTest is Permit2Signer {
         emit CheckoutReceipt(bytes32("oh"), bytes32("rid"), account, 50e6, 1e6);
         vm.prank(account);
         checkout.recordReceipt(bytes32("oh"), bytes32("rid"), 50e6, 1e6);
-        assertFalse(checkout.relayIdUsed(bytes32("rid"))); // no state
+        assertFalse(checkout.relayIdUsed(account, bytes32("rid"))); // no state
     }
 
     function test_recordReceipt_worksWhilePaused() public {
