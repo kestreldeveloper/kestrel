@@ -253,6 +253,17 @@ const envSchema = z.object({
   /** Requests per minute to the order-creating routes per client network, and per organization. 429 past it. */
   QUOTE_RATE_PER_IP_MIN: z.coerce.number().int().min(1).max(6000).default(10),
   QUOTE_RATE_PER_ORG_MIN: z.coerce.number().int().min(1).max(6000).default(30),
+  // Review r2 (r2-money-01, r2-money-02).
+  /** IPv6 second tier: every /64 of one /48 also counts in a /48 bucket at this many times the /64 limits. */
+  IPV6_48_MULTIPLIER: z.coerce.number().int().min(1).max(1000).default(8),
+  /** The longest an unpaid quote holds its buyer wallet's window (it ends at the invoice expiry, never later). */
+  VELOCITY_WALLET_QUOTE_HOLD_MAX_SEC: z.coerce.number().int().min(60).max(1800).default(1800),
+  /** Built orders not yet paid, per rolling hour, for all public quotes together; past it 503 + Retry-After. */
+  UNPAID_ORDERS_PER_HOUR: z.coerce.number().int().min(1).max(100_000).default(240),
+  /** The same cap for org quotes and batch rows (a separate share, so a public flood never stops batches). */
+  UNPAID_ORDERS_PER_HOUR_ORG: z.coerce.number().int().min(1).max(100_000).default(400),
+  /** GET /v1/catalog is served from a server-side cache this many seconds old at most (0: no cache). */
+  CATALOG_CACHE_SEC: z.coerce.number().int().min(0).max(3600).default(60),
 
   // Background-job isolation (review r1b area B). Three BullMQ queues with their own workers: money (advance, sweep,
   // Provider events, settlement), webhooks (emit, drain, sweep) and topups (status poller).
@@ -261,6 +272,12 @@ const envSchema = z.object({
   WORKER_TOPUP_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
   /** Provider calls per minute only fulfilment (issue, status of paid orders) may use; quotes stop below it. */
   PROVIDER_FULFIL_RESERVE_PER_MIN: z.coerce.number().int().min(0).max(600).default(8),
+  /**
+   * Provider calls per minute for expiring unpaid orders (the invoice-state read at expiry), outside the fulfilment
+   * reserve. When none is left, the order expires on the invoice's own expiry plus PROVIDER_EXPIRY_NO_READ_GRACE_SEC.
+   */
+  PROVIDER_EXPIRY_PER_MIN: z.coerce.number().int().min(0).max(600).default(4),
+  PROVIDER_EXPIRY_NO_READ_GRACE_SEC: z.coerce.number().int().min(0).max(7200).default(300),
   /** Relay calls per minute (all lanes), and the part of it only fulfilment may use. */
   RELAY_RATE_PER_MIN: z.coerce.number().int().min(1).max(6000).default(100),
   RELAY_FULFIL_RESERVE_PER_MIN: z.coerce.number().int().min(0).max(6000).default(40),

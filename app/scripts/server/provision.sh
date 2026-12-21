@@ -8,6 +8,8 @@
 #   provision.sh --preflight       print what it would do, change nothing
 #   provision.sh --units-only      (re)install the units and kestrel-backup, daemon-reload (deploy.sh calls the pinned
 #                                  copy, /usr/local/lib/kestrel/provision.sh, for each release)
+#   provision.sh --watch-env       (re)write /etc/kestrel/watch.env (root:kestrel-watch 0640) and watch-redis.pass
+#                                  (kestrel-watch 0600) for kestrel-watch; deploy.sh calls it for each release
 #   provision.sh --set-domain <domain>   fill the __DOMAIN__ placeholders of api.env and stage the Caddy site
 #   provision.sh --enable-caddy    after DNS: import the staged site, validate, reload Caddy
 #   provision.sh --geoip           (re)install the pinned country database only (the card country check)
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --preflight) MODE=preflight; shift ;;
     --units-only) MODE=units; shift ;;
+    --watch-env) MODE=watchenv; shift ;;
     --enable-caddy) MODE=caddy; shift ;;
     --deploy-key) MODE=deploykey; shift ;;
     --geoip) MODE=geoip; shift ;;
@@ -62,10 +65,12 @@ while [[ $# -gt 0 ]]; do
     *) echo "provision: unknown argument $1" >&2; usage >&2; exit 2 ;;
   esac
 done
-# KESTREL_TEST_ROOT (tests only, --units-only only, refused as root): every path goes under that folder
+# KESTREL_TEST_ROOT (tests only, --units-only and --watch-env only, refused as root): every path goes under that folder
 if [[ -n "${KESTREL_TEST_ROOT:-}" ]]; then
-  [[ "$(id -u)" != 0 && "$MODE" == units ]] || { echo "provision: KESTREL_TEST_ROOT is for --units-only tests, never as root" >&2; exit 1; }
+  [[ "$(id -u)" != 0 && ( "$MODE" == units || "$MODE" == watchenv ) ]] \
+    || { echo "provision: KESTREL_TEST_ROOT is for --units-only and --watch-env tests, never as root" >&2; exit 1; }
   UNITS="$KESTREL_TEST_ROOT/etc/systemd/system"; BACKUP_BIN="$KESTREL_TEST_ROOT/usr/local/sbin/kestrel-backup"; OWN=()
+  ETC="$KESTREL_TEST_ROOT/etc/kestrel"
   mkdir -p "$UNITS" "$(dirname "$BACKUP_BIN")"
 else
   [[ "$(id -u)" == 0 ]] || { echo "provision: run as root" >&2; exit 1; }
@@ -84,6 +89,33 @@ install_units() {
   cmp -s "$HERE/backup.sh" "$BACKUP_BIN" || install -m 0755 ${OWN[@]+"${OWN[@]}"} "$HERE/backup.sh" "$BACKUP_BIN"
   if [[ "$changed" == 1 && -z "${KESTREL_TEST_ROOT:-}" ]]; then systemctl daemon-reload; fi
   say "units installed ($(cd "$HERE/systemd" && ls | tr '\n' ' ')); enabled only by deploy.sh"
+}
+
+# kestrel-watch's own environment (r2-ops-02): only the keys it needs, so the watch and alert units never load api.env
+# or db.env. The Redis password is a copy of redis.pass the watch user can read (0600), named by path, never a value
+# here; the webhook URL comes from api.env (empty: alerts are only logged). Rewritten on each run, nothing printed.
+write_watch_env() {
+  local hook t own_w=() own_p=()
+  [[ -z "${KESTREL_TEST_ROOT:-}" ]] && { own_w=(-o root -g kestrel-watch); own_p=(-o kestrel-watch -g kestrel-watch); }
+  install -d -m 0755 ${OWN[@]+"${OWN[@]}"} "$ETC"
+  if [[ -s "$ETC/redis.pass" ]]; then
+    install -m 0600 ${own_p[@]+"${own_p[@]}"} "$ETC/redis.pass" "$ETC/watch-redis.pass"
+  else
+    say "WARNING: $ETC/redis.pass is missing: the watch pings Redis without a password (and alerts)"
+  fi
+  hook="$(awk -F= '/^ALERT_WEBHOOK_URL=/{sub(/^ALERT_WEBHOOK_URL=/, ""); v=$0} END{print v}' "$ETC/api.env" 2>/dev/null || true)"
+  t="$(mktemp "$ETC/.watch.env.XXXXXX")"
+  {
+    printf '# made by provision.sh --watch-env for kestrel-watch and kestrel-alert@; root:kestrel-watch 0640\n'
+    printf 'KESTREL_HEALTH_URL=http://127.0.0.1:8080/health\n'
+    printf 'REDIS_HOST=127.0.0.1\nREDIS_PORT=6379\nREDIS_PASS_FILE=%s\n' "$ETC/watch-redis.pass"
+    printf 'ALERT_WEBHOOK_URL=%s\n' "$hook"
+  } >"$t"
+  chmod 0640 "$t"
+  [[ ${#own_w[@]} == 0 ]] || chown root:kestrel-watch "$t"
+  mv -f "$t" "$ETC/watch.env"
+  unset hook
+  say "watch.env: health URL, Redis host/port/password file, webhook $([[ -n "$(awk -F= '/^ALERT_WEBHOOK_URL=./{print 1}' "$ETC/watch.env")" ]] && echo set || echo 'not set (alerts only logged)') ($ETC/watch.env, 0640)"
 }
 
 stage_caddy() { # $1 = domain: render the template for api.<domain>, validate it, install it (not imported)
@@ -137,6 +169,7 @@ install_geoip() { # the pinned country database, checksum-verified; skipped when
 
 case "$MODE" in
   units) install_units; exit 0 ;;
+  watchenv) write_watch_env; exit 0 ;;
   geoip) install_geoip || exit 1; exit 0 ;;
   domain) set_domain "$DOMAIN"; exit 0 ;;
   deploykey)
@@ -258,7 +291,8 @@ if [[ -f "$rconf" ]]; then
   sed -i -E 's/^#?[[:space:]]*bind[[:space:]].*/bind 127.0.0.1 -::1/; s/^#?[[:space:]]*protected-mode[[:space:]].*/protected-mode yes/' "$rconf"
   grep -qE '^bind 127\.0\.0\.1' "$rconf" || printf 'bind 127.0.0.1 -::1\n' >>"$rconf"
   grep -qE '^protected-mode yes' "$rconf" || printf 'protected-mode yes\n' >>"$rconf"
-  if ! grep -qxF "requirepass $rpw" "$rconf"; then
+  # the password is matched from a pattern file (process substitution), never a grep/sed argument (r2-ops-02)
+  if ! grep -qxFf <(printf 'requirepass %s\n' "$rpw") "$rconf"; then
     sed -i -E '/^[[:space:]]*requirepass[[:space:]]/d' "$rconf"
     printf 'requirepass %s\n' "$rpw" >>"$rconf"
   fi
@@ -318,9 +352,12 @@ if [[ ! -f "$ETC/db.env" ]]; then
   unset pw
 fi
 # a db.env from before the Redis password: put the password into its REDIS_URL (the line is rewritten, nothing printed)
-if ! grep -qxF "REDIS_URL=redis://:$rpw@127.0.0.1:6379/0" "$ETC/db.env"; then
-  sed -i -E "s#^REDIS_URL=.*#REDIS_URL=redis://:$rpw@127.0.0.1:6379/0#" "$ETC/db.env"
-  grep -q '^REDIS_URL=' "$ETC/db.env" || printf 'REDIS_URL=redis://:%s@127.0.0.1:6379/0\n' "$rpw" >>"$ETC/db.env"
+# (the password reaches grep as a pattern file and awk through its environment, never on a command line: r2-ops-02)
+if ! grep -qxFf <(printf 'REDIS_URL=redis://:%s@127.0.0.1:6379/0\n' "$rpw") "$ETC/db.env"; then
+  t="$(mktemp "$ETC/.db.env.XXXXXX")"
+  RPW="$rpw" awk 'BEGIN{line="REDIS_URL=redis://:" ENVIRON["RPW"] "@127.0.0.1:6379/0"}
+    /^REDIS_URL=/{print line; done=1; next} {print} END{if(!done) print line}' "$ETC/db.env" >"$t"
+  chmod 0600 "$t"; mv -f "$t" "$ETC/db.env"
   say "db.env: REDIS_URL now carries the Redis password (restart kestrel.target to pick it up)"
 fi
 unset rpw
@@ -354,7 +391,9 @@ say "pinned kit in $PIN (deploy: $PIN/deploy.sh)"
 install_units
 
 # ---- liveness alerts (r1b-ops-07): every minute, independent of Redis, Postgres and the app; posts to
-# ALERT_WEBHOOK_URL from api.env. Safe before the first release: an API that is not there yet alerts once.
+# ALERT_WEBHOOK_URL from api.env (copied into watch.env). Safe before the first release: an API that is not there yet
+# alerts once.
+write_watch_env
 systemctl enable --now kestrel-watch.timer >/dev/null 2>&1 || die "could not enable kestrel-watch.timer"
 say "watch: kestrel-watch.timer every minute (API, worker heartbeat, Postgres, Redis, sanctions age); OnFailure alerts for api and worker"
 

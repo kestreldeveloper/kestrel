@@ -634,7 +634,12 @@ async function freshWorld(): Promise<World> {
         ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
   );
   const redis = getRedis();
-  const keys = [...(await redis.keys('provider:*')), ...(await redis.keys('kestrel:*'))];
+  // a landing counts the paid card on the wallet window (r2-money-01): every run starts with empty windows
+  const keys = [
+    ...(await redis.keys('provider:*')),
+    ...(await redis.keys('kestrel:*')),
+    ...(await redis.keys('fraud:vel:*')),
+  ];
   if (keys.length) await redis.del(...keys);
   const chain = new FakeChain(4663, crypto.randomUUID());
   const w: World = {

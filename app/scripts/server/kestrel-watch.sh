@@ -8,7 +8,7 @@
 #   api        GET $KESTREL_HEALTH_URL answers {"ok":true,...}
 #   worker     the worker's heartbeat file ($WORKER_HEARTBEAT_FILE) is younger than $HEARTBEAT_MAX_AGE_S
 #   postgres   pg_isready on 127.0.0.1:5432
-#   redis      redis-cli PING (REDIS_URL from db.env, with its password) answers PONG
+#   redis      redis-cli PING to $REDIS_HOST:$REDIS_PORT answers PONG (the password from $REDIS_PASS_FILE)
 #   sanctions  /health sanctionsAgeHours is at most $SANCTIONS_ALERT_HOURS (48)
 #
 # Each key posts ONE message when it goes wrong, a reminder at most every $REPEAT_S (an hour) while it stays wrong,
@@ -16,6 +16,12 @@
 # restart of anything else never resends. unit-failed uses the same keys as check (kestrel-api -> api), so a crashed
 # API is one message, not two. The post goes to ALERT_WEBHOOK_URL (Slack and Discord accept {text, content}); with no
 # URL set the alert is only logged to the journal.
+#
+# No secret on a command line (r2-ops-02): argv is readable by every local user (ps, /proc/<pid>/cmdline). The Redis
+# password is read here from REDIS_PASS_FILE (kestrel-watch 0600) and reaches redis-cli as REDISCLI_AUTH in its
+# environment; the webhook URL reaches curl as a config on stdin (curl -K -). The units load only
+# /etc/kestrel/watch.env (root:kestrel-watch 0640, written by provision.sh --watch-env with just these keys), never
+# api.env or db.env.
 set -uo pipefail
 
 STATE="${KESTREL_WATCH_STATE:-/var/lib/kestrel-watch}"
@@ -26,20 +32,38 @@ SANCTIONS_ALERT_HOURS="${SANCTIONS_ALERT_HOURS:-48}"
 REPEAT_S="${REPEAT_S:-3600}"
 PG_HOST="${PG_HOST:-127.0.0.1}"
 PG_PORT="${PG_PORT:-5432}"
-REDIS="${REDIS_URL:-redis://127.0.0.1:6379/0}"
+REDIS_HOST="${REDIS_HOST:-127.0.0.1}"
+REDIS_PORT="${REDIS_PORT:-6379}"
+REDIS_PASS_FILE="${REDIS_PASS_FILE:-}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 NOW="${KESTREL_WATCH_NOW:-$(date +%s)}"
 HOST="$(hostname 2>/dev/null || echo server)"
 
 log() { printf 'kestrel-watch: %s\n' "$*" >&2; }
 
+curl_url_config() { # $1 = URL: a curl config line for it on stdout (curl -K -), so the URL is never in argv
+  local u="$1"
+  [[ "$u" != *$'\n'* && "$u" != *$'\r'* ]] || return 1
+  u="${u//\\/\\\\}"; u="${u//\"/\\\"}"
+  printf 'url = "%s"\n' "$u"
+}
+
 post() { # $1 = text; 0 when delivered (or no webhook configured), 1 when the post failed
   local text="$1" body
   log "$text"
   [[ -n "${ALERT_WEBHOOK_URL:-}" ]] || return 0
   body="$(python3 -c 'import json,sys; t=sys.argv[1]; print(json.dumps({"text": t, "content": t}))' "$text")" || return 1
-  curl -fsS --max-time 10 -X POST -H 'content-type: application/json' --data-binary "$body" "$ALERT_WEBHOOK_URL" \
-    >/dev/null 2>&1
+  curl_url_config "$ALERT_WEBHOOK_URL" \
+    | curl -fsS --max-time 10 -X POST -H 'content-type: application/json' --data-binary "$body" -K - >/dev/null 2>&1
+}
+
+redis_ping() { # PONG when Redis answers; the password goes to redis-cli in its environment only
+  local pass=""
+  if [[ -n "$REDIS_PASS_FILE" && -r "$REDIS_PASS_FILE" ]]; then pass="$(<"$REDIS_PASS_FILE")"; fi
+  (
+    if [[ -n "$pass" ]]; then export REDISCLI_AUTH="$pass"; else unset REDISCLI_AUTH; fi
+    with_timeout 5 redis-cli --no-auth-warning -h "$REDIS_HOST" -p "$REDIS_PORT" ping 2>/dev/null
+  )
 }
 
 down() { # $1 = key, $2 = what is wrong
@@ -114,7 +138,7 @@ check() {
     down postgres "Postgres on $PG_HOST:$PG_PORT does not answer: the API and worker are failing. See runbook alerts.md."
   fi
 
-  if [[ "$(with_timeout 5 redis-cli --no-auth-warning -u "$REDIS" ping 2>/dev/null)" == PONG ]]; then
+  if [[ "$(redis_ping)" == PONG ]]; then
     up redis "Redis answers again"
   else
     down redis "Redis does not answer: order jobs, rate limits and sessions are failing. See runbook alerts.md."

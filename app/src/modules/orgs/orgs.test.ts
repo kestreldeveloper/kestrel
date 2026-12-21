@@ -12,6 +12,7 @@ import { apiKeys, orders } from '../../db/schema';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { softAuthenticator } from '../accounts/testkit';
 import { authSettings, SIWE_STATEMENT, SIWE_STATEMENTS, type SiwePurpose } from '../auth/service';
+import { type StepUpSigner, signOwnerAction } from '../auth/stepup.testkit';
 import { depositoryAbi } from '../checkout/guard';
 import { checkoutSettings } from '../checkout/service';
 import { type RelayQuote, RelayQuoteResponse, relayDeps } from '../relay/client';
@@ -66,7 +67,16 @@ async function call(method: string, path: string, body?: unknown, token?: string
   });
   return { status: r.status, body: (await r.json().catch(() => ({}))) as Body };
 }
-const post = (path: string, body: unknown = {}, token?: string) => call('POST', path, body, token);
+/** Session tokens whose holder can confirm owner actions (r2-ops-01 step-up): the passkey or wallet behind them. */
+const signers = new Map<string, StepUpSigner>();
+/** POST; an owner action from a known signer carries its step-up, as the console sends it. */
+const post = async (path: string, body: unknown = {}, token?: string): Promise<Res> =>
+  call(
+    'POST',
+    path,
+    await signOwnerAction(app, path, body, token, token ? signers.get(token) : undefined),
+    token,
+  );
 const get = (path: string, token?: string) => call('GET', path, undefined, token);
 
 async function clearLimits() {
@@ -85,6 +95,7 @@ async function newOrg(name = 'Acme') {
     bearer: true,
   });
   expect(res.status).toBe(201);
+  signers.set(res.body.session.token, { auth });
   return {
     auth,
     orgId: res.body.org.orgId as string,
@@ -105,6 +116,7 @@ async function passkeyMember(orgId: string, ownerToken: string, role: string) {
     bearer: true,
   });
   expect(acc.status).toBe(200);
+  signers.set(acc.body.session.token, { auth });
   return { auth, memberId: acc.body.memberId as string, token: acc.body.session.token as string };
 }
 
@@ -131,6 +143,7 @@ async function walletMember(orgId: string, ownerToken: string, role: string) {
   expect(add.body.inviteCode).toBeNull();
   const login = await post('/v1/auth/wallet/login', { ...(await siwe(account)), bearer: true });
   expect(login.status).toBe(200);
+  signers.set(login.body.token, { account });
   return { account, memberId: add.body.memberId as string, token: login.body.token as string };
 }
 

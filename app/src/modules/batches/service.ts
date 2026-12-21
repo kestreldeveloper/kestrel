@@ -586,7 +586,10 @@ async function recordPayment(
   );
   const wireCalls = calls.map((c) => ({ to: c.to, data: c.data, value: c.value.toString() }));
   // every row counted (wallet, network, org, email) before anything is stored; an expired reservation refuses here
-  await p.hold.commit(built.map((r) => r.orderId));
+  await p.hold.commit(
+    built.map((r) => r.orderId),
+    built.map((r) => r.invoiceExpiresAt.getTime()),
+  );
   await getDb().transaction(async (tx) => {
     // one payment per batch: the conditional update is the lock
     const claimed = await tx

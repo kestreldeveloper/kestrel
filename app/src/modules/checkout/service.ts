@@ -286,8 +286,9 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       ...(contract ? { contract } : {}),
       createdAt: now,
     };
-    // counted before it is stored: a reservation that expired is refused here, never committed past a limit
-    await hold.commit([orderId]);
+    // counted before it is stored: a reservation that expired is refused here, never committed past a limit; the
+    // buyer wallet is held only until this invoice expires (r2-money-01: it is committed when a payment lands)
+    await hold.commit([orderId], [invoice.expiresAt.getTime()]);
     // recorded before it is returned; NX keeps one payment per order
     if (!(await getRedis().set(orderKey(orderId), JSON.stringify(order), 'EX', ORDER_TTL_SEC, 'NX')))
       throw new AppError('CONFLICT', 'This order already has a payment.');

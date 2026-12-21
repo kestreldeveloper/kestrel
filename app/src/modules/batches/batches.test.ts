@@ -20,6 +20,7 @@ import { closeRedis, getRedis } from '../../lib/redis';
 import { decodeBulkBatch } from '../../shared/decode';
 import { softAuthenticator } from '../accounts/testkit';
 import { authSettings } from '../auth/service';
+import { type StepUpSigner, signOwnerAction } from '../auth/stepup.testkit';
 import { depositoryEventsAbi } from '../checkout/contract';
 import { depositoryAbi } from '../checkout/guard';
 import { checkoutSettings } from '../checkout/service';
@@ -101,7 +102,15 @@ async function call(method: string, path: string, body?: unknown, token?: string
   } catch {}
   return { status: r.status, body: parsed, text, headers: r.headers } as Res;
 }
-const post = (path: string, body: unknown = {}, token?: string) => call('POST', path, body, token);
+/** The passkey behind each owner session: owner actions carry a step-up (r2-ops-01). */
+const signers = new Map<string, StepUpSigner>();
+const post = async (path: string, body: unknown = {}, token?: string) =>
+  call(
+    'POST',
+    path,
+    await signOwnerAction(app, path, body, token, token ? signers.get(token) : undefined),
+    token,
+  );
 const get = (path: string, token?: string) => call('GET', path, undefined, token);
 
 async function newOrg() {
@@ -113,6 +122,7 @@ async function newOrg() {
     bearer: true,
   });
   expect(res.status).toBe(201);
+  signers.set(res.body.session.token, { auth });
   return { orgId: res.body.org.orgId as string, token: res.body.session.token as string };
 }
 

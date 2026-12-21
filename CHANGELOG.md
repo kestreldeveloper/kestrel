@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- A wallet's daily limit now counts what it actually pays; a stranger's unpaid quotes hold a wallet for at most one invoice lifetime and never affect company orders; a global cap on unpaid orders, a wider IPv6 network tier, a separate budget for expiry checks so paid orders always get card-provider calls, and a cached catalog.
+- Sensitive account actions (adding a passkey or member, changing a role or policy, creating an API key, removing a passkey) need a fresh proof from a credential the member already holds; every such action is written to an audit log; members can list and remove passkeys and sign out everywhere; the server watcher keeps its secrets off process command lines.
 - Spending limits hold under any load: every order route reserves cards and dollars per wallet, email, network and organization in one atomic step before calling the card provider or Relay; failed quotes count; IPv6 is grouped by network; every quote route is rate limited; a whole batch is checked against the buyer's limits.
 - Background work is isolated: order and settlement jobs, webhooks and top-up checks run on separate queues with time limits, slow webhook endpoints are switched off, top-up checks back off, and part of the card provider and Relay call budget is kept for issuing cards.
 - Payments are matched to orders on chain: an order counts as paid only with its own Relay deposit from its own buyer and the exact fee; every on-chain log is claimed once across all orders and batches; reported hashes are hints and the worker finds payments itself; refunds need a proven deposit; owners can attach a real payment to a stuck order.

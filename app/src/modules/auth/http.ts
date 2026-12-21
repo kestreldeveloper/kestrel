@@ -13,6 +13,7 @@ import {
   type Principal,
   sessionCookie,
   sessionTokenOf,
+  sha256Hex,
 } from './service';
 
 // Shared HTTP pieces for the auth and orgs routes: the context they add (the signed-in principal, the acting org
@@ -27,7 +28,9 @@ export type Actor = {
   keyId?: string;
 };
 
-export type AuthEnv = { Variables: Env['Variables'] & { principal?: Principal; actor?: Actor } };
+export type AuthEnv = {
+  Variables: Env['Variables'] & { principal?: Principal; actor?: Actor; sessionHash?: string };
+};
 
 /** Reads the session (cookie or `Authorization: Bearer kss_...`) when there is one; never refuses by itself. */
 export const readSession: MiddlewareHandler<AuthEnv> = async (c, next) => {
@@ -36,7 +39,11 @@ export const readSession: MiddlewareHandler<AuthEnv> = async (c, next) => {
     cookie: c.req.header('cookie'),
   });
   const principal = await loadSession(token);
-  if (principal) c.set('principal', principal);
+  if (principal && token) {
+    c.set('principal', principal);
+    // a step-up proof is bound to the session that asked for it
+    c.set('sessionHash', sha256Hex(token));
+  }
   await next();
 };
 
@@ -45,8 +52,37 @@ export async function authLimit(c: Context<AuthEnv>): Promise<void> {
   await enforceLimit(c, 'auth', ipKey(c as unknown as Context<Env>), AUTH_LIMIT.points, AUTH_LIMIT.windowSec);
 }
 
-export async function jsonBody<T>(c: Context, schema: z.ZodType<T>, message: string): Promise<T> {
-  const parsed = schema.safeParse(await c.req.json().catch(() => null));
+const JSON_TYPE = /^application\/json\s*(;|$)/i;
+
+/**
+ * The request's JSON body (null when there is none). A body must be sent as `Content-Type: application/json`: any
+ * other type is refused with 415, so a cross-site form or `text/plain` POST (no CORS preflight) never reaches a
+ * route. A request with no body at all reads as null.
+ */
+export async function rawJsonBody(c: Context): Promise<unknown> {
+  const type = c.req.header('content-type') ?? '';
+  if (!JSON_TYPE.test(type)) {
+    if (c.req.raw.body === null && type === '') return null;
+    const text = await c.req.text().catch(() => '');
+    if (text === '' && type === '') return null;
+    throw new AppError('VALIDATION', 'Send the body as application/json.', 415);
+  }
+  return c.req.json().catch(() => null);
+}
+
+/** Parses the JSON body with `schema`. `stepUp: true` leaves a top-level `stepUp` proof out (see auth/stepup.ts). */
+export async function jsonBody<T>(
+  c: Context,
+  schema: z.ZodType<T>,
+  message: string,
+  opts: { stepUp?: boolean } = {},
+): Promise<T> {
+  let raw = await rawJsonBody(c);
+  if (opts.stepUp && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const { stepUp: _proof, ...rest } = raw as Record<string, unknown>;
+    raw = rest;
+  }
+  const parsed = schema.safeParse(raw);
   if (!parsed.success) throw new AppError('VALIDATION', message);
   return parsed.data;
 }

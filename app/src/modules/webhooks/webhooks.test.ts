@@ -12,6 +12,7 @@ import { closeRedis, getRedis } from '../../lib/redis';
 import { softAuthenticator } from '../accounts/testkit';
 import { openApiDocument } from '../api/openapi';
 import { authSettings } from '../auth/service';
+import { withStepUp } from '../auth/stepup.testkit';
 import { transition, updateCardStatus } from '../orders/repository';
 import { decryptSecret, encryptSecret, signatureHeader, webhookKeySettings } from './crypto';
 import { type EmitJob, emitBatchCompleted, JOB_DRAIN, JOB_EMIT, WEBHOOK_EVENTS, webhookDeps } from './events';
@@ -37,6 +38,22 @@ async function call(method: string, path: string, body?: unknown, token?: string
 const post = (path: string, body: unknown = {}, token?: string) => call('POST', path, body, token);
 const get = (path: string, token?: string) => call('GET', path, undefined, token);
 
+/** The owner passkey behind each owner session (owner actions carry a step-up, r2-ops-01). */
+const owners = new Map<string, ReturnType<typeof softAuthenticator>>();
+const ownerBody = async (
+  orgId: string,
+  token: string,
+  purpose: 'add-member' | 'create-api-key',
+  body: Body,
+) =>
+  withStepUp(app, {
+    token,
+    signer: { auth: owners.get(token) ?? softAuthenticator() },
+    purpose,
+    orgId,
+    body,
+  });
+
 async function newOrg(name = 'Acme') {
   const auth = softAuthenticator();
   const opts = await post('/v1/auth/passkey/register-options', { label: 'owner' });
@@ -46,11 +63,16 @@ async function newOrg(name = 'Acme') {
     bearer: true,
   });
   expect(res.status).toBe(201);
+  owners.set(res.body.session.token, auth);
   return { orgId: res.body.org.orgId as string, token: res.body.session.token as string };
 }
 
 async function member(orgId: string, ownerToken: string, role: string) {
-  const inv = await post(`/v1/orgs/${orgId}/members`, { role, label: role }, ownerToken);
+  const inv = await post(
+    `/v1/orgs/${orgId}/members`,
+    await ownerBody(orgId, ownerToken, 'add-member', { role, label: role }),
+    ownerToken,
+  );
   const auth = softAuthenticator();
   const opts = await post('/v1/auth/passkey/register-options', {});
   const acc = await post('/v1/invites/accept', {
@@ -63,7 +85,11 @@ async function member(orgId: string, ownerToken: string, role: string) {
 }
 
 async function apiKey(orgId: string, ownerToken: string, scopes: string[]) {
-  const k = await post(`/v1/orgs/${orgId}/api-keys`, { name: scopes.join(' '), scopes }, ownerToken);
+  const k = await post(
+    `/v1/orgs/${orgId}/api-keys`,
+    await ownerBody(orgId, ownerToken, 'create-api-key', { name: scopes.join(' '), scopes }),
+    ownerToken,
+  );
   expect(k.status).toBe(201);
   return k.body.key as string;
 }

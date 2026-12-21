@@ -174,7 +174,27 @@ set +e; OUT="$(KESTREL_TEST_ROOT="$T/units" bash "$HERE/provision.sh" --units-on
 check "provision.sh --units-only installs every unit into a test root" \
   '[[ $RC == 0 && -f "$T/units/etc/systemd/system/kestrel-worker.service" && -f "$T/units/etc/systemd/system/kestrel.target" ]]'
 set +e; OUT="$(KESTREL_TEST_ROOT="$T/units" bash "$HERE/provision.sh" --preflight 2>&1)"; RC=$?; set -e
-check "provision.sh refuses a test root outside --units-only" '[[ $RC == 1 ]]'
+check "provision.sh refuses a test root outside --units-only and --watch-env" '[[ $RC == 1 ]]'
+
+# --watch-env (r2-ops-02): only the watch's keys, 0640; the Redis password as a 0600 file named by path
+W="$T/wenv"; mkdir -p "$W/etc/kestrel"
+printf 'testpass-%s\n' "$RANDOM$RANDOM" >"$W/etc/kestrel/redis.pass"; chmod 0600 "$W/etc/kestrel/redis.pass"
+printf 'NODE_ENV=production\nALERT_WEBHOOK_URL=https://hooks.example.test/w\nSESSION_SECRET=s3cr3t\n' >"$W/etc/kestrel/api.env"
+printf 'DATABASE_URL=postgres://kestrel:dbpw@127.0.0.1:5432/kestrel\n' >"$W/etc/kestrel/db.env"
+set +e; OUT="$(KESTREL_TEST_ROOT="$W" bash "$HERE/provision.sh" --watch-env 2>&1)"; RC=$?; set -e
+mode() { python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }
+check "provision.sh --watch-env writes watch.env 0640 with only its keys" \
+  '[[ $RC == 0 && "$(mode "$W/etc/kestrel/watch.env")" == 0o640 && "$(grep -v "^#" "$W/etc/kestrel/watch.env" | cut -d= -f1 | sort | tr "\n" " ")" == "ALERT_WEBHOOK_URL KESTREL_HEALTH_URL REDIS_HOST REDIS_PASS_FILE REDIS_PORT " ]]'
+check "watch.env carries the webhook from api.env and no other secret" \
+  'grep -qx "ALERT_WEBHOOK_URL=https://hooks.example.test/w" "$W/etc/kestrel/watch.env" && ! grep -qE "s3cr3t|dbpw|DATABASE_URL|SESSION_SECRET|$(cat "$W/etc/kestrel/redis.pass")" "$W/etc/kestrel/watch.env"'
+check "watch-redis.pass is a 0600 copy of redis.pass named by REDIS_PASS_FILE" \
+  '[[ "$(mode "$W/etc/kestrel/watch-redis.pass")" == 0o600 ]] && cmp -s "$W/etc/kestrel/redis.pass" "$W/etc/kestrel/watch-redis.pass" && grep -qx "REDIS_PASS_FILE=$W/etc/kestrel/watch-redis.pass" "$W/etc/kestrel/watch.env"'
+check "provision.sh --watch-env never prints the password or the webhook" \
+  '! grep -qF "$(cat "$W/etc/kestrel/redis.pass")" <<<"$OUT" && ! grep -qF "hooks.example.test/w" <<<"$OUT"'
+check "deploy.sh wrote watch.env into its root for the release" \
+  '[[ -f "$ROOT/etc/kestrel/watch.env" ]] && grep -qx "ALERT_WEBHOOK_URL=https://hooks.example.test/x" "$ROOT/etc/kestrel/watch.env"'
+check "provision.sh never passes the Redis password on a grep or sed command line" \
+  '! grep -nE "(grep|sed)[^|<]*\\\$rpw" "$HERE/provision.sh"'
 set +e; OUT="$(bash "$HERE/provision.sh" --domain 'https://x.example' 2>&1)"; RC=$?; set -e
 : "$RC" # read inside the check string below
 check "provision.sh refuses a malformed domain or a non-root run" '[[ $RC != 0 && -n "$OUT" ]]'
@@ -197,6 +217,10 @@ check "the app reads the same flag file as Caddy" \
 if bash "$HERE/fault-drill.test.sh" >"$T/drill.out" 2>&1; then drc=0; else drc=1; fi
 sed 's/^/  drill: /' "$T/drill.out"
 check "fault drill: each fault gives exactly one message, one reminder an hour, one all-clear" '[[ $drc == 0 ]]'
+# shellcheck disable=SC2034  # wrc is read by check (eval)
+if bash "$HERE/watch-secrets.test.sh" >"$T/wsec.out" 2>&1; then wrc=0; else wrc=1; fi
+sed 's/^/  watch-secrets: /' "$T/wsec.out"
+check "kestrel-watch puts no secret on a command line and its units load only watch.env (r2-ops-02)" '[[ $wrc == 0 ]]'
 
 echo
 echo "deploy-local.test.sh: $pass passed, $fail failed"

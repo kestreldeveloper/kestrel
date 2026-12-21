@@ -169,7 +169,12 @@ beforeEach(async () => {
     sql.raw(`TRUNCATE ${present.map((p) => p.tablename).join(', ')} RESTART IDENTITY CASCADE`),
   );
   const redis = getRedis();
-  const keys = [...(await redis.keys('provider:*')), ...(await redis.keys('kestrel:*'))];
+  // a landing counts the paid card on the wallet window (r2-money-01): every test starts with empty windows
+  const keys = [
+    ...(await redis.keys('provider:*')),
+    ...(await redis.keys('kestrel:*')),
+    ...(await redis.keys('fraud:vel:*')),
+  ];
   if (keys.length) await redis.del(...keys);
   chain = new FakeChain(4663, crypto.randomUUID());
   relayState = 'pending';

@@ -10,6 +10,7 @@ import { getDb } from '../../db/client';
 import { getRedis } from '../../lib/redis';
 import { softAuthenticator } from '../accounts/testkit';
 import { authSettings } from '../auth/service';
+import { withStepUp } from '../auth/stepup.testkit';
 import { batchKeySettings } from '../batches/crypto';
 import { depositoryAbi } from '../checkout/guard';
 import { checkoutSettings } from '../checkout/service';
@@ -217,7 +218,15 @@ export async function newOrg(name = 'Acme'): Promise<{ orgId: string; token: str
   });
   if (res.status !== 201) throw new Error(`org create ${res.status} ${JSON.stringify(res.body)}`);
   const o = { orgId: res.body.org.orgId as string, token: res.body.session.token as string };
-  const pol = await call('POST', `/v1/orgs/${o.orgId}/policy`, { body: {}, token: o.token });
+  // owner actions carry a step-up from the owner's passkey (r2-ops-01)
+  const body = await withStepUp(app, {
+    token: o.token,
+    signer: { auth },
+    purpose: 'set-policy',
+    orgId: o.orgId,
+    body: {},
+  });
+  const pol = await call('POST', `/v1/orgs/${o.orgId}/policy`, { body, token: o.token });
   if (pol.status >= 300) throw new Error(`policy ${pol.status} ${JSON.stringify(pol.body)}`);
   await clearKeys('rl:*');
   return o;

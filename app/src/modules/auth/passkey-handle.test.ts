@@ -14,6 +14,7 @@ import { runMigrations } from '../../db/migrate';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { softAuthenticator } from '../accounts/testkit';
 import { authSettings } from './service';
+import { withStepUp } from './stepup.testkit';
 
 const app = createApp();
 const ORIGIN = 'http://localhost:3000';
@@ -88,11 +89,18 @@ test('a signed-in member gets excludeCredentials and can add a second passkey', 
   const excluded = (more.body.excludeCredentials as { id: string }[]).map((x) => x.id).sort();
   expect(excluded).toEqual(['AAAAAAAAAAAAAAAAAAAAAA', first.credentialId].sort());
 
-  // a second passkey joins the membership, and signs in to the same org
+  // a second passkey joins the membership (confirmed by the first one, r2-ops-01), and signs in to the same org
   const second = softAuthenticator();
+  const registration = second.register(more.body.challenge);
   const added = await post(
     '/v1/auth/passkey/add',
-    { registration: second.register(more.body.challenge) },
+    await withStepUp(app, {
+      token,
+      signer: { auth: first },
+      purpose: 'add-passkey',
+      target: registration.id,
+      body: { registration },
+    }),
     token,
   );
   expect(added.status).toBe(201);
@@ -113,7 +121,7 @@ test('a signed-in member gets excludeCredentials and can add a second passkey', 
   ).toBe(401);
 });
 
-test('adding a passkey needs a fresh sign-in (15 minutes)', async () => {
+test('adding a passkey needs a step-up, not a fresh sign-in (r2-ops-01 replaced the 15-minute rule)', async () => {
   const first = softAuthenticator();
   const opts = await post('/v1/auth/passkey/register-options', {});
   const org = await post('/v1/orgs', {
@@ -121,15 +129,32 @@ test('adding a passkey needs a fresh sign-in (15 minutes)', async () => {
     credential: { kind: 'passkey', registration: first.register(opts.body.challenge) },
     bearer: true,
   });
-  await getDb().execute(sql`UPDATE auth_sessions SET created_at = now() - interval '16 minutes'`);
-  const more = await post('/v1/auth/passkey/register-options', {}, org.body.session.token);
+  const token = org.body.session.token as string;
+  // fresh session, no step-up: refused
+  const more = await post('/v1/auth/passkey/register-options', {}, token);
   const r = await post(
     '/v1/auth/passkey/add',
     { registration: softAuthenticator().register(more.body.challenge) },
-    org.body.session.token,
+    token,
   );
   expect(r.status).toBe(403);
   expect(r.body.error.code).toBe('REAUTH_REQUIRED');
+  // an old session with a step-up from the member's passkey: added
+  await getDb().execute(sql`UPDATE auth_sessions SET created_at = now() - interval '16 minutes'`);
+  const again = await post('/v1/auth/passkey/register-options', {}, token);
+  const registration = softAuthenticator().register(again.body.challenge);
+  const ok = await post(
+    '/v1/auth/passkey/add',
+    await withStepUp(app, {
+      token,
+      signer: { auth: first },
+      purpose: 'add-passkey',
+      target: registration.id,
+      body: { registration },
+    }),
+    token,
+  );
+  expect(ok.status).toBe(201);
 });
 
 async function walletMessage(purpose: 'sign-in' | 'create-org' | 'accept-invite') {

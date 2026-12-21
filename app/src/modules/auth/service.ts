@@ -52,13 +52,30 @@ export const SIWE_STATEMENTS = {
 export type SiwePurpose = keyof typeof SIWE_STATEMENTS;
 export const SIWE_PURPOSES = Object.keys(SIWE_STATEMENTS) as SiwePurpose[];
 export const SIWE_STATEMENT = SIWE_STATEMENTS['sign-in'];
+/**
+ * Step-up purposes (r2-ops-01): a privileged action is confirmed, in the same request, by a fresh proof from a
+ * credential the member already holds. A wallet member signs a message with the purpose's own statement, on a nonce
+ * that only POST /v1/auth/step-up/options issues (never /v1/auth/wallet/nonce), bound to the exact action.
+ */
+export const STEP_UP_STATEMENTS = {
+  'add-passkey': 'Add a passkey to your Kestrel membership.',
+  'remove-credential': 'Remove a passkey or wallet from a Kestrel membership.',
+  'create-api-key': 'Create an API key for your organization on Kestrel.',
+  'add-member': 'Add a member to your organization on Kestrel.',
+  'set-role': 'Change the role of a member of your organization on Kestrel.',
+  'set-policy': 'Change the spending policy of your organization on Kestrel.',
+} as const;
+export type StepUpPurpose = keyof typeof STEP_UP_STATEMENTS;
+export const STEP_UP_PURPOSES = Object.keys(STEP_UP_STATEMENTS) as StepUpPurpose[];
+const ALL_STATEMENTS: Record<SiwePurpose | StepUpPurpose, string> = {
+  ...SIWE_STATEMENTS,
+  ...STEP_UP_STATEMENTS,
+};
 /** The purpose the current request expects (set per route by `withSiwePurpose`; sign-in when unset). */
 const siwePurpose = new AsyncLocalStorage<SiwePurpose>();
 export function withSiwePurpose<T>(purpose: SiwePurpose, fn: () => T): T {
   return siwePurpose.run(purpose, fn);
 }
-/** A member may add another passkey only within this many minutes of signing in. */
-export const ADD_PASSKEY_WITHIN_MIN = 15;
 /** Sign-in endpoints: 10 a minute per IP /64. */
 export const AUTH_LIMIT = { points: 10, windowSec: 60 } as const;
 
@@ -113,22 +130,24 @@ export async function knownPasskeyIds(p: Principal, db: DbOrTx = getDb()): Promi
 }
 
 /**
- * A second (backup) passkey for a signed-in member: the new passkey joins every active membership of the principal,
- * so losing one authenticator never locks the person out. The session must be fresh (signed in within
- * ADD_PASSKEY_WITHIN_MIN minutes), so a stolen old session cannot plant a passkey.
+ * A second (backup) passkey for a member (r2-ops-01). The caller has already checked the step-up: a fresh assertion
+ * (or wallet signature) from a credential the member holds, bound to this new passkey. The new passkey joins only the
+ * memberships that proving credential belongs to (`memberIds`), never every membership of the session.
  */
 export async function addPasskey(
-  p: Principal,
-  sessionCreatedAt: Date,
+  memberIds: string[],
   resp: RegistrationResponseJSON,
-  now = new Date(),
-): Promise<{ credentialId: string; memberships: number }> {
-  if (now.getTime() - sessionCreatedAt.getTime() > ADD_PASSKEY_WITHIN_MIN * 60_000)
-    throw new AppError('REAUTH_REQUIRED', 'Sign in again, then add the passkey within 15 minutes.');
-  const memberships = await membershipsOf(p);
-  if (memberships.length === 0)
+): Promise<{ cred: PasskeyCredential; added: { orgId: string; memberId: string }[] }> {
+  if (memberIds.length === 0)
     throw new AppError('FORBIDDEN', 'You are not a member of any organization yet.');
   const cred = await verifyNewPasskey(resp);
+  const members = await getDb()
+    .select({ orgId: orgMembers.orgId, memberId: orgMembers.id })
+    .from(orgMembers)
+    .where(
+      and(inArray(orgMembers.id, memberIds), isNull(orgMembers.removedAt), isNull(orgMembers.inviteHash)),
+    );
+  if (members.length === 0) throw new AppError('FORBIDDEN', 'You are not a member of any organization yet.');
   // a passkey id already known (another org) must carry the same key, as when an org is created with it
   const [known] = await getDb()
     .select({ pubX: memberCredentials.pubX, pubY: memberCredentials.pubY })
@@ -137,10 +156,10 @@ export async function addPasskey(
     .limit(1);
   if (known && (known.pubX !== cred.pubX.toLowerCase() || known.pubY !== cred.pubY.toLowerCase()))
     throw new AppError('CONFLICT', 'This passkey id is already registered with another key.');
-  await getDb()
+  const added = await getDb()
     .insert(memberCredentials)
     .values(
-      memberships.map((m) => ({
+      members.map((m) => ({
         orgId: m.orgId,
         memberId: m.memberId,
         kind: 'passkey' as const,
@@ -152,12 +171,10 @@ export async function addPasskey(
         userHandle: cred.userHandle ?? null,
       })),
     )
-    .onConflictDoNothing();
-  logger.info(
-    { credential: cred.credentialId.slice(0, 8), memberships: memberships.length },
-    'passkey added',
-  );
-  return { credentialId: cred.credentialId, memberships: memberships.length };
+    .onConflictDoNothing()
+    .returning({ orgId: memberCredentials.orgId, memberId: memberCredentials.memberId });
+  logger.info({ credential: cred.credentialId.slice(0, 8), memberships: added.length }, 'passkey added');
+  return { cred, added };
 }
 
 /** Options for navigator.credentials.get. With a credential id the browser offers only that passkey. */
@@ -251,7 +268,7 @@ const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 const nonceKey = (n: string) => `auth:siwe:${n}`;
 
 /** A single-use nonce for one purpose (the message must carry that purpose's statement and reach its route). */
-export async function createSiweNonce(purpose: SiwePurpose = 'sign-in'): Promise<string> {
+export async function createSiweNonce(purpose: SiwePurpose | StepUpPurpose = 'sign-in'): Promise<string> {
   let out = '';
   while (out.length < 24)
     for (const b of randomBytes(48)) if (b < 248 && out.length < 24) out += ALNUM[b % 62];
@@ -278,7 +295,7 @@ function refuse(check: string): never {
 export async function verifySiwe(
   message: string,
   signature: Hex,
-  purpose: SiwePurpose = siwePurpose.getStore() ?? 'sign-in',
+  purpose: SiwePurpose | StepUpPurpose = siwePurpose.getStore() ?? 'sign-in',
 ): Promise<Address> {
   const origins = authSettings.origins();
   if (origins.length === 0) throw new AppError('NO_CAPACITY', 'Wallet sign-in is not set up yet.');
@@ -299,7 +316,7 @@ export async function verifySiwe(
   }
   if (p.chainId !== authSettings.chainId()) refuse('chain');
   if (p.version !== '1') refuse('version');
-  if (p.statement !== SIWE_STATEMENTS[purpose]) refuse('statement');
+  if (p.statement !== ALL_STATEMENTS[purpose]) refuse('statement');
   const now = siweDeps.now().getTime();
   const issued = p.issuedAt.getTime();
   if (issued > now + 60_000 || issued < now - 600_000) refuse('issued_at');
@@ -348,16 +365,6 @@ export async function createSession(
   return { token, expiresAt };
 }
 
-/** When the session was created (null when there is none): adding a passkey needs a fresh one. */
-export async function sessionCreatedAt(token: string | null, now = new Date()): Promise<Date | null> {
-  if (!token || !SESSION_TOKEN.test(token)) return null;
-  const [row] = await getDb()
-    .select({ createdAt: authSessions.createdAt })
-    .from(authSessions)
-    .where(and(eq(authSessions.tokenHash, sha256Hex(token)), gt(authSessions.expiresAt, now)));
-  return row?.createdAt ?? null;
-}
-
 export async function loadSession(token: string | null, now = new Date()): Promise<Principal | null> {
   if (!token || !SESSION_TOKEN.test(token)) return null;
   const [row] = await getDb()
@@ -372,6 +379,25 @@ export async function revokeSession(token: string | null): Promise<void> {
   await getDb()
     .delete(authSessions)
     .where(eq(authSessions.tokenHash, sha256Hex(token)));
+}
+
+/**
+ * Ends every session of these principals (sign out everywhere, or a removed credential). Returns how many ended.
+ */
+export async function revokeSessionsOf(principals: Principal[], db: DbOrTx = getDb()): Promise<number> {
+  let n = 0;
+  for (const kind of ['passkey', 'wallet'] as const) {
+    const ids = principals
+      .filter((p) => p.kind === kind)
+      .map((p) => (kind === 'wallet' ? p.id.toLowerCase() : p.id));
+    if (ids.length === 0) continue;
+    const gone = await db
+      .delete(authSessions)
+      .where(and(eq(authSessions.kind, kind), inArray(authSessions.principal, [...new Set(ids)])))
+      .returning({ id: authSessions.id });
+    n += gone.length;
+  }
+  return n;
 }
 
 export function sessionCookie(token: string, maxAgeSec: number): string {

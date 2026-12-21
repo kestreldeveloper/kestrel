@@ -716,3 +716,46 @@ export const paymentHints = pgTable(
     index('payment_hints_tx_idx').on(t.txHash),
   ],
 );
+
+/**
+ * Security audit (r2-ops-01): every credential add or removal, every privileged owner action (API keys, members,
+ * roles, policy) and every "sign out everywhere", with who did it and which credential confirmed it (the step-up).
+ * Members and owners read their org's rows (GET /v1/orgs/:id/audit). Never holds a secret: credential ids and wallet
+ * addresses are public identifiers, API keys appear by id only.
+ */
+export const AUTH_AUDIT_ACTIONS = [
+  'credential.add',
+  'credential.remove',
+  'api_key.create',
+  'api_key.revoke',
+  'member.add',
+  'member.role',
+  'member.remove',
+  'policy.set',
+  'sessions.revoke_all',
+] as const;
+export type AuthAuditAction = (typeof AUTH_AUDIT_ACTIONS)[number];
+
+export const authAudit = pgTable(
+  'auth_audit',
+  {
+    id: bigserial('id', { mode: 'bigint' }).primaryKey(),
+    /** Null for events that are not about one org (sign out everywhere). */
+    orgId: text('org_id').references(() => orgs.id),
+    /** The acting member in that org (null when the actor is not a member of it). */
+    actorMemberId: text('actor_member_id'),
+    /** passkey:<credential id> or wallet:<address> of the session that acted. */
+    actorPrincipal: text('actor_principal').notNull(),
+    action: text('action', { enum: AUTH_AUDIT_ACTIONS }).notNull(),
+    targetMemberId: text('target_member_id'),
+    /** The credential that confirmed the action (step-up), when one was required. */
+    proofKind: credentialKind('proof_kind'),
+    proofId: text('proof_id'),
+    detail: jsonb('detail').notNull().default({}),
+    ts: ts('ts').notNull().defaultNow(),
+  },
+  (t) => [
+    index('auth_audit_org_ts_idx').on(t.orgId, t.ts),
+    index('auth_audit_target_idx').on(t.targetMemberId),
+  ],
+);

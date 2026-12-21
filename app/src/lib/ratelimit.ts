@@ -24,6 +24,8 @@ export const rateLimitSettings = {
   orderRoutesPerIpMin: (): number => config.QUOTE_RATE_PER_IP_MIN,
   /** Requests per minute to the order-creating routes per organization. */
   orderRoutesPerOrgMin: (): number => config.QUOTE_RATE_PER_ORG_MIN,
+  /** The IPv6 /48 tier: this many times the /64 limits (r2-money-02). */
+  ipv6Site48Multiplier: (): number => config.IPV6_48_MULTIPLIER,
 };
 
 /**
@@ -106,20 +108,34 @@ export function clientIpFrom(c: Pick<Context, 'req'>, peer: string | undefined):
   return peer ?? 'unknown';
 }
 
+/** The eight 16-bit groups of an IPv6 address (zone dropped), lowercased and zero-padded. */
+function v6Groups(ip: string): string[] {
+  const [head = '', tail] = ip.toLowerCase().split('%')[0]?.split('::') ?? [];
+  const front = head ? head.split(':') : [];
+  const back = tail ? tail.split(':') : [];
+  return [...front, ...Array(Math.max(0, 8 - front.length - back.length)).fill('0'), ...back].map((g) =>
+    g.padStart(4, '0'),
+  );
+}
+
+const isV6 = (ip: string) => ip.includes(':') && !ip.toLowerCase().startsWith('::ffff:');
+
 /**
  * What one client counts as for a limit: the address, or the /64 for IPv6. A single home connection gets a whole /64,
  * so limiting by full address would give it endless buckets.
  */
 export function ipBucket(ip: string): string {
-  if (!ip.includes(':') || ip.toLowerCase().startsWith('::ffff:')) return ip.replace(/^::ffff:/i, '');
-  const [head = '', tail] = ip.toLowerCase().split('%')[0]?.split('::') ?? [];
-  const front = head ? head.split(':') : [];
-  const back = tail ? tail.split(':') : [];
-  const groups = [...front, ...Array(Math.max(0, 8 - front.length - back.length)).fill('0'), ...back];
-  return `${groups
-    .slice(0, 4)
-    .map((g) => g.padStart(4, '0'))
-    .join(':')}::/64`;
+  if (!isV6(ip)) return ip.replace(/^::ffff:/i, '');
+  return `${v6Groups(ip).slice(0, 4).join(':')}::/64`;
+}
+
+/**
+ * Review r2-money-02: the looser second tier, the IPv6 /48 (one site; a cheap host or tunnel broker routes a whole
+ * /48, i.e. 65,536 /64s). Null for IPv4 (and IPv4-mapped IPv6): IPv4 keeps the one tier.
+ */
+export function ipBucket48(ip: string): string | null {
+  if (!isV6(ip)) return null;
+  return `${v6Groups(ip).slice(0, 3).join(':')}::/48`;
 }
 
 /** sha256(ip + daily salt). The raw IP is never stored. */
@@ -156,11 +172,24 @@ export async function enforceLimit(
 /**
  * Review r1b area A (API-1): every order-creating POST (public, org and top-up quotes, batch upload, approval and
  * pay) is limited per client network before its handler runs, so no client can spend the Provider or Relay budget
- * in a burst. 429 with Retry-After past the limit; 503 when the counter store does not answer (fail closed).
+ * in a burst. IPv6 has two tiers: the /64 and, at `IPV6_48_MULTIPLIER` times the limit, the /48 it sits in. 429 with Retry-After past the limit; 503 when the counter store does not answer (fail closed).
  */
 export const orderRoutesLimit = (): MiddlewareHandler<Env> => async (c, next) => {
-  if (isOrderCreating(c.req.method, c.req.path))
-    await enforceLimit(c, 'order-ip', ipKey(c), rateLimitSettings.orderRoutesPerIpMin(), 60);
+  if (isOrderCreating(c.req.method, c.req.path)) {
+    const ip = clientIp(c);
+    const perMin = rateLimitSettings.orderRoutesPerIpMin();
+    await enforceLimit(c, 'order-ip', hashIp(ipBucket(ip)), perMin, 60);
+    // r2-money-02: every /64 of one /48 shares a second, looser bucket (IPv6 only)
+    const site = ipBucket48(ip);
+    if (site)
+      await enforceLimit(
+        c,
+        'order-ip48',
+        hashIp(site),
+        perMin * rateLimitSettings.ipv6Site48Multiplier(),
+        60,
+      );
+  }
   await next();
 };
 

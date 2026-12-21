@@ -5,11 +5,13 @@ import { getRedis } from './redis';
 // Relay) takes one permit from a 60 s sliding window in Redis. The lane is the kind of work that makes the call:
 //   fulfil  money jobs: advancing paid orders, issuing cards, Provider events, settlement (the `money` queue)
 //   topups  the top-up status poller (the `topups` queue); it also has its own per-minute cap
+//   expiry  the invoice-state read that expires an order nobody paid (review r2-money-02): never `fulfil`, so junk
+//           orders expiring cannot take the calls a paid order needs; it has its own per-minute cap
 //   public  everything else, above all public quotes (the default outside a job)
 // Fulfilment may use the whole budget. Every other lane stops at the budget minus the fulfilment reserve, so no amount
 // of public load can take the calls a paid order needs.
 
-export type Lane = 'fulfil' | 'public' | 'topups';
+export type Lane = 'fulfil' | 'public' | 'topups' | 'expiry';
 
 const lanes = new AsyncLocalStorage<Lane>();
 

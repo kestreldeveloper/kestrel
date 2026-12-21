@@ -43,6 +43,13 @@
       "when": 1797831649628,
       "tag": "0005_passkey_user_handle",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797835731465,
+      "tag": "0006_auth_audit",
+      "breakpoints": true
     }
   ]
 }

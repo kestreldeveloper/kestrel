@@ -3,6 +3,8 @@ import type { Hex } from 'viem';
 import { getDb } from '../../db/client';
 import { builtOps, cards } from '../../db/schema';
 import { AppError } from '../../lib/errors';
+import { logger } from '../../lib/logger';
+import { countPaidCard } from '../fraud/velocity';
 import { ProviderError } from '../provider';
 import { depositIdOf, orderDeps, orderSettings } from './advance';
 import { matchPayment, type PaymentExpect, type Sent } from './attribution';
@@ -164,7 +166,7 @@ export async function attachPayment(
   const depositTx = m.claims.find((c) => c.kind === 'deposit')?.txHash as string;
   const feeTx = m.claims.find((c) => c.kind === 'fee')?.txHash ?? null;
   const { postLedger } = await import('./repository');
-  return transition(orderId, order.status, 'landed', {
+  const landed = await transition(orderId, order.status, 'landed', {
     actor: 'owner',
     reason: a.reason,
     patch: { txHash: depositTx },
@@ -204,4 +206,13 @@ export async function attachPayment(
         });
     },
   });
+  // r2-money-01: the paid card counts on the sender's wallet window. The owner already decided, so a wallet past its
+  // limit is only logged here, and the landed step sees this answer and does not send the order back to review.
+  const sender = m.senders.find((s) => s !== null) ?? order.payerAddress;
+  await countPaidCard({ orderId, buyer: order.payerAddress, payer: sender, micros: order.amountMicros })
+    .then((r) => {
+      if (r === 'over_limit') logger.warn({ orderId }, 'attached payment is past the wallet limit');
+    })
+    .catch(() => undefined); // the landed step counts it then
+  return landed;
 }

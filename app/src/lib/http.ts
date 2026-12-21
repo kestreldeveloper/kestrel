@@ -30,7 +30,11 @@ export const jsonError: ErrorHandler<Env> = (err, c) => {
       err.status === 401 ? 'UNAUTHENTICATED' : err.status === 404 ? 'NOT_FOUND' : 'VALIDATION';
     mapped = toHttp(err.status < 500 ? new AppError(code, err.message, err.status) : err);
   }
-  if (mapped.status >= 500) {
+  // load shedding (velocity CapacityShed): 503 with Retry-After, logged where it is decided
+  const retryAfterSec = (err as { retryAfterSec?: unknown }).retryAfterSec;
+  if (err instanceof AppError && typeof retryAfterSec === 'number' && retryAfterSec > 0) {
+    c.header('retry-after', String(Math.ceil(retryAfterSec)));
+  } else if (mapped.status >= 500) {
     logger.error({ err, requestId: c.get('requestId') }, 'unhandled request error');
   }
   return c.json(mapped.body, mapped.status as 400);

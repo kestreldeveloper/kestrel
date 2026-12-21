@@ -7,10 +7,9 @@ Documentation=file:///usr/local/lib/kestrel/kestrel-watch.sh
 Type=oneshot
 User=kestrel-watch
 Group=kestrel-watch
-# read by systemd as root before the user switch: ALERT_WEBHOOK_URL (api.env) and REDIS_URL with its password (db.env)
-EnvironmentFile=/etc/kestrel/db.env
-EnvironmentFile=/etc/kestrel/api.env
-EnvironmentFile=-/etc/kestrel/watch.env
+# only the watch's own keys (r2-ops-02): KESTREL_HEALTH_URL, REDIS_HOST, REDIS_PORT, REDIS_PASS_FILE, ALERT_WEBHOOK_URL;
+# root:kestrel-watch 0640, written by provision.sh --watch-env (each deploy). Never api.env or db.env.
+EnvironmentFile=/etc/kestrel/watch.env
 Environment=KESTREL_WATCH_STATE=/var/lib/kestrel-watch WORKER_HEARTBEAT_FILE=/var/lib/kestrel-worker/heartbeat
 StateDirectory=kestrel-watch
 StateDirectoryMode=0750

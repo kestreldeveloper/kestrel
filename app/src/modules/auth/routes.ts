@@ -3,6 +3,9 @@ import { z } from 'zod';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
+import { enforceLimit } from '../../lib/ratelimit';
+import { noticeCredentialChange, writeAudit } from './audit';
+import { revokeAllMySessions } from './credentials';
 import {
   type AuthEnv,
   assertionSchema,
@@ -27,14 +30,18 @@ import {
   SIWE_PURPOSES,
   SIWE_STATEMENTS,
   type SiwePurpose,
-  sessionCreatedAt,
+  STEP_UP_PURPOSES,
+  type StepUpPurpose,
   sessionTokenOf,
   withSiwePurpose,
 } from './service';
+import { requireStepUp, stepUpMembers, stepUpOptions } from './stepup';
 
 // /v1/auth: passkey and wallet sign-in for organization members. Every endpoint is no-store; the sign-in endpoints
 // are rate limited per IP.
 
+/** Step-up options: 30 a minute per session. */
+const STEP_UP_LIMIT = { points: 30, windowSec: 60 } as const;
 const CredentialId = z.string().regex(/^[A-Za-z0-9_-]{16,512}$/);
 const LabelBody = z
   .object({ label: z.string().max(64).default(''), exclude: z.array(CredentialId).max(20).default([]) })
@@ -45,6 +52,17 @@ const NonceBody = z.preprocess(
   z.object({ purpose: z.enum(SIWE_PURPOSES as [SiwePurpose, ...SiwePurpose[]]).default('sign-in') }),
 );
 const AddPasskeyBody = z.object({ registration: registrationSchema });
+const StepUpOptionsBody = z.object({
+  purpose: z.enum(STEP_UP_PURPOSES as [StepUpPurpose, ...StepUpPurpose[]]),
+  orgId: z
+    .string()
+    .regex(/^org_[0-9a-f]{32}$/)
+    .nullable()
+    .default(null),
+  target: z.string().max(512).nullable().default(null),
+  /** The exact JSON body the action will be sent with (without stepUp). */
+  body: z.record(z.string(), z.unknown()).default({}),
+});
 const LoginOptionsBody = z
   .object({
     credentialId: z
@@ -79,18 +97,57 @@ export function authRoutes(app: Hono<Env>): void {
     return c.json(await passkeyRegistrationOptions(b.label, [...b.exclude, ...known]));
   });
 
-  // a second (backup) passkey for the signed-in member, on every one of their memberships
+  // r2-ops-01: the step-up for a privileged action (adding a passkey, owner actions): a single-use passkey challenge
+  // or wallet nonce bound to the purpose, the org, the target and the exact body, for this session only
+  r.post('/v1/auth/step-up/options', readSession, async (c) => {
+    const principal = c.get('principal');
+    const sessionHash = c.get('sessionHash');
+    if (!principal || !sessionHash) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
+    // per session, not the sign-in bucket: an owner inviting a team asks for one step-up per invite
+    await enforceLimit(c, 'stepup', sessionHash, STEP_UP_LIMIT.points, STEP_UP_LIMIT.windowSec);
+    const b = await jsonBody(c, StepUpOptionsBody, 'Send the purpose and the action you want to confirm.');
+    const { stepUp: _ignored, ...body } = b.body;
+    return c.json(await stepUpOptions({ ...b, body, principal, sessionHash }));
+  });
+
+  // a second (backup) passkey, confirmed by a credential the member already holds (r2-ops-01); it joins only the
+  // memberships of that credential
   r.post('/v1/auth/passkey/add', readSession, async (c) => {
     await authLimit(c);
     const principal = c.get('principal');
-    const token = sessionTokenOf({
-      authorization: c.req.header('authorization'),
-      cookie: c.req.header('cookie'),
+    if (!principal) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
+    const b = await jsonBody(c, AddPasskeyBody, 'Send the new passkey and your confirmation (stepUp).', {
+      stepUp: true,
     });
-    const since = await sessionCreatedAt(token);
-    if (!principal || !since) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
-    const b = await jsonBody(c, AddPasskeyBody, 'Send the new passkey.');
-    return c.json(await addPasskey(principal, since, b.registration), 201);
+    const proof = await requireStepUp(c, {
+      purpose: 'add-passkey',
+      orgId: null,
+      memberIds: await stepUpMembers(principal, null),
+      target: b.registration.id,
+    });
+    const { cred, added } = await addPasskey(proof.memberIds, b.registration);
+    await writeAudit(
+      added.map((m) => ({
+        orgId: m.orgId,
+        actorMemberId: m.memberId,
+        actor: principal,
+        action: 'credential.add' as const,
+        targetMemberId: m.memberId,
+        proof,
+        detail: { kind: 'passkey', credentialId: cred.credentialId },
+      })),
+    );
+    await noticeCredentialChange('added', added, cred.credentialId, proof);
+    return c.json({ credentialId: cred.credentialId, memberships: added.length }, 201);
+  });
+
+  // sign out everywhere: every session of every credential of this person's memberships ends
+  r.post('/v1/auth/sessions/revoke-all', readSession, async (c) => {
+    const principal = c.get('principal');
+    if (!principal) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
+    const ended = await revokeAllMySessions(principal);
+    endSessionCookie(c);
+    return c.json({ ok: true, sessionsEnded: ended });
   });
 
   r.post('/v1/auth/passkey/login-options', async (c) => {

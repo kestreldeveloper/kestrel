@@ -248,7 +248,8 @@ describe('advance: built, KestrelCheckout path', () => {
     await getDb().execute(
       sql`TRUNCATE payment_claims, payment_hints, audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
     );
-    const keys = await getRedis().keys('kestrel:*');
+    // a landing counts the paid card on the wallet window (r2-money-01): every test starts with empty windows
+    const keys = [...(await getRedis().keys('kestrel:*')), ...(await getRedis().keys('fraud:vel:*'))];
     if (keys.length) await getRedis().del(...keys);
     chain.clear();
     orderSettings.checkout = () => CHECKOUT;

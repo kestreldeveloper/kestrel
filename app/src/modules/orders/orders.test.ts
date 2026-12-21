@@ -243,6 +243,8 @@ beforeEach(async () => {
     ...(await redis.keys('relay:*')),
     ...(await redis.keys('kestrel:*')),
     ...(await redis.keys('checkout:topup:*')),
+    // a landing counts the paid card on the wallet window (r2-money-01): each test starts with empty windows
+    ...(await redis.keys('fraud:vel:*')),
   ];
   if (keys.length) await redis.del(...keys);
   chainReceipts.clear();

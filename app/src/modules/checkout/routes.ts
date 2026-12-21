@@ -4,10 +4,11 @@ import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
 import { clientIpFrom } from '../../lib/ratelimit';
+import { rawJsonBody } from '../auth/http';
 import { reserveTopup } from '../fraud';
 import { countryOf, peerOf } from '../fraud/geofence';
 import { getTopupStatus, onSubmitted } from '../orders';
-import { getProvider } from '../provider';
+import { getProvider, type Product } from '../provider';
 import { type CheckoutOrder, createCheckout, getCheckout } from './service';
 import { createTopup, getTopup, TOPUP_SOURCES } from './topup';
 
@@ -61,10 +62,41 @@ export function view(o: CheckoutOrder) {
   };
 }
 
+/**
+ * Review r2 (skeptic, r2-money-02): GET /v1/catalog is public and unauthenticated, so it is served from a per-process
+ * cache at most CATALOG_CACHE_SEC old. Concurrent misses share one Provider call; a failed call is not cached.
+ */
+export const catalogCache = {
+  ttlMs: () => config.CATALOG_CACHE_SEC * 1000,
+  now: () => Date.now(),
+  entry: null as null | { at: number; products: Promise<Product[]> },
+  clear() {
+    this.entry = null;
+  },
+};
+
+function cachedCatalog(): Promise<Product[]> {
+  const now = catalogCache.now();
+  const ttl = catalogCache.ttlMs();
+  const e = catalogCache.entry;
+  if (ttl > 0 && e && now - e.at < ttl) return e.products;
+  const products = getProvider().catalog();
+  if (ttl > 0) {
+    const entry = { at: now, products };
+    catalogCache.entry = entry;
+    products.catch(() => {
+      if (catalogCache.entry === entry) catalogCache.entry = null;
+    });
+  }
+  return products;
+}
+
+// Review r2: the checkout POSTs read JSON only (415 otherwise, as the auth and org routes), so a cross-site form post
+// cannot reach them.
 export function checkoutRoutes(app: Hono<Env>): void {
   app.get('/v1/catalog', async (c) => {
     c.header('cache-control', 'public, max-age=60');
-    const products = await getProvider().catalog();
+    const products = await cachedCatalog();
     return c.json({
       products: products.map((p) => ({
         id: p.id,
@@ -84,7 +116,7 @@ export function checkoutRoutes(app: Hono<Env>): void {
   });
   app.post('/v1/topup/quote', async (c) => {
     c.header('cache-control', 'no-store');
-    const parsed = TopupBody.safeParse(await c.req.json().catch(() => null));
+    const parsed = TopupBody.safeParse(await rawJsonBody(c));
     if (!parsed.success) throw new AppError('VALIDATION', 'Invalid top-up request.');
     if (!TOPUP_SOURCES[parsed.data.originChainId])
       throw new AppError('VALIDATION', 'That chain is not supported.');
@@ -121,7 +153,7 @@ export function checkoutRoutes(app: Hono<Env>): void {
   });
   app.post('/v1/checkout/:id/submitted', async (c) => {
     c.header('cache-control', 'no-store');
-    const parsed = SubmittedBody.safeParse(await c.req.json().catch(() => null));
+    const parsed = SubmittedBody.safeParse(await rawJsonBody(c));
     if (!parsed.success) throw new AppError('VALIDATION', 'Send the transaction hash (or both, for ETH).');
     return c.json(
       await onSubmitted(c.req.param('id'), parsed.data.txHashes, { userOpHash: parsed.data.userOpHash }),
@@ -130,7 +162,7 @@ export function checkoutRoutes(app: Hono<Env>): void {
   });
   app.post('/v1/checkout/quote', async (c) => {
     c.header('cache-control', 'no-store');
-    const parsed = QuoteBody.safeParse(await c.req.json().catch(() => null));
+    const parsed = QuoteBody.safeParse(await rawJsonBody(c));
     if (!parsed.success) throw new AppError('VALIDATION', 'Invalid checkout request.');
     const b = parsed.data;
     const order = await createCheckout({

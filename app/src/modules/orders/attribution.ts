@@ -40,7 +40,15 @@ export type ClaimSpec = {
 };
 
 export type MatchResult =
-  | { ok: true; claims: ClaimSpec[]; path: 'batch' | 'contract'; block: bigint; txHashes: string[] }
+  | {
+      ok: true;
+      claims: ClaimSpec[];
+      path: 'batch' | 'contract';
+      block: bigint;
+      txHashes: string[];
+      /** The sender (tx.from, lowercased) of each deposit transaction; null when the transaction was unreadable. */
+      senders: (string | null)[];
+    }
   | {
       ok: false;
       reason:
@@ -183,7 +191,11 @@ export function matchPayment(
   const done = (path: 'batch' | 'contract'): MatchResult => {
     let block = 0n;
     for (const c of claims) if (c.block > block) block = c.block;
-    return { ok: true, claims, path, block, txHashes: [...new Set(claims.map((c) => c.txHash))] };
+    const senders = [...depositTxs].map((h) => {
+      const tx = sent.find((t) => eq(t.hash, h))?.tx;
+      return tx ? tx.from.toLowerCase() : null;
+    });
+    return { ok: true, claims, path, block, txHashes: [...new Set(claims.map((c) => c.txHash))], senders };
   };
 
   // Contract path: the deposit's own receipt carries a CheckoutReceipt from the configured checkout. Then the r1a

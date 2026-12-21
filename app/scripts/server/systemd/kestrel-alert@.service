@@ -8,8 +8,8 @@ Documentation=file:///usr/local/lib/kestrel/kestrel-watch.sh
 Type=oneshot
 User=kestrel-watch
 Group=kestrel-watch
-EnvironmentFile=/etc/kestrel/api.env
-EnvironmentFile=-/etc/kestrel/watch.env
+# only the watch's own keys (r2-ops-02), never api.env or db.env
+EnvironmentFile=/etc/kestrel/watch.env
 Environment=KESTREL_WATCH_STATE=/var/lib/kestrel-watch
 StateDirectory=kestrel-watch
 StateDirectoryMode=0750

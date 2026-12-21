@@ -152,7 +152,10 @@ async function runSeed(seed: number): Promise<Stats> {
   relayBudget.topupsPerMin = () => 40;
   topupSettings.relayCallsPerMin = () => 40;
 
-  const sent = { provider: { fulfil: 0, public: 0, topups: 0 }, relay: { fulfil: 0, public: 0, topups: 0 } };
+  const sent = {
+    provider: { fulfil: 0, public: 0, topups: 0, expiry: 0 },
+    relay: { fulfil: 0, public: 0, topups: 0, expiry: 0 },
+  };
   httpSettings.fetch = async () => {
     sent.provider[currentLane()]++;
     await Bun.sleep(between(5, 40));

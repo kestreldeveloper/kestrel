@@ -368,6 +368,8 @@ if [[ -z "$P" ]]; then
   done
 fi
 KESTREL_TEST_ROOT="$P" bash "$PIN/provision.sh" --units-only
+# kestrel-watch's own env (r2-ops-02): only its keys, the webhook from api.env as it is now
+KESTREL_TEST_ROOT="$P" bash "$PIN/provision.sh" --watch-env
 
 # ---- switch, migrate (the link goes back on failure)
 prev="$(readlink "$BASE/current" 2>/dev/null || true)"

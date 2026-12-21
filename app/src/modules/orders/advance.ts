@@ -6,9 +6,11 @@ import { batches, builtOps, type OrderStatus } from '../../db/schema';
 import { sendAlert } from '../../lib/alerts';
 import { logger } from '../../lib/logger';
 import { getRedis } from '../../lib/redis';
+import { runInLane } from '../../lib/upstream';
 import { publicClient } from '../../lib/viem';
 import { hashOrder, orderIdBytes32 } from '../checkout/contract';
 import { depositoryAbi } from '../checkout/guard';
+import { countPaidCard, type PaymentCount, paymentCounted } from '../fraud/velocity';
 import { type CardProvider, getProvider, ProviderError } from '../provider';
 import { type RelayRequestState, relayRequestStatus } from '../relay/client';
 import { type LogReader, poolLogReader, recentLogs } from '../relay/logs';
@@ -66,6 +68,8 @@ export const orderSettings = {
   /** Payment search (r1b-money-02): window in blocks and the wait after the order is built. */
   scanBlocks: () => config.PAYMENT_SCAN_BLOCKS,
   scanGraceSec: () => config.PAYMENT_SCAN_GRACE_SEC,
+  /** r2-money-02: an unpaid order whose invoice-state read gets no Provider permit expires this long after its invoice. */
+  expiryNoReadGraceSec: () => config.PROVIDER_EXPIRY_NO_READ_GRACE_SEC,
   /** Provider issue calls per order with the same idem key: the first and one retry. */
   maxIssueAttempts: 2,
   sweepEveryMs: 10_000,
@@ -105,7 +109,8 @@ export type ReviewReason =
   | 'invoice_expired_after_bridge'
   | 'invoice_unpaid_after_bridge'
   | 'provider_rejected_issue'
-  | 'provider_issue_failed';
+  | 'provider_issue_failed'
+  | 'wallet_limit_at_payment';
 
 async function toReview(order: OrderRow, reason: ReviewReason, detail: Record<string, unknown> = {}) {
   const row = await transition(order.id, order.status, 'review', { actor: 'worker', reason, detail });
@@ -288,6 +293,36 @@ async function findPayment(
 const eqAddr = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 /**
+ * Review r2-money-01: counts a landed payment on the wallet that SENT it (the buyer wallet unless the deposit
+ * transaction came from another address) and drops the order's quote hold. Null when Redis did not answer (retried
+ * from the landed step).
+ */
+async function countPayment(order: OrderRow, sender: string | null): Promise<PaymentCount | null> {
+  try {
+    return await countPaidCard({
+      orderId: order.id,
+      buyer: order.payerAddress,
+      payer: sender ?? order.payerAddress,
+      micros: order.amountMicros,
+    });
+  } catch (e) {
+    logger.warn({ err: (e as Error).message, orderId: order.id }, 'paid card not counted yet; will retry');
+    return null;
+  }
+}
+
+/** The sender of the order's landed deposit transaction (null when it cannot be read: the buyer is used then). */
+async function depositSender(order: OrderRow): Promise<string | null> {
+  if (!order.txHash) return null;
+  try {
+    const tx = await orderDeps.receipts().getTransaction({ hash: order.txHash as Hex });
+    return tx.from.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Lands the order on a match: claims, ledger and the display hashes, all in the landed transaction. A claim already
  * held by another order or batch rolls it back (alert; the order stays built).
  */
@@ -334,7 +369,13 @@ async function land(
         await postLanded(tx, order, op);
       },
     });
+    const sender = m.senders.find((x) => x !== null && !eqAddr(x, order.payerAddress)) ?? null;
+    const counted = await countPayment(landed, sender);
     if (orderDeps.now() >= order.invoiceExpiresAt.getTime()) return toReview(landed, 'landed_after_expiry');
+    // r2-money-01: the wallet window caps what a wallet PAYS; a payment past it is on chain, so it lands, and a
+    // person decides (it can only come from the wallet's own owner: a stranger cannot pay from it)
+    if (counted === 'over_limit')
+      return toReview(landed, 'wallet_limit_at_payment', { payer: sender ?? order.payerAddress });
     return landed;
   } catch (e) {
     if (!(e instanceof ClaimConflict)) throw e;
@@ -370,12 +411,22 @@ async function noPayment(order: OrderRow, found: Found): Promise<OrderRow | null
     if (!pastTail) return null;
     return toReview(order, 'deposit_without_fee', { reason: found.match?.ok ? null : found.match?.reason });
   }
+  // r2-money-02: this read is for an order nobody paid, so it runs in the capped `expiry` lane, never in `fulfil`
+  // (junk orders expiring must not take the Provider calls a paid order needs)
   let state: Awaited<ReturnType<CardProvider['invoiceState']>> | null = null;
+  let noPermit = false;
   try {
-    state = await orderDeps.provider().invoiceState(order.providerInvoiceId);
-  } catch {
+    state = await runInLane('expiry', () => orderDeps.provider().invoiceState(order.providerInvoiceId));
+  } catch (e) {
+    noPermit = e instanceof ProviderError && e.outcome === 'not_sent';
     state = null;
   }
+  // no permit for the read: decide on the invoice's own expiry (a paid-elsewhere invoice is caught by reconcile)
+  if (state === null && noPermit && ageSec(order.invoiceExpiresAt) > orderSettings.expiryNoReadGraceSec())
+    return transition(order.id, 'built', 'expired', {
+      actor: 'worker',
+      detail: { invoiceState: null, read: 'no_permit' },
+    });
   if (state === null && !pastTail) return null;
   if (state === 'paid') {
     if (!pastTail) return null;
@@ -472,6 +523,19 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
 
 /** landed: Relay request status. */
 async function stepLanded(order: OrderRow): Promise<OrderRow | null> {
+  // r2-money-01: a landing whose paid card was not counted (Redis did not answer, or an owner attach) is counted
+  // first; past the wallet limit the order is held for review
+  let counted: boolean;
+  try {
+    counted = await paymentCounted(order.id);
+  } catch {
+    return null;
+  }
+  if (!counted) {
+    const c = await countPayment(order, await depositSender(order));
+    if (c === null) return null;
+    if (c === 'over_limit') return toReview(order, 'wallet_limit_at_payment');
+  }
   const state = await orderDeps.relayStatus(order.relayRequestId);
   if (state === 'success')
     return transition(order.id, 'landed', 'bridged', {

@@ -308,8 +308,15 @@ describe('checkout service and routes (mock provider, stubbed Relay)', () => {
     const got = await app.request(`/v1/checkout/${body.orderId}`);
     expect(((await got.json()) as { batchHash: string }).batchHash).toBe(body.batchHash);
     expect((await app.request('/v1/checkout/ord_nope')).status).toBe(404);
-    const bad = await app.request('/v1/checkout/quote', { method: 'POST', body: '{"amountUsd":"1e9"}' });
+    const bad = await app.request('/v1/checkout/quote', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"amountUsd":"1e9"}',
+    });
     expect(bad.status).toBe(400);
+    // the checkout POSTs read JSON only (review r2): the same body as text is refused
+    const asText = await app.request('/v1/checkout/quote', { method: 'POST', body: '{"amountUsd":"1e9"}' });
+    expect(asText.status).toBe(415);
     const submit = (id: string, body: unknown) =>
       app.request(`/v1/checkout/${id}/submitted`, {
         method: 'POST',

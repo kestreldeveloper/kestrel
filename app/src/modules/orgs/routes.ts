@@ -9,6 +9,8 @@ import { logger } from '../../lib/logger';
 import { clientIpFrom, enforceLimit, enforceOrgOrderLimit } from '../../lib/ratelimit';
 import { accountSettings } from '../accounts/kernel';
 import { accountAddressOf } from '../accounts/service';
+import { listAudit, noticeCredentialChange, writeAudit } from '../auth/audit';
+import { listCredentials, removeCredential } from '../auth/credentials';
 import {
   type Actor,
   Address,
@@ -28,6 +30,7 @@ import {
   type Principal,
   verifyNewPasskey,
 } from '../auth/service';
+import { requireStepUp, type StepUpResult } from '../auth/stepup';
 import { QuoteBody, usdToMicros, view } from '../checkout/routes';
 import { createCheckout } from '../checkout/service';
 import { countryOf, peerOf } from '../fraud/geofence';
@@ -189,6 +192,24 @@ function allow(c: Context<AuthEnv>, roles: Actor['role'][], scope?: string): Act
 }
 
 const MEMBERS: Actor['role'][] = ['owner', 'approver', 'buyer', 'viewer'];
+const CredentialParam = /^([A-Za-z0-9_-]{16,512}|0x[0-9a-fA-F]{40})$/;
+
+/** r2-ops-01: an owner action needs, in the same request, a step-up from a credential of the acting member. */
+function ownerStepUp(
+  c: Context<AuthEnv>,
+  a: Actor,
+  purpose: 'create-api-key' | 'add-member' | 'set-role' | 'set-policy',
+  target: string | null = null,
+): Promise<StepUpResult> {
+  return requireStepUp(c, { purpose, orgId: a.orgId, memberIds: [a.memberId], target });
+}
+
+/** The principal of a session actor (owner actions are never done with an API key). */
+function actorPrincipal(c: Context<AuthEnv>): Principal {
+  const p = c.get('principal');
+  if (!p) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
+  return p;
+}
 
 function policyView(p: NonNullable<Awaited<ReturnType<typeof getPolicy>>>) {
   return {
@@ -289,7 +310,9 @@ export function orgRoutes(app: Hono<Env>): void {
       c,
       AddMemberBody,
       'Send a role, and a wallet address or nothing for an invite code.',
+      { stepUp: true },
     );
+    const proof = await ownerStepUp(c, a, 'add-member');
     const added = await addMember({
       orgId: a.orgId,
       role: b.role,
@@ -297,6 +320,24 @@ export function orgRoutes(app: Hono<Env>): void {
       wallet: b.wallet,
       addedBy: a.memberId,
     });
+    await writeAudit([
+      {
+        orgId: a.orgId,
+        actorMemberId: a.memberId,
+        actor: actorPrincipal(c),
+        action: 'member.add',
+        targetMemberId: added.memberId,
+        proof,
+        detail: { role: b.role, wallet: b.wallet?.toLowerCase() ?? null, invite: added.inviteCode !== null },
+      },
+    ]);
+    if (b.wallet)
+      await noticeCredentialChange(
+        'added',
+        [{ orgId: a.orgId, memberId: added.memberId }],
+        b.wallet.toLowerCase(),
+        proof,
+      );
     return c.json(
       {
         memberId: added.memberId,
@@ -311,15 +352,105 @@ export function orgRoutes(app: Hono<Env>): void {
 
   r.post('/v1/orgs/:id/members/:memberId/role', async (c) => {
     const a = allow(c, ['owner']);
-    const b = await jsonBody(c, RoleBody, 'Send the new role.');
-    await setRole(a.orgId, c.req.param('memberId'), b.role);
-    return c.json({ memberId: c.req.param('memberId'), role: b.role });
+    const b = await jsonBody(c, RoleBody, 'Send the new role.', { stepUp: true });
+    const target = c.req.param('memberId');
+    const proof = await ownerStepUp(c, a, 'set-role', target);
+    await setRole(a.orgId, target, b.role);
+    await writeAudit([
+      {
+        orgId: a.orgId,
+        actorMemberId: a.memberId,
+        actor: actorPrincipal(c),
+        action: 'member.role',
+        targetMemberId: target,
+        proof,
+        detail: { role: b.role },
+      },
+    ]);
+    return c.json({ memberId: target, role: b.role });
   });
 
   r.post('/v1/orgs/:id/members/:memberId/remove', async (c) => {
     const a = allow(c, ['owner']);
     await removeMember(a.orgId, c.req.param('memberId'));
+    await writeAudit([
+      {
+        orgId: a.orgId,
+        actorMemberId: a.memberId,
+        actor: actorPrincipal(c),
+        action: 'member.remove',
+        targetMemberId: c.req.param('memberId'),
+      },
+    ]);
     return c.json({ memberId: c.req.param('memberId'), removed: true });
+  });
+
+  // ---------- credentials of a member (r2-ops-01): the member for their own, owners for any member of the org ----------
+
+  const selfOrOwner = (c: Context<AuthEnv>): Actor => {
+    const a = allow(c, MEMBERS);
+    if (a.role !== 'owner' && a.memberId !== c.req.param('memberId'))
+      throw new AppError('FORBIDDEN', 'Only an owner can see or change the credentials of another member.');
+    return a;
+  };
+
+  r.get('/v1/orgs/:id/members/:memberId/credentials', async (c) => {
+    const a = selfOrOwner(c);
+    const m = await getMember(a.orgId, c.req.param('memberId'));
+    if (!m) throw new AppError('NOT_FOUND', 'Member not found.');
+    return c.json({ memberId: m.id, credentials: await listCredentials(a.orgId, m.id) });
+  });
+
+  /** Removes one passkey or wallet of a member (never the last one), confirmed by a step-up of the actor. */
+  const removeOne = async (c: Context<AuthEnv>) => {
+    const a = selfOrOwner(c);
+    const memberId = c.req.param('memberId') ?? '';
+    const credentialId = c.req.param('credentialId') ?? '';
+    if (!CredentialParam.test(credentialId))
+      throw new AppError('NOT_FOUND', 'This member has no such passkey or wallet.');
+    const m = await getMember(a.orgId, memberId);
+    if (!m) throw new AppError('NOT_FOUND', 'Member not found.');
+    const proof = await requireStepUp(c, {
+      purpose: 'remove-credential',
+      orgId: a.orgId,
+      memberIds: [a.memberId],
+      target: `${memberId}:${credentialId}`,
+    });
+    const gone = await removeCredential({ orgId: a.orgId, memberId, credentialId });
+    await writeAudit([
+      {
+        orgId: a.orgId,
+        actorMemberId: a.memberId,
+        actor: actorPrincipal(c),
+        action: 'credential.remove',
+        targetMemberId: memberId,
+        proof,
+        detail: { kind: gone.kind, credentialId: gone.id, sessionsEnded: gone.sessionsEnded },
+      },
+    ]);
+    await noticeCredentialChange('removed', [{ orgId: a.orgId, memberId }], gone.id, proof);
+    return c.json({ memberId, removed: { kind: gone.kind, id: gone.id }, sessionsEnded: gone.sessionsEnded });
+  };
+  r.delete('/v1/orgs/:id/members/:memberId/credentials/:credentialId', removeOne);
+  // the same for browsers (the site CORS allows GET and POST only)
+  r.post('/v1/orgs/:id/members/:memberId/credentials/:credentialId/remove', removeOne);
+
+  // ---------- security audit (r2-ops-01): owners see every row, members the rows by or about them ----------
+
+  r.get('/v1/orgs/:id/audit', async (c) => {
+    const a = allow(c, MEMBERS);
+    const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 50) || 50, 1), 200);
+    const beforeRaw = c.req.query('before');
+    const before = beforeRaw ? new Date(beforeRaw) : null;
+    if (before && Number.isNaN(before.getTime()))
+      throw new AppError('VALIDATION', 'before must be a date and time.');
+    return c.json({
+      events: await listAudit(
+        a.orgId,
+        { memberId: a.memberId, owner: a.role === 'owner' },
+        { limit, before },
+      ),
+    });
   });
 
   r.post('/v1/invites/accept', async (c) => {
@@ -347,7 +478,9 @@ export function orgRoutes(app: Hono<Env>): void {
       c,
       PolicyBody,
       'The policy is not valid. Check the amounts, the budget period and the lists.',
+      { stepUp: true },
     );
+    const proof = await ownerStepUp(c, a, 'set-policy');
     const p = await setPolicy(
       a.orgId,
       {
@@ -363,6 +496,16 @@ export function orgRoutes(app: Hono<Env>): void {
       },
       a.memberId,
     );
+    await writeAudit([
+      {
+        orgId: a.orgId,
+        actorMemberId: a.memberId,
+        actor: actorPrincipal(c),
+        action: 'policy.set',
+        proof,
+        detail: { version: p.version, policy: { ...b } },
+      },
+    ]);
     return c.json(policyView(p));
   });
 
@@ -514,7 +657,8 @@ export function orgRoutes(app: Hono<Env>): void {
 
   r.post('/v1/orgs/:id/api-keys', async (c) => {
     const a = allow(c, ['owner']);
-    const b = await jsonBody(c, KeyBody, 'Send a key name and its scopes.');
+    const b = await jsonBody(c, KeyBody, 'Send a key name and its scopes.', { stepUp: true });
+    const proof = await ownerStepUp(c, a, 'create-api-key');
     const k = await createApiKey({
       orgId: a.orgId,
       name: b.name,
@@ -522,6 +666,16 @@ export function orgRoutes(app: Hono<Env>): void {
       rateLimitPerMin: b.rateLimitPerMin,
       createdBy: a.memberId,
     });
+    await writeAudit([
+      {
+        orgId: a.orgId,
+        actorMemberId: a.memberId,
+        actor: actorPrincipal(c),
+        action: 'api_key.create',
+        proof,
+        detail: { keyId: k.keyId, name: b.name, scopes: b.scopes },
+      },
+    ]);
     return c.json(
       { ...k, notice: 'Copy this key now. Kestrel does not keep it and cannot show it again.' },
       201,
@@ -535,7 +689,17 @@ export function orgRoutes(app: Hono<Env>): void {
 
   r.post('/v1/orgs/:id/api-keys/:keyId/revoke', async (c) => {
     const a = allow(c, ['owner']);
-    return c.json(await revokeApiKey(a.orgId, c.req.param('keyId')));
+    const out = await revokeApiKey(a.orgId, c.req.param('keyId'));
+    await writeAudit([
+      {
+        orgId: a.orgId,
+        actorMemberId: a.memberId,
+        actor: actorPrincipal(c),
+        action: 'api_key.revoke',
+        detail: { keyId: c.req.param('keyId') },
+      },
+    ]);
+    return c.json(out);
   });
 
   app.route('/', r);

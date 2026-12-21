@@ -21,9 +21,15 @@ check() { if eval "$2"; then pass=$((pass + 1)); printf 'ok    %s\n' "$1"; else 
 # ---- fakes
 cat >"$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
-# fake curl: /health answers from the drill's fault files; any other URL is the webhook (the body is appended)
-url="${*: -1}"; body=""
-while [[ $# -gt 0 ]]; do case "$1" in --data-binary|-d) body="$2"; shift 2 ;; *) shift ;; esac; done
+# fake curl: /health answers from the drill's fault files; the webhook comes as a config on stdin (-K -, r2-ops-02):
+# its URL must never be an argument. The body is appended to the posts file.
+url="${*: -1}"; body=""; cfg=0
+while [[ $# -gt 0 ]]; do case "$1" in --data-binary|-d) body="$2"; shift 2 ;; -K) [[ "$2" == - ]] && cfg=1; shift 2 ;; *) shift ;; esac; done
+if [[ "$cfg" == 1 ]]; then
+  url="$(sed -n 's/^url = "\(.*\)"$/\1/p')"
+elif [[ "$url" == https://hooks.* ]]; then
+  echo "webhook URL on the command line" >>"$DRILL/argv-leaks"; exit 2
+fi
 if [[ "$url" == */health ]]; then
   [[ -e "$DRILL/faults/api" ]] && exit 7
   age="$(cat "$DRILL/faults/sanctions_age" 2>/dev/null || echo 3.5)"
@@ -38,7 +44,10 @@ cat >"$T/bin/pg_isready" <<'EOF'
 EOF
 cat >"$T/bin/redis-cli" <<'EOF'
 #!/usr/bin/env bash
+# the password comes in REDISCLI_AUTH only (r2-ops-02): on the command line it is a leak, without it Redis refuses
+[[ "$*" == *drill-redis-pw* ]] && { echo "password on the command line" >>"$DRILL/argv-leaks"; exit 2; }
 [[ -e "$DRILL/faults/redis" ]] && { echo "Could not connect to Redis at 127.0.0.1:6379: Connection refused" >&2; exit 1; }
+[[ "${REDISCLI_AUTH:-}" == drill-redis-pw ]] || { echo "NOAUTH Authentication required."; exit 0; }
 echo PONG
 EOF
 cat >"$T/bin/systemctl" <<'EOF'
@@ -47,8 +56,9 @@ cat >"$T/bin/systemctl" <<'EOF'
 EOF
 chmod +x "$T/bin/"*
 
+printf 'drill-redis-pw\n' >"$T/redis.pass"; chmod 0600 "$T/redis.pass"
 export DRILL="$T" PATH="$T/bin:$PATH" KESTREL_WATCH_STATE="$T/state" WORKER_HEARTBEAT_FILE="$T/heartbeat" \
-  ALERT_WEBHOOK_URL="https://hooks.drill.invalid/x" SYSTEMCTL="$T/bin/systemctl" REDIS_URL="redis://:pw@127.0.0.1:6379/0"
+  ALERT_WEBHOOK_URL="https://hooks.drill.invalid/x" SYSTEMCTL="$T/bin/systemctl" REDIS_PASS_FILE="$T/redis.pass"
 T0=1900000000
 heartbeat() { python3 -c 'import os,sys; os.utime(sys.argv[1], (int(sys.argv[2]), int(sys.argv[2])))' "$T/heartbeat" "$1"; }
 : >"$T/heartbeat"
@@ -123,6 +133,10 @@ reset
 touch "$T/faults/redis"
 ( unset ALERT_WEBHOOK_URL; KESTREL_WATCH_NOW=$T0 bash "$WATCH" check 2>"$T/log.nohook" ); rc=$?
 check "no ALERT_WEBHOOK_URL: exit 0, the alert is in the log, nothing posted" '[[ $rc == 0 && "$(posts)" == 0 ]] && grep -q "Redis does not answer" "$T/log.nohook"'
+
+check "no secret on any command line during the whole drill (r2-ops-02)" '[[ ! -s "$T/argv-leaks" ]]'
+check "the watch and alert units load only watch.env (r2-ops-02)" \
+  '( for u in kestrel-watch.service kestrel-alert@.service; do [[ "$(grep -c "^EnvironmentFile=" "$HERE/systemd/$u")" == 1 ]] && grep -qx "EnvironmentFile=/etc/kestrel/watch.env" "$HERE/systemd/$u" || exit 1; done )'
 
 check "the units wire it: OnFailure with a start limit on api and worker; worker heartbeat dir; timer every minute" \
   '( for u in api worker; do grep -q "^OnFailure=kestrel-alert@%n.service$" "$HERE/systemd/kestrel-$u.service" && grep -q "^StartLimitBurst=" "$HERE/systemd/kestrel-$u.service" || exit 1; done; grep -q "^StateDirectory=kestrel-worker$" "$HERE/systemd/kestrel-worker.service" && grep -q "^OnUnitActiveSec=1min$" "$HERE/systemd/kestrel-watch.timer" && grep -q "unit-failed %i" "$HERE/systemd/kestrel-alert@.service" )'

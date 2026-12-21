@@ -16,6 +16,8 @@ export const httpSettings = {
   ratePerMin: () => config.PROVIDER_RATE_PER_MIN,
   /** Calls per minute only fulfilment (issue, status of paid orders) may use; public quotes stop below it. */
   fulfilReservePerMin: () => config.PROVIDER_FULFIL_RESERVE_PER_MIN,
+  /** The `expiry` lane's own cap (expiring unpaid orders), inside the non-reserved part. */
+  expiryPerMin: () => config.PROVIDER_EXPIRY_PER_MIN,
 };
 
 const FORK_CHAIN_IDS: readonly number[] = [31337];
@@ -74,6 +76,7 @@ export async function providerRequest(
       laneWindows('provider', currentLane(), {
         perMin: httpSettings.ratePerMin(),
         fulfilReserve: httpSettings.fulfilReservePerMin(),
+        laneCaps: { expiry: httpSettings.expiryPerMin() },
       }),
     );
     if (!allowed) throw new ProviderError('not_sent', 'rate');
