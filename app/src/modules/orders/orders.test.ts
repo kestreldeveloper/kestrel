@@ -55,7 +55,7 @@ import {
 } from './repository';
 import { assertTransition, IllegalTransition, RELAY_REFUND_ONLY, TRANSITIONS } from './states';
 import { ABANDON_AFTER_MS, getTopupStatus, pollTopup, pollTopups } from './topups';
-import { closeOrdersQueue, enqueueAdvance, ORDERS_PREFIX, ORDERS_QUEUE, startOrderWorker } from './worker';
+import { closeOrdersQueue, enqueueAdvance, MONEY_QUEUE, ORDERS_PREFIX, startOrderWorker } from './worker';
 
 const USDG = config.USDG_ADDRESS as `0x${string}`;
 const DEPOSITORY = config.RELAY_ALLOWED_TARGETS[0] as `0x${string}`;
@@ -240,6 +240,7 @@ beforeEach(async () => {
   const redis = getRedis();
   const keys = [
     ...(await redis.keys('provider:*')),
+    ...(await redis.keys('relay:*')),
     ...(await redis.keys('kestrel:*')),
     ...(await redis.keys('checkout:topup:*')),
   ];
@@ -1128,11 +1129,16 @@ describe('top-up status poller', () => {
     relayState = 'pending';
     expect(await pollTopups()).toBe(1);
     expect((await getTopupStatus(id))?.state).toBe('pending');
+    // not due again until its next check time (backoff per top-up)
+    expect(await pollTopups()).toBe(0);
+    const t0 = Date.now();
+    now = () => t0 + 31_000;
     relayState = 'success';
-    await pollTopups();
+    expect(await pollTopups()).toBe(1);
     expect((await getTopupStatus(id))?.state).toBe('success');
+    now = () => t0 + 600_000;
     relayState = 'failure';
-    await pollTopups();
+    expect(await pollTopups()).toBe(0);
     expect((await getTopupStatus(id))?.state).toBe('success');
   });
   test('a deposit seen but stuck past 30 minutes raises a critical alert', async () => {
@@ -1171,7 +1177,7 @@ describe('CheckoutReceipt hook', () => {
 // ---------- BullMQ worker ----------
 
 describe('worker', () => {
-  test('an advance job on kestrel:orders moves a submitted order to landed', async () => {
+  test('an advance job on kestrel:money moves a submitted order to landed', async () => {
     const f = await makeOrder();
     await builtAndSubmitted(f, ok(goodLogs(f)));
     const w = await startOrderWorker({ concurrency: 1 });
@@ -1180,17 +1186,18 @@ describe('worker', () => {
       const deadline = Date.now() + 10_000;
       while ((await status(f.order.orderId)) !== 'landed' && Date.now() < deadline) await Bun.sleep(50);
       expect(await status(f.order.orderId)).toBe('landed');
-      const keys = await getRedis().keys(`${ORDERS_PREFIX}:${ORDERS_QUEUE}:*`);
+      const keys = await getRedis().keys(`${ORDERS_PREFIX}:${MONEY_QUEUE}:*`);
       expect(keys.length).toBeGreaterThan(0);
-      const schedulers = await getRedis().zrange(`${ORDERS_PREFIX}:${ORDERS_QUEUE}:repeat`, '0', '-1');
-      expect(schedulers.sort()).toEqual([
-        'orders-provider-events',
-        'orders-sweep',
-        'orders-topups',
+      const repeat = (q: string) => getRedis().zrange(`${ORDERS_PREFIX}:${q}:repeat`, '0', '-1');
+      expect((await repeat(MONEY_QUEUE)).sort()).toEqual([
+        'money-provider-events',
+        'money-sweep',
         'settlement-reconcile',
         'settlement-relay-refunds',
-        'webhooks-sweep',
       ]);
+      expect(await repeat('webhooks')).toEqual(['webhooks-sweep']);
+      expect(await repeat('topups')).toEqual(['topups-poll']);
+      expect(await repeat('orders')).toEqual([]);
     } finally {
       await w.close();
     }

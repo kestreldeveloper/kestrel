@@ -6,11 +6,13 @@ import { GEOIP_CHECK_EVERY_MS, geoipPass } from '../modules/fraud/geoip-check';
 import { ensureSanctionsLoaded, startSanctionsRefresh } from '../modules/fraud/sanctions';
 import { closeOrdersQueue, startOrderWorker } from '../modules/orders';
 
-// The worker role: settles orders (landed, bridged, paid, issued), reads Provider events, polls top-ups, refreshes
+// The worker role: settles orders (landed, bridged, paid, issued) and reads Provider events on the money queue,
+// delivers webhooks on the webhooks queue, polls top-ups on the topups queue, refreshes
 // the OFAC list daily, and writes a heartbeat file that kestrel-watch reads.
 await ensureSanctionsLoaded();
+// three queues with their own workers and concurrency (money, webhooks, topups); exhausted money jobs alert
 const worker = await startOrderWorker();
-alertOnExhaustedJobs(worker.worker);
+for (const w of Object.values(worker.workers)) alertOnExhaustedJobs(w);
 const stopSanctions = startSanctionsRefresh();
 const stopHeartbeat = startHeartbeat(config.WORKER_HEARTBEAT_FILE);
 await geoipPass();

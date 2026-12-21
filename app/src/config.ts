@@ -234,6 +234,50 @@ const envSchema = z.object({
     ),
   /** Most rows in one batch (one payment); 200 at most so the one wallet batch stays far under the gas limit. */
   BATCH_MAX_ROWS: z.coerce.number().int().min(1).max(200).default(200),
+
+  // Velocity reservations and quote rate limits (review r1b area A). Every order-creating route reserves its cards and
+  // USD on the wallet, email, network (IPv4 address or IPv6 /64) and organization windows before any upstream call.
+  /** Cards and USD (micros) per client network per rolling 24 h (separate from the wallet limit). */
+  VELOCITY_CARDS_PER_IP_DAY: z.coerce.number().int().min(1).max(10_000).default(20),
+  VELOCITY_USD_PER_IP_DAY: z.coerce.bigint().positive().default(4_000_000_000n),
+  /** USD (micros) per recipient email per rolling 24 h. */
+  VELOCITY_USD_PER_EMAIL_DAY: z.coerce.bigint().positive().default(2_000_000_000n),
+  /** Cards and USD (micros) per organization per rolling 24 h, set by Kestrel (an org cannot raise it). */
+  VELOCITY_CARDS_PER_ORG_DAY: z.coerce.number().int().min(1).max(100_000).default(50),
+  VELOCITY_USD_PER_ORG_DAY: z.coerce.bigint().positive().default(10_000_000_000n),
+  /** A reservation that is neither committed (order built) nor released expires after this many seconds. */
+  VELOCITY_HOLD_SEC: z.coerce.number().int().min(60).max(3600).default(600),
+  /** Top-up quotes (one Relay quote each) per buyer wallet and per client network per rolling 24 h. */
+  TOPUP_QUOTES_PER_BUYER_DAY: z.coerce.number().int().min(1).max(10_000).default(20),
+  TOPUP_QUOTES_PER_IP_DAY: z.coerce.number().int().min(1).max(10_000).default(50),
+  /** Requests per minute to the order-creating routes per client network, and per organization. 429 past it. */
+  QUOTE_RATE_PER_IP_MIN: z.coerce.number().int().min(1).max(6000).default(10),
+  QUOTE_RATE_PER_ORG_MIN: z.coerce.number().int().min(1).max(6000).default(30),
+
+  // Background-job isolation (review r1b area B). Three BullMQ queues with their own workers: money (advance, sweep,
+  // Provider events, settlement), webhooks (emit, drain, sweep) and topups (status poller).
+  WORKER_MONEY_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(4),
+  WORKER_WEBHOOK_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(4),
+  WORKER_TOPUP_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(1),
+  /** Provider calls per minute only fulfilment (issue, status of paid orders) may use; quotes stop below it. */
+  PROVIDER_FULFIL_RESERVE_PER_MIN: z.coerce.number().int().min(0).max(600).default(8),
+  /** Relay calls per minute (all lanes), and the part of it only fulfilment may use. */
+  RELAY_RATE_PER_MIN: z.coerce.number().int().min(1).max(6000).default(100),
+  RELAY_FULFIL_RESERVE_PER_MIN: z.coerce.number().int().min(0).max(6000).default(40),
+  /** Relay status reads per minute the top-up poller may make (inside the non-reserved part). */
+  TOPUP_RELAY_CALLS_PER_MIN: z.coerce.number().int().min(1).max(6000).default(30),
+  /** Wall time one top-up poll run may take before it stops (the rest wait for the next run, oldest due first). */
+  TOPUP_TICK_BUDGET_MS: z.coerce.number().int().min(1000).max(60_000).default(10_000),
+  /** One webhook delivery attempt gives up after this long; one slower than WEBHOOK_SLOW_MS counts toward disable. */
+  WEBHOOK_DELIVERY_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30_000).default(5_000),
+  WEBHOOK_SLOW_MS: z.coerce.number().int().min(100).max(30_000).default(2_500),
+  /** One drain run stops after this many deliveries or this much wall time, then queues the next run. */
+  WEBHOOK_DRAIN_MAX_DELIVERIES: z.coerce.number().int().min(1).max(100).default(10),
+  WEBHOOK_DRAIN_BUDGET_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
+  /** Drains of one organization running at once (its other endpoints wait a moment). */
+  WEBHOOK_ORG_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(2),
+  /** After a failed attempt the endpoint is not tried again for this long (its other deliveries wait too). */
+  WEBHOOK_ENDPOINT_BACKOFF_MS: z.coerce.number().int().min(1000).max(3_600_000).default(30_000),
 });
 
 type Env = z.infer<typeof envSchema>;

@@ -2,9 +2,8 @@ import type { Job, Queue } from 'bullmq';
 import { sweepRelayRefunds } from '../orders/relay-refund';
 import { runReconcile } from './reconcile';
 
-// Settlement jobs on the existing orders queue (kestrel:orders:*). The orders worker wires them with two lines:
-//   in startOrderWorker, after the other schedulers:  await scheduleSettlementJobs(q);
-//   in processOrderJob, first line of `default:`:      if (isSettlementJob(job.name)) return runSettlementJob(job);
+// Settlement jobs on the money queue (kestrel:money:*, lib/queue.ts), never behind webhook or top-up work. The orders
+// worker wires them: scheduleAll() calls scheduleSettlementJobs(moneyQueue), and processMoneyJob runs them.
 
 export const SETTLEMENT_JOBS = {
   /** Daily reconciliation (spec section 6). */

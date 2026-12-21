@@ -4,6 +4,7 @@ import { AppError } from '../../lib/errors';
 import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
 import { assessTopup } from '../fraud';
+import { trackTopup } from '../orders/topups';
 import { quoteRelay } from '../relay/client';
 import { assertQuoteIsSafe, QuoteRefused } from './guard';
 import { batchHash } from './service';
@@ -118,6 +119,7 @@ export async function createTopup(req: {
       createdAt: Date.now(),
     };
     await getRedis().set(topupKey(t.topupId), JSON.stringify(t), 'EX', 3 * 24 * 3600, 'NX');
+    await trackTopup(t.topupId); // put it on the poller's due list now (discovery by scan is the fallback)
     return t;
   } catch (error) {
     if (error instanceof QuoteRefused || error instanceof DecodeRefused)

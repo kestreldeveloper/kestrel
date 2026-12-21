@@ -198,7 +198,8 @@ async function runQueued() {
     ),
   ];
   jobs = [];
-  for (const id of drains) await drainEndpoint(id);
+  // a run stops at the first failed attempt (the next one is queued after the endpoint backoff): run until idle
+  for (const id of drains) for (let i = 0; i < 100 && (await drainEndpoint(id)); i++);
 }
 
 const deliveries = (endpointId: string) =>

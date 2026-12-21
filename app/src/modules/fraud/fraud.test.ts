@@ -4,7 +4,15 @@ import { closeRedis, getRedis } from '../../lib/redis';
 import { cardCountryAllowed, geoSettings } from './geofence';
 import { assessCheckout, emailHash } from './index';
 import { isSanctioned, parseSdnStream, refreshSanctions, sanctionsDeps } from './sanctions';
-import { checkVelocity, recordVelocity } from './velocity';
+import {
+  emailWindowId,
+  ipWindowId,
+  reserveCards,
+  velocityEmail,
+  velocityKey,
+  velocitySettings,
+  windowUsage,
+} from './velocity';
 
 const LISTED = '0x0330070fd38ec3bb94f58fa55d40368271e9e54a';
 const CLEAN = '0x1111111111111111111111111111111111111111';
@@ -64,20 +72,62 @@ describe('country gate', () => {
   });
 });
 
-describe('velocity', () => {
-  const s = { buyer: CLEAN, emailHash: emailHash('a@b.co'), ip: '203.0.113.7' };
+describe('velocity reservations', () => {
+  const card = (email: string, micros = 10_000_000n) => ({ micros, email });
+  const s = { buyer: CLEAN, ip: '203.0.113.7' };
   test('the same email gets at most the daily number of cards; others are unaffected', async () => {
     for (let i = 0; i < config.VELOCITY_CARDS_PER_EMAIL_DAY; i++)
-      await recordVelocity({ ...s, buyer: `0x${String(i).padStart(40, '2')}` }, `o${i}`, 10_000_000n);
-    expect(await checkVelocity(s, 10_000_000n)).toBe('email_cards');
-    expect(await checkVelocity({ ...s, emailHash: emailHash('other@b.co') }, 10_000_000n)).toBeNull();
+      await (
+        await reserveCards({
+          buyer: `0x${String(i).padStart(40, '2')}`,
+          ip: `198.51.100.${i}`,
+          cards: [card('a@b.co')],
+        })
+      ).commit([`o${i}`]);
+    await expect(reserveCards({ ...s, cards: [card('a@b.co')] })).rejects.toThrow('Daily card limit');
+    await expect(reserveCards({ ...s, cards: [card('A+promo@B.co ')] })).rejects.toThrow('Daily card limit');
+    await (await reserveCards({ ...s, cards: [card('other@b.co')] })).release();
   });
-  test('a wallet over its daily USD is refused; entries older than a day drop out', async () => {
-    const old = Date.now() - 25 * 3_600_000;
-    await recordVelocity(s, 'big', config.VELOCITY_USD_PER_DAY, old);
-    expect(await checkVelocity(s, 1n)).toBeNull();
-    await recordVelocity(s, 'big2', config.VELOCITY_USD_PER_DAY);
-    expect(await checkVelocity({ ...s, emailHash: emailHash('x@y.co') }, 1n)).toBe('wallet_usd');
+  test('a wallet over its daily USD is refused; a released reservation counts nothing', async () => {
+    const h = await reserveCards({ ...s, cards: [card('x@y.co', config.VELOCITY_USD_PER_DAY)] });
+    await expect(reserveCards({ ...s, cards: [card('z@y.co', 1n)] })).rejects.toThrow('Daily card limit');
+    await h.release();
+    await (await reserveCards({ ...s, cards: [card('z@y.co', 1n)] })).commit(['o1']);
+    expect((await windowUsage(velocityKey('w', CLEAN))).n).toBe(1);
+  });
+  test('a multi-card reservation is all or nothing', async () => {
+    const many = Array.from({ length: config.VELOCITY_CARDS_PER_DAY + 1 }, (_, i) => card(`r${i}@b.co`, 1n));
+    await expect(reserveCards({ ...s, cards: many })).rejects.toThrow('Daily card limit');
+    for (const k of [
+      velocityKey('w', CLEAN),
+      velocityKey('i', ipWindowId(s.ip)),
+      velocityKey('e', emailWindowId('r0@b.co')),
+    ])
+      expect((await windowUsage(k)).n).toBe(0);
+  });
+  test('a reservation neither committed nor released expires after the hold; committing it then is refused', async () => {
+    const realNow = velocitySettings.now;
+    const t0 = Date.now();
+    try {
+      velocitySettings.now = () => t0;
+      const many = Array.from({ length: config.VELOCITY_CARDS_PER_DAY }, (_, i) => card(`h${i}@b.co`, 1n));
+      const h = await reserveCards({ ...s, cards: many });
+      await expect(reserveCards({ ...s, cards: [card('late@b.co', 1n)] })).rejects.toThrow(
+        'Daily card limit',
+      );
+      velocitySettings.now = () => t0 + velocitySettings.holdMs() + 1;
+      await expect(h.commit(many.map((_, i) => `o${i}`))).rejects.toThrow('took too long');
+      await (await reserveCards({ ...s, cards: [card('late@b.co', 1n)] })).commit(['o-late']);
+      expect((await windowUsage(velocityKey('w', CLEAN))).n).toBe(1);
+    } finally {
+      velocitySettings.now = realNow;
+    }
+  });
+  test('email and network keys: +tags and case fold, an IPv6 /64 is one network', () => {
+    expect(velocityEmail(' Ana+x@Example.COM')).toBe('ana@example.com');
+    expect(ipWindowId('2001:db8:1:2::1')).toBe(ipWindowId('2001:db8:1:2:ffff::9'));
+    expect(ipWindowId('2001:db8:1:2::1')).not.toBe(ipWindowId('2001:db8:1:3::1'));
+    expect(ipWindowId('::ffff:203.0.113.7')).toBe(ipWindowId('203.0.113.7'));
   });
 });
 
@@ -92,6 +142,7 @@ describe('assessCheckout', () => {
   test('a listed wallet and a blocked country are refused with plain words', async () => {
     await expect(assessCheckout({ ...base, buyer: LISTED })).rejects.toThrow('cannot be used');
     await expect(assessCheckout({ ...base, country: 'KP' })).rejects.toThrow('your region');
-    expect((await assessCheckout(base)).emailHash).toBe(emailHash('A@B.co '));
+    await assessCheckout(base);
+    expect(emailHash('a@b.co')).toBe(emailHash('A@B.co '));
   });
 });

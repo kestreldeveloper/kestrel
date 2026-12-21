@@ -5,6 +5,7 @@ import { config } from '../config';
 import { AppError } from './errors';
 import type { Env } from './http';
 import { getRedis } from './redis';
+import { isOrderCreating } from './windDown';
 
 export type RateLimitOptions = {
   /** Bucket key (without prefix). Return an empty string to skip limiting. */
@@ -15,7 +16,15 @@ export type RateLimitOptions = {
   name?: string;
 };
 
-export const rateLimitSettings = { timeoutMs: 2_000 };
+/** `failOpen` is honoured only when NODE_ENV is test: production always refuses when the counter store fails. */
+export const rateLimitSettings = {
+  timeoutMs: 2_000,
+  failOpen: false,
+  /** Requests per minute to the order-creating routes per client network (IPv4 address or IPv6 /64). */
+  orderRoutesPerIpMin: (): number => config.QUOTE_RATE_PER_IP_MIN,
+  /** Requests per minute to the order-creating routes per organization. */
+  orderRoutesPerOrgMin: (): number => config.QUOTE_RATE_PER_ORG_MIN,
+};
 
 /**
  * BACKLOG 89: an unreachable Redis queues commands forever (maxRetriesPerRequest: null), which hung every request.
@@ -130,9 +139,31 @@ export async function enforceLimit(
   points: number,
   windowSec: number,
 ): Promise<void> {
-  const { count, retryAfter } = await hit(`${name}:${id}`, windowSec);
+  let counted: { count: number; retryAfter: number };
+  try {
+    counted = await hit(`${name}:${id}`, windowSec);
+  } catch (err) {
+    if (rateLimitSettings.failOpen && config.NODE_ENV === 'test') return;
+    throw err;
+  }
+  const { count, retryAfter } = counted;
   if (count > points) {
     c.header('retry-after', String(retryAfter));
     throw new AppError('RATE_LIMITED', 'Too many requests. Please slow down.');
   }
 }
+
+/**
+ * Review r1b area A (API-1): every order-creating POST (public, org and top-up quotes, batch upload, approval and
+ * pay) is limited per client network before its handler runs, so no client can spend the Provider or Relay budget
+ * in a burst. 429 with Retry-After past the limit; 503 when the counter store does not answer (fail closed).
+ */
+export const orderRoutesLimit = (): MiddlewareHandler<Env> => async (c, next) => {
+  if (isOrderCreating(c.req.method, c.req.path))
+    await enforceLimit(c, 'order-ip', ipKey(c), rateLimitSettings.orderRoutesPerIpMin(), 60);
+  await next();
+};
+
+/** The per-organization half of the same limit, called by the org routes once the org is known. */
+export const enforceOrgOrderLimit = (c: Pick<Context, 'header'>, orgId: string) =>
+  enforceLimit(c, 'order-org', orgId, rateLimitSettings.orderRoutesPerOrgMin(), 60);

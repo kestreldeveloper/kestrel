@@ -4,6 +4,7 @@ import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
 import { clientIpFrom } from '../../lib/ratelimit';
+import { reserveTopup } from '../fraud';
 import { countryOf, peerOf } from '../fraud/geofence';
 import { getTopupStatus, onSubmitted } from '../orders';
 import { getProvider } from '../provider';
@@ -85,11 +86,31 @@ export function checkoutRoutes(app: Hono<Env>): void {
     c.header('cache-control', 'no-store');
     const parsed = TopupBody.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw new AppError('VALIDATION', 'Invalid top-up request.');
-    const t = await createTopup({
-      buyer: parsed.data.buyer as `0x${string}`,
-      originChainId: parsed.data.originChainId,
-      usdgMicros: usdToMicros(parsed.data.amountUsd),
+    if (!TOPUP_SOURCES[parsed.data.originChainId])
+      throw new AppError('VALIDATION', 'That chain is not supported.');
+    const usdgMicros = usdToMicros(parsed.data.amountUsd);
+    // r1b-ops-06: every top-up quote is a Relay call, so it is reserved on the buyer's and the network's daily
+    // top-up windows first (the per-network request rate limit runs before this, in app.ts)
+    const hold = await reserveTopup({
+      buyer: parsed.data.buyer,
+      ip: clientIpFrom(c, peerOf(c)) || null,
+      micros: usdgMicros,
     });
+    let t: Awaited<ReturnType<typeof createTopup>>;
+    try {
+      t = await createTopup({
+        buyer: parsed.data.buyer as `0x${string}`,
+        originChainId: parsed.data.originChainId,
+        usdgMicros,
+      });
+    } catch (err) {
+      // refused before the Relay call (amount out of range, screened wallet): the reservation is given back;
+      // a Relay failure keeps it until it expires
+      if (err instanceof AppError && (err.code === 'VALIDATION' || err.code === 'FORBIDDEN'))
+        await hold.release();
+      throw err;
+    }
+    await hold.commit([t.topupId]);
     return c.json(t, 201);
   });
   app.get('/v1/topup/:id', async (c) => {

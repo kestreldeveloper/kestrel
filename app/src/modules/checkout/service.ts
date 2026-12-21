@@ -10,7 +10,7 @@ import {
   decodeCheckoutBatch,
   type WireContract,
 } from '../../shared/decode';
-import { assessCheckout, recordVelocity } from '../fraud';
+import { assessCheckout, reserveCards } from '../fraud';
 import { recordBuiltOrder } from '../orders/repository';
 import { type OrgCheckout, orgCheckoutGate } from '../orgs/gate';
 import { getProvider, ProviderError } from '../provider';
@@ -131,18 +131,29 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
   const feeSafe = checkoutSettings.feeSafe();
   if (!feeSafe) throw new AppError('NO_CAPACITY', 'Checkout is not open yet.');
   if (!EMAIL_RE.test(req.recipientEmail)) throw new AppError('VALIDATION', 'Recipient email is not valid.');
-  const subject = await assessCheckout({
+  await assessCheckout({
     buyer: req.buyer,
     recipientEmail: req.recipientEmail,
     ip: req.ip ?? null,
     country: req.country ?? null,
     amountMicros: req.amountMicros,
   });
+  // r1b area A: the card is reserved on every velocity window BEFORE any Provider or Relay call
+  const hold = await reserveCards({
+    buyer: req.buyer,
+    ip: req.ip ?? null,
+    orgId: req.org?.orgId ?? null,
+    cards: [{ micros: req.amountMicros, email: req.recipientEmail }],
+  });
   const provider = getProvider();
   const orderId = `ord_${crypto.randomUUID().replaceAll('-', '')}`;
   const now = checkoutSettings.now();
+  // a build that fails before an invoice is asked for gives its reservation back; after that it counts until it
+  // expires (the invoice exists and the upstream budget is spent)
+  let invoiceAsked = false;
   try {
     const quote = await provider.quote(req.productId, req.amountMicros);
+    invoiceAsked = true;
     const invoice = await provider.createInvoice({
       productId: req.productId,
       amountMicros: req.amountMicros,
@@ -275,14 +286,16 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       ...(contract ? { contract } : {}),
       createdAt: now,
     };
+    // counted before it is stored: a reservation that expired is refused here, never committed past a limit
+    await hold.commit([orderId]);
     // recorded before it is returned; NX keeps one payment per order
     if (!(await getRedis().set(orderKey(orderId), JSON.stringify(order), 'EX', ORDER_TTL_SEC, 'NX')))
       throw new AppError('CONFLICT', 'This order already has a payment.');
     // the order row in Postgres is the record the worker settles from; the Redis copy serves the status page
     await recordBuiltOrder(order);
-    await recordVelocity(subject, orderId, req.amountMicros);
     return order;
   } catch (error) {
+    if (!invoiceAsked) await hold.release();
     if (error instanceof QuoteRefused || error instanceof DecodeRefused)
       throw new AppError(
         'UPSTREAM_UNAVAILABLE',

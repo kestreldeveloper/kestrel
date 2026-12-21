@@ -1,5 +1,6 @@
 import { config, secrets } from '../../config';
 import { getRedis } from '../../lib/redis';
+import { currentLane, laneWindows, takePermit } from '../../lib/upstream';
 import { parseProviderJson, readLimited, record, sha256, signRequest } from './domain';
 import { ProviderError } from './types';
 
@@ -13,6 +14,8 @@ export const httpSettings = {
   apiSecret: () => secrets.PROVIDER_API_SECRET,
   liveWrites: () => config.PROVIDER_LIVE_WRITES,
   ratePerMin: () => config.PROVIDER_RATE_PER_MIN,
+  /** Calls per minute only fulfilment (issue, status of paid orders) may use; public quotes stop below it. */
+  fulfilReservePerMin: () => config.PROVIDER_FULFIL_RESERVE_PER_MIN,
 };
 
 const FORK_CHAIN_IDS: readonly number[] = [31337];
@@ -33,16 +36,6 @@ export function baseAllowed(base: URL, env: { nodeEnv: string; chainId: number }
 export function assertWritesAllowed(): void {
   if (!httpSettings.liveWrites()) throw new ProviderError('not_sent', 'writes_off');
 }
-
-const rateScript = `
-if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
-local t = redis.call('TIME')
-local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 60000)
-if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
-redis.call('ZADD', KEYS[1], now, ARGV[1])
-redis.call('PEXPIRE', KEYS[1], 61000)
-return 1`;
 
 async function errorCode(response: Response): Promise<string | undefined> {
   try {
@@ -75,15 +68,15 @@ export async function providerRequest(
       throw new ProviderError('not_sent', 'invalid_response');
     const prefix = base.pathname.replace(/\/+$/, '');
     url = `${base.origin}${prefix}${path}`;
-    const allowed = await redis.eval(
-      rateScript,
-      2,
-      'provider:budget',
-      'provider:cooldown',
-      crypto.randomUUID(),
-      String(httpSettings.ratePerMin()),
+    // the budget is split by lane (lib/upstream.ts): a public quote flood never takes fulfilment's reserve
+    if ((await redis.exists('provider:cooldown')) === 1) throw new ProviderError('not_sent', 'rate');
+    const allowed = await takePermit(
+      laneWindows('provider', currentLane(), {
+        perMin: httpSettings.ratePerMin(),
+        fulfilReserve: httpSettings.fulfilReservePerMin(),
+      }),
     );
-    if (allowed !== 1) throw new ProviderError('not_sent', 'rate');
+    if (!allowed) throw new ProviderError('not_sent', 'rate');
     // a signature is never sent twice: an identical request in the same second waits for the next second
     for (let attempt = 0; ; attempt++) {
       timestamp = Math.floor(Date.now() / 1000).toString();

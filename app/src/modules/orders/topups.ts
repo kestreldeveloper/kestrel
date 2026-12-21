@@ -1,5 +1,8 @@
+import { config } from '../../config';
 import { getRedis } from '../../lib/redis';
+import { laneWindows, runInLane, takePermit } from '../../lib/upstream';
 import type { Topup } from '../checkout/topup';
+import { relayBudget } from '../relay/client';
 import { orderDeps, orderSettings } from './advance';
 
 // Top-up status poller (spec section 3, pay from another chain). A top-up moves the buyer's own stablecoins into
@@ -65,21 +68,129 @@ export async function pollTopup(topup: Topup): Promise<TopupStatus> {
   return status;
 }
 
-/** Polls every live top-up (SCAN over checkout:topup:top_*). Returns how many were read. */
-export async function pollTopups(max = 200): Promise<number> {
+// Scheduling (security review r1b-ops-06, r1b-money-05). Every live top-up sits in a sorted set scored by its next
+// check time; a run reads only the due ones, oldest due first, so finished ones cost nothing and none is starved. New
+// records are found by a SCAN that resumes where the last run stopped. Each status read takes one permit from the
+// top-ups Relay cap (TOPUP_RELAY_CALLS_PER_MIN, inside the non-reserved part of the Relay budget); when the cap or
+// the run's time budget is spent the run stops and the rest stay due. A check backs off with the top-up's age.
+
+const DUE = 'kestrel:topups:due';
+const DONE = 'kestrel:topups:done';
+const CURSOR = 'kestrel:topups:scan-cursor';
+const topupKey = (id: string) => `checkout:topup:${id}`;
+const TOPUP_KEY = /^checkout:topup:(top_.+)$/;
+
+/** Injectable (config.ts keys TOPUP_*). */
+export const topupSettings = {
+  relayCallsPerMin: () => relayBudget.topupsPerMin(),
+  tickBudgetMs: () => config.TOPUP_TICK_BUDGET_MS,
+  /** SCAN calls per run (COUNT 500 each) when looking for new top-up records. */
+  scanCalls: 20,
+  /** A due check later than this many poll intervals raises the backlog warning. */
+  backlogTicks: 4,
+};
+
+/** When the next status read of a top-up is due, after this one. */
+export function nextCheckDelayMs(status: TopupStatus, topup: Pick<Topup, 'createdAt'>): number {
+  if (status.state === 'pending') return 30_000;
+  if (status.state === 'stuck') return 300_000;
+  const age = status.checkedAt - topup.createdAt;
+  if (age < 10 * 60_000) return 15_000;
+  if (age < 30 * 60_000) return 60_000;
+  return 300_000;
+}
+
+// adds each id to the due set (due now) unless it is already there or already finished
+const discoverScript = `
+local n = 0
+for i = 2, #ARGV do
+  if not redis.call('ZSCORE', KEYS[2], ARGV[i]) then
+    n = n + redis.call('ZADD', KEYS[1], 'NX', ARGV[1], ARGV[i])
+  end
+end
+return n`;
+
+/** Puts a new top-up in the schedule at once (the poller also finds records by itself, a little later). */
+export async function trackTopup(topupId: string, at = orderDeps.now()): Promise<void> {
+  await getRedis().eval(discoverScript, 2, DUE, DONE, String(at), topupId);
+}
+
+async function discover(now: number, deadline: number): Promise<void> {
   const redis = getRedis();
-  let cursor = '0';
-  let n = 0;
-  do {
-    const [next, keys] = await redis.scan(cursor, 'MATCH', 'checkout:topup:top_*', 'COUNT', 100);
+  let cursor = (await redis.get(CURSOR)) ?? '0';
+  for (let i = 0; i < topupSettings.scanCalls && Date.now() < deadline; i++) {
+    const [next, keys] = await redis.scan(cursor, 'MATCH', 'checkout:topup:top_*', 'COUNT', 500);
     cursor = next;
-    for (const key of keys) {
-      if (n >= max) return n;
-      const raw = await redis.get(key);
-      if (!raw) continue;
-      await pollTopup(JSON.parse(raw) as Topup);
+    const ids = keys.map((k) => TOPUP_KEY.exec(k)?.[1]).filter((x): x is string => !!x);
+    if (ids.length) await redis.eval(discoverScript, 2, DUE, DONE, String(now), ...ids);
+    if (cursor === '0') break;
+  }
+  await redis.set(CURSOR, cursor);
+}
+
+async function finish(topup: Pick<Topup, 'topupId' | 'createdAt'>): Promise<void> {
+  const redis = getRedis();
+  await redis.zrem(DUE, topup.topupId);
+  // remembered until the record itself has expired, so the SCAN does not put it back
+  await redis.zadd(DONE, String(topup.createdAt + STATUS_TTL_SEC * 1000 + 3600_000), topup.topupId);
+}
+
+/**
+ * One poll run: finds new top-up records, then reads the status of every due one (oldest due first) until none is
+ * due, the top-ups Relay cap refuses, or the run's time budget is spent. Returns how many statuses were read.
+ */
+export async function pollTopups(): Promise<number> {
+  const redis = getRedis();
+  const now = orderDeps.now();
+  const deadline = Date.now() + topupSettings.tickBudgetMs();
+  await discover(now, deadline);
+  await redis.zremrangebyscore(DONE, '-inf', String(now));
+  let n = 0;
+  let capped = false;
+  outer: while (Date.now() < deadline) {
+    const ids = await redis.zrangebyscore(DUE, '-inf', String(now), 'LIMIT', 0, 50);
+    if (!ids.length) break;
+    for (const id of ids) {
+      if (Date.now() >= deadline) break outer;
+      const raw = await redis.get(topupKey(id));
+      if (!raw) {
+        await redis.zrem(DUE, id); // the record expired
+        continue;
+      }
+      const topup = JSON.parse(raw) as Topup;
+      const prior = await getTopupStatus(id);
+      if (prior && TERMINAL.has(prior.state)) {
+        await finish(topup);
+        continue;
+      }
+      const permit = await takePermit(
+        laneWindows('relay', 'topups', {
+          perMin: relayBudget.perMin(),
+          fulfilReserve: relayBudget.fulfilReserve(),
+          laneCaps: { topups: topupSettings.relayCallsPerMin() },
+        }),
+      );
+      if (!permit) {
+        capped = true;
+        break outer;
+      }
+      const status = await runInLane('topups', () => pollTopup(topup));
       n++;
+      if (TERMINAL.has(status.state)) await finish(topup);
+      else await redis.zadd(DUE, String(orderDeps.now() + nextCheckDelayMs(status, topup)), id);
     }
-  } while (cursor !== '0');
+  }
+  const late = await redis.zcount(
+    DUE,
+    '-inf',
+    String(now - topupSettings.backlogTicks * orderSettings.topupsEveryMs),
+  );
+  if (late > 0)
+    await orderDeps.alert(
+      'topups:backlog',
+      'warning',
+      `${late} top-ups are overdue for a status check${capped ? ' (the Relay cap for top-ups is spent)' : ''}.`,
+      { late, capped },
+    );
   return n;
 }

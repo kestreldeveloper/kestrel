@@ -4,10 +4,10 @@ import { z } from 'zod';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
 import { idempotency } from '../../lib/idempotency';
-import { enforceLimit } from '../../lib/ratelimit';
+import { clientIpFrom, enforceLimit, enforceOrgOrderLimit } from '../../lib/ratelimit';
 import { type Actor, type AuthEnv, jsonBody, readSession } from '../auth/http';
 import { membershipsOf } from '../auth/service';
-import { countryOf } from '../fraud/geofence';
+import { countryOf, peerOf } from '../fraud/geofence';
 import { enqueueAdvance } from '../orders/worker';
 import { authenticateKey } from '../orgs/apikeys';
 import { ORG_ID } from '../orgs/repository';
@@ -145,6 +145,7 @@ export function batchRoutes(app: Hono<Env>): void {
 
   r.post('/v1/orgs/:id/batches', async (c) => {
     const a = await writer(c);
+    await enforceOrgOrderLimit(c, a.orgId);
     const raw = await uploadRows(c);
     const { batch, rows } = await createBatch({
       orgId: a.orgId,
@@ -226,6 +227,7 @@ export function batchRoutes(app: Hono<Env>): void {
 
   r.post('/v1/orgs/:id/batches/:batchId/pay', async (c) => {
     const a = await writer(c);
+    await enforceOrgOrderLimit(c, a.orgId);
     const b = await jsonBody(
       c,
       PayBody,
@@ -238,6 +240,7 @@ export function batchRoutes(app: Hono<Env>): void {
       buyer: b.buyer as `0x${string}`,
       atomic: b.atomic,
       country: countryOf(c),
+      ip: clientIpFrom(c, peerOf(c)) || null,
     });
     return c.json(payment);
   });

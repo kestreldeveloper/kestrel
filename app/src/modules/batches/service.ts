@@ -19,6 +19,13 @@ import { assertQuoteIsSafe, depositoryAbi, QuoteRefused } from '../checkout/guar
 import { batchHash, checkoutSettings, kestrelFee } from '../checkout/service';
 import { cardCountryAllowed } from '../fraud/geofence';
 import { isSanctioned } from '../fraud/sanctions';
+import {
+  emailWindowId,
+  reserveCards,
+  type VelocityHold,
+  velocityKey,
+  velocitySettings,
+} from '../fraud/velocity';
 import { addHints, hintBudget, liveHints } from '../orders/payments';
 import { insertBatchOrder } from '../orders/repository';
 import { batchSubjectHash, createApprovalRequest, liveStatus } from '../orgs/approvals';
@@ -45,8 +52,6 @@ const DAY_MS = 24 * 3_600_000;
 /** The org order lock the single-card gate uses (orgs/gate.ts): one org order or batch payment is built at a time. */
 const orgLockKey = (orgId: string) => `orgs:checkout-lock:${orgId}`;
 const UNLOCK = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`;
-/** The fraud email velocity window (fraud/velocity.ts keeps it; member = order id + amount, score = time). */
-const emailVelocityKey = (emailHash: string) => `fraud:vel:e:${emailHash}`;
 
 /** Injectable for tests. */
 export const batchSettings = {
@@ -81,11 +86,13 @@ function countryGate(country: string | null) {
     );
 }
 
-async function recentCards(hashes: string[]): Promise<Map<string, number>> {
+/** Cards each recipient already has in the email velocity window (keyed by the row's own email hash). */
+async function recentCards(emails: string[]): Promise<Map<string, number>> {
   const redis = getRedis();
   const since = batchSettings.now() - DAY_MS;
   const out = new Map<string, number>();
-  for (const h of new Set(hashes)) out.set(h, await redis.zcount(emailVelocityKey(h), since, '+inf'));
+  for (const e of new Set(emails))
+    out.set(emailHashOf(e), await redis.zcount(velocityKey('e', emailWindowId(e)), since, '+inf'));
   return out;
 }
 
@@ -118,8 +125,8 @@ export async function createBatch(
     catalog,
     policy,
     spentInPeriodMicros: await periodSpend(input.orgId, policy),
-    recentCardsByEmail: await recentCards(emails.map(emailHashOf)),
-    cardsPerEmailDay: config.VELOCITY_CARDS_PER_EMAIL_DAY,
+    recentCardsByEmail: await recentCards(emails),
+    cardsPerEmailDay: velocitySettings.limits().email.cards,
     regionAllowed: (region) => region === 'GLOBAL' || cardCountryAllowed(region),
     maxRows: batchSettings.maxRows(),
   });
@@ -342,7 +349,14 @@ type BuiltRow = PaymentRow & {
  * (every row's order, the batch payment, the spent approval) in one transaction before it is returned.
  */
 export async function buildPayment(
-  input: Who & { batchId: string; buyer: `0x${string}`; atomic: boolean; country: string | null },
+  input: Who & {
+    batchId: string;
+    buyer: `0x${string}`;
+    atomic: boolean;
+    country: string | null;
+    /** The client IP (its IPv4 address or IPv6 /64 is a velocity window). */
+    ip?: string | null;
+  },
 ): Promise<BatchPayment> {
   if (!batchesConfigured())
     throw new AppError('NO_CAPACITY', 'Bulk orders are not set up on this server yet.');
@@ -373,6 +387,8 @@ export async function buildPayment(
       'CONFLICT',
       'Another order for this organization is being built. Try again in a moment.',
     );
+  let hold: VelocityHold | undefined;
+  const progress = { invoices: 0 };
   try {
     const b = await getBatchRow(input.orgId, input.batchId);
     if (b.payHash)
@@ -400,9 +416,21 @@ export async function buildPayment(
         );
       approvalId = r.id;
     }
-    const built = await buildRows(b, rows, input.buyer);
-    return await recordPayment(b, built, { ...input, feeSafe, approvalId });
+    // r1b-ops-04: every row is reserved on the buyer wallet, the network, the org and its recipient email, in one
+    // atomic step, BEFORE any Provider or Relay call; a batch over any daily limit is refused whole
+    hold = await reserveCards({
+      buyer: input.buyer,
+      ip: input.ip ?? null,
+      orgId: input.orgId,
+      cards: rows.map((r) => ({
+        micros: r.amountMicros,
+        email: decryptEmail(r.emailEnc as string, b.id, r.rowNo),
+      })),
+    });
+    const built = await buildRows(b, rows, input.buyer, progress);
+    return await recordPayment(b, built, { ...input, feeSafe, approvalId, hold });
   } catch (error) {
+    if (hold && progress.invoices === 0) await hold.release();
     if (error instanceof QuoteRefused || error instanceof DecodeRefused)
       throw new AppError(
         'UPSTREAM_UNAVAILABLE',
@@ -421,7 +449,12 @@ export async function buildPayment(
   }
 }
 
-async function buildRows(b: BatchRow, rows: BatchRowRow[], buyer: `0x${string}`): Promise<BuiltRow[]> {
+async function buildRows(
+  b: BatchRow,
+  rows: BatchRowRow[],
+  buyer: `0x${string}`,
+  progress: { invoices: number },
+): Promise<BuiltRow[]> {
   const provider = getProvider();
   const now = batchSettings.now();
   const out: BuiltRow[] = [];
@@ -430,6 +463,7 @@ async function buildRows(b: BatchRow, rows: BatchRowRow[], buyer: `0x${string}`)
     const productId = r.productId as string;
     const email = decryptEmail(r.emailEnc as string, b.id, r.rowNo);
     const quote = await provider.quote(productId, r.amountMicros);
+    progress.invoices++;
     const invoice = await provider.createInvoice({
       productId,
       amountMicros: r.amountMicros,
@@ -521,7 +555,7 @@ export function bulkCalls(
 async function recordPayment(
   b: BatchRow,
   built: BuiltRow[],
-  p: Who & { buyer: `0x${string}`; feeSafe: string; approvalId: string | null },
+  p: Who & { buyer: `0x${string}`; feeSafe: string; approvalId: string | null; hold: VelocityHold },
 ): Promise<BatchPayment> {
   const now = batchSettings.now();
   const fee = built.reduce((s, r) => s + r.feeN, 0n);
@@ -551,6 +585,8 @@ async function recordPayment(
     earliestInvoice - config.MIN_INVOICE_LEFT_SEC * 1000,
   );
   const wireCalls = calls.map((c) => ({ to: c.to, data: c.data, value: c.value.toString() }));
+  // every row counted (wallet, network, org, email) before anything is stored; an expired reservation refuses here
+  await p.hold.commit(built.map((r) => r.orderId));
   await getDb().transaction(async (tx) => {
     // one payment per batch: the conditional update is the lock
     const claimed = await tx
@@ -623,13 +659,6 @@ async function recordPayment(
         throw new AppError('CONFLICT', 'The approval for this batch is no longer valid.');
     }
   });
-  // counted against each recipient email (an expired payment still counts, like a single order)
-  const redis = getRedis().multi();
-  for (const r of built)
-    redis
-      .zadd(emailVelocityKey(r.emailHash), now, `${r.orderId}:${r.amountN}`)
-      .pexpire(emailVelocityKey(r.emailHash), DAY_MS + 60_000);
-  await redis.exec();
   return {
     batchId: b.id,
     status: 'awaiting_payment',

@@ -1,4 +1,4 @@
-import { and, count, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { getDb } from '../../db/client';
 import { webhookDeliveries, webhookEndpoints } from '../../db/schema';
 import { AppError } from '../../lib/errors';
@@ -49,28 +49,33 @@ export async function createEndpoint(input: {
 }): Promise<EndpointView & { secret: string }> {
   requireConfigured();
   const u = await assertDeliverableUrl(input.url);
-  const [n] = await getDb()
-    .select({ n: count() })
-    .from(webhookEndpoints)
-    .where(and(eq(webhookEndpoints.orgId, input.orgId), eq(webhookEndpoints.active, true)));
-  if ((n?.n ?? 0) >= MAX_ENDPOINTS_PER_ORG)
-    throw new AppError(
-      'CONFLICT',
-      `An organization can have at most ${MAX_ENDPOINTS_PER_ORG} active webhooks.`,
-    );
   const id = newId('whk');
   const secret = newSigningSecret();
-  const [row] = await getDb()
-    .insert(webhookEndpoints)
-    .values({
-      id,
-      orgId: input.orgId,
-      url: u.toString(),
-      secretHash: secretHash(secret),
-      secretEnc: encryptSecret(secret, id),
-      events: [...new Set(input.events)],
-    })
-    .returning();
+  // count and insert under one per-org lock: concurrent creates queue here, so the cap holds (r1b-access-01)
+  const row = await getDb().transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`webhook-endpoints:${input.orgId}`}))`);
+    const [n] = await tx
+      .select({ n: count() })
+      .from(webhookEndpoints)
+      .where(and(eq(webhookEndpoints.orgId, input.orgId), eq(webhookEndpoints.active, true)));
+    if ((n?.n ?? 0) >= MAX_ENDPOINTS_PER_ORG)
+      throw new AppError(
+        'CONFLICT',
+        `An organization can have at most ${MAX_ENDPOINTS_PER_ORG} active webhooks.`,
+      );
+    const [created] = await tx
+      .insert(webhookEndpoints)
+      .values({
+        id,
+        orgId: input.orgId,
+        url: u.toString(),
+        secretHash: secretHash(secret),
+        secretEnc: encryptSecret(secret, id),
+        events: [...new Set(input.events)],
+      })
+      .returning();
+    return created;
+  });
   return { ...view(row as EndpointRow), secret };
 }
 

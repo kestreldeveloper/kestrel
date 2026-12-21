@@ -3,7 +3,6 @@ import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { cardCountryAllowed } from './geofence';
 import { isSanctioned } from './sanctions';
-import { checkVelocity, recordVelocity, type VelocitySubject } from './velocity';
 
 // One entry point for the fraud checks before anything is built (spec section 7). Refusals say plainly what to do and
 // never say which list matched.
@@ -18,7 +17,11 @@ export type CheckoutSubject = {
   amountMicros: bigint;
 };
 
-export async function assessCheckout(s: CheckoutSubject): Promise<VelocitySubject> {
+/**
+ * Country and sanctions, in that order. Velocity is not checked here: the caller reserves the cards (reserveCards)
+ * right after this, before any Provider or Relay call, and commits or releases the reservation.
+ */
+export async function assessCheckout(s: CheckoutSubject): Promise<void> {
   if (!cardCountryAllowed(s.country)) {
     logger.info({ country: s.country ?? 'unknown' }, 'fraud: country refused');
     throw new AppError(
@@ -35,16 +38,6 @@ export async function assessCheckout(s: CheckoutSubject): Promise<VelocitySubjec
     );
     throw new AppError('FORBIDDEN', 'This wallet cannot be used to order cards.');
   }
-  const v: VelocitySubject = { buyer: s.buyer, emailHash: emailHash(s.recipientEmail), ip: s.ip };
-  const refused = await checkVelocity(v, s.amountMicros);
-  if (refused) {
-    logger.info({ refused }, 'fraud: velocity limit');
-    throw new AppError(
-      'RATE_LIMITED',
-      'Daily card limit reached for this wallet, email or network. Try again tomorrow.',
-    );
-  }
-  return v;
 }
 
 export async function assessTopup(buyer: string): Promise<void> {
@@ -52,4 +45,12 @@ export async function assessTopup(buyer: string): Promise<void> {
     throw new AppError('FORBIDDEN', 'This wallet cannot be used to order cards.');
 }
 
-export { recordVelocity };
+export {
+  emailWindowId,
+  ipWindowId,
+  reserveCards,
+  reserveTopup,
+  type VelocityHold,
+  VelocityRefused,
+  velocityEmail,
+} from './velocity';

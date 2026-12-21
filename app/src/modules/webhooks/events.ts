@@ -4,6 +4,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { getDb } from '../../db/client';
 import { type OrderStatus, orders, webhookEndpoints } from '../../db/schema';
 import { logger } from '../../lib/logger';
+import { getQueue } from '../../lib/queue';
 
 // Webhook events (spec section 5). Producers call the emit functions below AFTER their change is committed; each one
 // checks that the org has an active endpoint for the event and, if so, queues one `webhook:emit` job. The job (jobs.ts)
@@ -45,11 +46,10 @@ export type EmitJob =
       failed: number;
     };
 
-/** The queue the jobs go to: the orders queue (imported lazily: the orders worker imports this module). */
+/** The queue the jobs go to: `webhooks`, its own queue and worker (never the money queue; review r1b area B). */
 export const webhookDeps = {
   enqueue: async (name: string, data: unknown, opts?: JobsOptions): Promise<void> => {
-    const { ordersQueue } = await import('../orders/worker');
-    await ordersQueue().add(name, data, opts);
+    await getQueue('webhooks').add(name, data, opts);
   },
 };
 

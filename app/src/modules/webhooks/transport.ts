@@ -1,13 +1,14 @@
 import { type RequestOptions, request } from 'node:https';
 import { isIP } from 'node:net';
+import { config } from '../../config';
 import { BlockedDestination, checkUrlShape, hostOf, isPublicAddress, type ResolvedAddress } from './ssrf';
 
 // The production HTTP transport for webhook deliveries. It refuses anything but https to a public address, connects
 // to the address the caller already checked (no second DNS lookup), sends one POST, never follows a redirect (a 3xx is
 // just a failed attempt), reads at most RESPONSE_CAP bytes of the answer and throws them away, and gives up after
-// DELIVERY_TIMEOUT_MS in total.
+// transportSettings.timeoutMs() in total (WEBHOOK_DELIVERY_TIMEOUT_MS, 5 s by default).
 
-export const DELIVERY_TIMEOUT_MS = 10_000;
+export const transportSettings = { timeoutMs: () => config.WEBHOOK_DELIVERY_TIMEOUT_MS };
 export const RESPONSE_CAP = 4096;
 
 export type DeliveryRequest = {
@@ -69,7 +70,7 @@ export const httpsTransport: Transport = async (req) => {
     const timer = setTimeout(() => {
       finish(new Error('timeout'));
       r.destroy();
-    }, DELIVERY_TIMEOUT_MS);
+    }, transportSettings.timeoutMs());
     r.on('error', (e) => finish(e));
     r.end(req.body);
   });

@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Spending limits hold under any load: every order route reserves cards and dollars per wallet, email, network and organization in one atomic step before calling the card provider or Relay; failed quotes count; IPv6 is grouped by network; every quote route is rate limited; a whole batch is checked against the buyer's limits.
+- Background work is isolated: order and settlement jobs, webhooks and top-up checks run on separate queues with time limits, slow webhook endpoints are switched off, top-up checks back off, and part of the card provider and Relay call budget is kept for issuing cards.
 - Payments are matched to orders on chain: an order counts as paid only with its own Relay deposit from its own buyer and the exact fee; every on-chain log is claimed once across all orders and batches; reported hashes are hints and the worker finds payments itself; refunds need a proven deposit; owners can attach a real payment to a stuck order.
 - Alerts reach the team even when Redis is down; a one-minute watcher checks the API, worker, database, Redis and the sanctions list; the sanctions list refreshes itself; the close switch covers every order route; each passkey gets its own user handle; sign-in messages state their purpose.
 - CI runs every check it names: ABI export checked against the contracts, admin-only functions and invariants listed in SECURITY.md checked against the code, a deploy record written by the deploy script and verified; stored secrets pin the AES-GCM tag length.

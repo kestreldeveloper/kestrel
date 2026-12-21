@@ -183,3 +183,34 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   request id to equal the steps' request id, and binds the deposit id (the quote's order id) into the server-side
   decode, which refuses a deposit carrying any other id, approvals above the deposits into the same depository, and a
   permit whose EIP-712 domain is not USDG's ("Global Dollar", version "1").
+
+## Velocity and rate limits (API)
+
+How the API caps what one client, wallet, recipient or organization can order (`app/src/modules/fraud/velocity.ts`,
+`app/src/lib/ratelimit.ts`; review r1b area A).
+
+- **One reservation before any upstream call.** Every order-creating route (public quote, org quote, top-up quote,
+  batch pay) reserves its cards and USD in ONE Redis Lua script before any Provider or Relay call. The script checks
+  every window the order touches and adds the reservation to all of them, or to none, so parallel requests cannot pass
+  a limit together. A batch reserves every row at once and is refused whole when any window would pass its limit.
+- **Windows (rolling 24 h).** Buyer wallet: `VELOCITY_CARDS_PER_DAY` cards and `VELOCITY_USD_PER_DAY`. Client network:
+  `VELOCITY_CARDS_PER_IP_DAY` and `VELOCITY_USD_PER_IP_DAY`, its own setting, keyed by the IPv4 address or the IPv6
+  /64 (IPv4-mapped IPv6 counts as the IPv4 address), stored hashed. Recipient email: `VELOCITY_CARDS_PER_EMAIL_DAY` and
+  `VELOCITY_USD_PER_EMAIL_DAY`, keyed by the address trimmed, lowercased and without a `+tag`. Organization (org
+  quotes and batches): `VELOCITY_CARDS_PER_ORG_DAY` and `VELOCITY_USD_PER_ORG_DAY`, set by Kestrel; an org's own
+  policy can only be stricter. Top-up quotes (one Relay call each): `TOPUP_QUOTES_PER_BUYER_DAY` per buyer wallet and
+  `TOPUP_QUOTES_PER_IP_DAY` per network.
+- **Commit, release, expiry.** A reservation is committed when the order is built, before it is stored. A build that
+  fails before the Provider invoice is asked for releases it; one that fails after (the invoice exists, the upstream
+  budget is spent) keeps counting until `VELOCITY_HOLD_SEC` has passed, so failing quotes cannot be repeated without
+  limit. An order that is built counts for 24 h whether or not it is paid. A reservation older than the hold time is
+  never committed: that build is refused ("took too long") instead of counted past a limit.
+- **Request rate limits.** Every order-creating POST is limited to `QUOTE_RATE_PER_IP_MIN` requests a minute per
+  network, before authentication or validation, and the org routes (org quote, batch upload, batch pay) to
+  `QUOTE_RATE_PER_ORG_MIN` a minute per organization; API keys keep their own per-key limit. Past a limit the answer
+  is 429 with `Retry-After`.
+- **Fail closed.** When Redis errors or does not answer within 2 s, the reservation and the rate limit both refuse
+  with 503 "The service is busy. Please try again shortly." Nothing is sent upstream. (Tests may opt into failing open
+  under `NODE_ENV=test` only.)
+- **Known limit.** Batches larger than the wallet limit are refused for every org. A higher, owner-granted tier for
+  vetted organizations does not exist yet.

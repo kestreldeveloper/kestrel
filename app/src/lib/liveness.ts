@@ -26,12 +26,13 @@ export function startHeartbeat(file: string, everyMs = HEARTBEAT_EVERY_MS): () =
   return () => clearInterval(t);
 }
 
-/** Jobs whose final failure a person must hear about (they move or settle money). */
-const MONEY_JOB = /^(advance|settlement)/;
+/** Jobs whose final failure a person must hear about (they move or settle money, on the `money` queue). */
+const MONEY_JOB = /^(advance|settlement|sweep$|provider-events$)/;
 
 /**
- * Alerts once per order (then at most hourly, by the alert key) when an advance or settlement job used all its
- * attempts. The sweep re-queues the order; this tells a person it is not moving.
+ * Alerts once per order (then at most hourly, by the alert key) when an advance, sweep, Provider events or settlement
+ * job used all its attempts. The sweep re-queues the order; this tells a person it is not moving. Attach it to every
+ * queue's worker (money, webhooks, topups): only money jobs alert.
  */
 export function alertOnExhaustedJobs(worker: Pick<Worker, 'on'>): void {
   worker.on('failed', (job: Job | undefined, err: Error) => {

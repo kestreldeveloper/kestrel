@@ -3,6 +3,7 @@ import { cors } from 'hono/cors';
 import { config } from './config';
 import { type Env, jsonError, notFound, requestId } from './lib/http';
 import { idempotency } from './lib/idempotency';
+import { orderRoutesLimit } from './lib/ratelimit';
 import { getFastRedis } from './lib/redis';
 import { ordersClosed, windDown } from './lib/windDown';
 import { apiDocs } from './modules/api/openapi';
@@ -70,6 +71,8 @@ export function createApp() {
       sanctionsAgeHours: await healthSettings.sanctionsAgeHours(),
     }),
   );
+  // r1b area A: order-creating POSTs are rate limited per client network (IPv6 /64) before anything else runs
+  app.use('/v1/*', orderRoutesLimit());
   // a retried POST replays the first answer instead of running twice
   for (const path of ['/v1/checkout/quote', '/v1/topup/quote', '/v1/checkout/:id/submitted'])
     app.use(path, idempotency());

@@ -205,11 +205,14 @@ describe('signed client', () => {
   test('the rate budget refuses past the per-minute limit', async () => {
     respond(200, { success: true, data: {} });
     const savedRate = httpSettings.ratePerMin;
+    const savedReserve = httpSettings.fulfilReservePerMin;
     httpSettings.ratePerMin = () => 2;
+    httpSettings.fulfilReservePerMin = () => 0;
     await providerRequest('GET', '/r1');
     await providerRequest('GET', '/r2');
     await rejects(providerRequest('GET', '/r3'), 'not_sent');
     httpSettings.ratePerMin = savedRate;
+    httpSettings.fulfilReservePerMin = savedReserve;
   });
 });
 

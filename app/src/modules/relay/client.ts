@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { config, secrets } from '../../config';
 import { AppError } from '../../lib/errors';
+import { logger } from '../../lib/logger';
+import { currentLane, laneWindows, takePermit } from '../../lib/upstream';
 
 // Relay client (ported from the earlier card project), cut to Kestrel's use: an EXACT_OUTPUT quote that pays a
 // Provider invoice from the buyer's USDG on Robinhood Chain, and the request status. Public API, no key.
@@ -32,8 +34,42 @@ export const RelayQuoteResponse = z
   .passthrough();
 export type RelayQuote = z.infer<typeof RelayQuoteResponse>;
 
-/** Injectable for tests. */
-export const relayDeps = { fetch: (input: string, init?: RequestInit) => fetch(input, init) };
+/** The Relay budget per rolling minute (lib/upstream.ts): fulfilment keeps a reserve public quotes cannot use. */
+export const relayBudget = {
+  perMin: () => config.RELAY_RATE_PER_MIN,
+  fulfilReserve: () => config.RELAY_FULFIL_RESERVE_PER_MIN,
+  topupsPerMin: () => config.TOPUP_RELAY_CALLS_PER_MIN,
+};
+
+/**
+ * Every Relay request takes one permit for the lane it runs in. A refused one never leaves the process: the caller
+ * sees a 429, which every Relay caller already handles (a quote says "try again", a status read is 'unknown'). The
+ * top-up poller takes its permits itself before each status read (orders/topups.ts), so its lane is not metered twice.
+ */
+async function budgetedFetch(input: string, init?: RequestInit): Promise<Response> {
+  const lane = currentLane();
+  if (lane !== 'topups') {
+    let ok = false;
+    try {
+      ok = await takePermit(
+        laneWindows('relay', lane, {
+          perMin: relayBudget.perMin(),
+          fulfilReserve: relayBudget.fulfilReserve(),
+        }),
+      );
+    } catch (err) {
+      logger.warn({ err: (err as Error).message }, 'relay budget unreadable');
+    }
+    if (!ok) return new Response('{"message":"kestrel relay budget"}', { status: 429 });
+  }
+  return relayDeps.transport(input, init);
+}
+
+/** Injectable for tests: `transport` is the raw HTTP call, `fetch` the budgeted one every caller uses. */
+export const relayDeps = {
+  transport: (input: string, init?: RequestInit) => fetch(input, init),
+  fetch: budgetedFetch,
+};
 
 /** Relay's protocol chain names (checked live 2026-12-19). */
 export const RELAY_CHAIN_NAMES: Record<number, string> = {

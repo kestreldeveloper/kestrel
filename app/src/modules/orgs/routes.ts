@@ -6,7 +6,7 @@ import { BUDGET_PERIODS } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
 import { logger } from '../../lib/logger';
-import { clientIpFrom, enforceLimit } from '../../lib/ratelimit';
+import { clientIpFrom, enforceLimit, enforceOrgOrderLimit } from '../../lib/ratelimit';
 import { accountSettings } from '../accounts/kernel';
 import { accountAddressOf } from '../accounts/service';
 import {
@@ -380,6 +380,7 @@ export function orgRoutes(app: Hono<Env>): void {
 
   r.post('/v1/orgs/:id/checkout/quote', async (c) => {
     const a = allow(c, ['owner', 'buyer', 'api'], 'orders:write');
+    await enforceOrgOrderLimit(c, a.orgId); // r1b-access-02: per org, on top of the per-network limit
     const b = await jsonBody(c, OrgQuoteBody, 'Invalid checkout request.');
     const order = await createCheckout({
       buyer: b.buyer as `0x${string}`,
