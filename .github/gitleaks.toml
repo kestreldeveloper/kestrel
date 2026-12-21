@@ -19,8 +19,22 @@ regexes = [
 description = "Vendored Foundry libraries (copied without git metadata, versions in contracts/lib/VERSIONS.md)"
 paths = ['''^contracts/lib/''']
 
+
 [[allowlists]]
-description = "Public contract addresses (deployed code, verified on chain in docs/research/chain-facts.md): exact values"
+description = "Public contract addresses (deployed token and account contracts, readable by anyone on chain): exact values"
 regexTarget = "secret"
 regexes = [
+  '''(?i)^0x5fc5360d0400a0fd4f2af552add042d716f1d168$''',  # USDG on Robinhood Chain
+  '''(?i)^0x833589fcd6edb6e08f4c7c32d4f71b54bda02913$''',  # USDC on Base
+  '''(?i)^0xaf88d065e77c8cc2239327c5edb3a432268e5831$''',  # USDC on Arbitrum
+  '''(?i)^0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48$''',  # USDC on Ethereum
+  '''(?i)^0x7ab16ff354acb328452f1d445b3ddee9a91e9e69$''',  # WebAuthn validator (ERC-7579 module)
+]
+
+[[allowlists]]
+description = "Webhook test-vector secrets (base64 of 'test-only-signing-secret-for-vectors' and 'another-test-only-secret-for-vectors'): exact values"
+regexTarget = "secret"
+regexes = [
+  '''^whsec_dGVzdC1vbmx5LXNpZ25pbmctc2VjcmV0LWZvci12ZWN0b3Jz$''',
+  '''^whsec_YW5vdGhlci10ZXN0LW9ubHktc2VjcmV0LWZvci12ZWN0b3Jz$''',
 ]

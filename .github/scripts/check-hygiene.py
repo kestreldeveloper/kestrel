@@ -9,7 +9,7 @@ Rules (the name in brackets is printed in each FAIL line):
   [actions_pinned]     every `uses:` in .github/workflows is a full commit SHA; permissions are set; the gitleaks download
                        is checked against a SHA-256
   [ci_mirrors_local]   every job name in ci-local.sh JOBS exists in ci.yml and carries the private-repo skip condition
-  [security_sections]  SECURITY.md has every required section and the privileged table markers
+  [security_sections]  SECURITY.md has every required section and the privileged and invariants table markers
 
 Usage: check-hygiene.py [--root DIR]"""
 import json
@@ -22,11 +22,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 if "--root" in sys.argv:
     ROOT = pathlib.Path(sys.argv[sys.argv.index("--root") + 1]).resolve()
 EXACT = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$")
-SECTIONS = [
-    "Reporting a vulnerability", "Scope", "Trust assumptions", "Threat model", "Privileged functions",
-    "Pauses and how each is undone", "Set-once wiring", "No timelock in this run: caps are fixed at deploy",
-    "Accepted risks", "Audit history",
-]
+# Kestrel's SECURITY.md: one section per contract, the risks, and the two tables CI checks against the code
+# (contracts/script/ci/privileged-functions.py and check-invariants.py).
+SECTIONS = ["Contracts", "KestrelCheckout", "ReceiptAnchor", "Known risks and limits", "Privileged functions", "Invariants"]
+MARKERS = ["<!-- privileged:start -->", "<!-- privileged:end -->", "<!-- invariants:start -->", "<!-- invariants:end -->"]
 problems = []
 
 
@@ -149,8 +148,9 @@ def security_sections():
     for s in SECTIONS:
         if not re.search(rf"^##+ {re.escape(s)}\s*$", text, re.M):
             bad("security_sections", f"SECURITY.md: section '{s}' is missing")
-    if "<!-- privileged:start -->" not in text or "<!-- privileged:end -->" not in text:
-        bad("security_sections", "SECURITY.md: privileged table markers are missing")
+    for marker in MARKERS:
+        if marker not in text:
+            bad("security_sections", f"SECURITY.md: table marker {marker} is missing")
 
 
 for rule in (exact_pins, fixed_pragma, vendored_libs, actions_pinned, ci_mirrors_local, security_sections):

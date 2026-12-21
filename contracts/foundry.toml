@@ -18,7 +18,8 @@ optimizer = true
 optimizer_runs = 10_000
 # Reproducible builds: no metadata hash in the bytecode, so VerifyDeploy compares like with like.
 bytecode_hash = "none"
-fs_permissions = [{ access = "read-write", path = "../app/deployments" }, { access = "read-write", path = "./config" }, { access = "read", path = "./test/fixtures" }, { access = "read", path = "./out" }]
+# ./cache/deployments (gitignored): deployment records written by tests (Deploy.t.sol, app/scripts/verify-deploy.test.ts).
+fs_permissions = [{ access = "read-write", path = "../app/deployments" }, { access = "read-write", path = "./config" }, { access = "read", path = "./test/fixtures" }, { access = "read", path = "./out" }, { access = "read-write", path = "./cache/deployments" }]
 
 [fuzz]
 runs = 512

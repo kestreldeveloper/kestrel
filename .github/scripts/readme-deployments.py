@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Keep the README's "## Deployment" section equal to app/deployments/<chain>.json (the files the services read).
+"""Keep the README's "## Deployments" section equal to app/deployments/<chain>.json (the files the services read).
 
     python3 .github/scripts/readme-deployments.py           # rewrite the section body in README.md
     python3 .github/scripts/readme-deployments.py --check   # CI: exit 1 if README.md differs from the files
 
-The records have the shape written by contracts/script/DeployPhase1.s.sol and DeployPhase2.s.sol (todo 08):
-{chainId, deployBlock, commit, phase1: {addresses, args}, phase2: {addresses, args} | null, wiring}. The same text is
-rendered by app/scripts/gen-deployment-copies.ts (which also writes app/src/shared/contracts/deployment.ts); its tests
-run this script's --check on the generator's output, so the two cannot drift.
+The records have the shape written by contracts/script/Deploy.s.sol on --broadcast and read by VerifyDeploy.s.sol
+(contracts/test/fixtures/deployment.example.json):
+{chainId, checkout, anchor, owner, feeSafe, usdg, permit2, depository, anchorer, firstHour, block}.
 
-The section is the text between the `## Deployment` heading and the next heading (or the end of the file). Only chain
+The section is the text between the `## Deployments` heading and the next heading (or the end of the file). Only chain
 files count (<chainId>.json, or mainnet.json / testnet.json); `*-fork.json` and anvil (31337) records are local and never
-published. A chain is listed once its file names at least one contract address. With none, the section reads
-"Not deployed yet." After a deploy, run it without --check and commit README.md together with the deployment file.
+published. A chain is listed once its file names a contract address. With none, the section reads "None yet."
+After a deploy, run it without --check and commit README.md together with the deployment file.
 """
 import json
 import os
@@ -23,19 +22,22 @@ import sys
 ROOT = pathlib.Path(os.environ.get("KESTREL_ROOT") or pathlib.Path(__file__).resolve().parents[2])
 DEPLOY = ROOT / "app" / "deployments"
 README = ROOT / "README.md"
-HEADING = "## Deployment\n"
-NOT_DEPLOYED = "Not deployed yet."
+HEADING = "## Deployments\n"
+NOT_DEPLOYED = "None yet."
 FILE_CHAIN = {"mainnet": 4663, "testnet": 46630}
 NAMES = {4663: "Robinhood Chain", 46630: "Robinhood Chain testnet"}
 ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
 LOCAL_CHAINS = {31337}
 
 
+ROWS = (("KestrelCheckout", "checkout"), ("ReceiptAnchor", "anchor"), ("Owner Safe", "owner"), ("Fee Safe", "feeSafe"))
+
+
 def contracts(d):
-    """Phase 1 then phase 2 addresses, in record order."""
-    out = dict((d.get("phase1") or {}).get("addresses") or {})
-    out.update((d.get("phase2") or {}).get("addresses") or {})
-    return {k: v for k, v in out.items() if v}
+    """The deployed contracts and the two Safes, in a fixed order; empty until a contract address is set."""
+    if not any(isinstance(d.get(k), str) and d.get(k) for k in ("checkout", "anchor")):
+        return {}
+    return {name: d[key] for name, key in ROWS if isinstance(d.get(key), str) and d.get(key)}
 
 
 def chains():
@@ -49,7 +51,7 @@ def chains():
         d = json.loads(path.read_text())
         if int(d.get("chainId", -1)) != int(stem):
             sys.exit(f"{path.relative_to(ROOT)}: chainId {d.get('chainId')} does not match the file name")
-        if any(isinstance(a, str) and a for a in contracts(d).values()):
+        if contracts(d):
             out.append((int(stem), path, d))
     return out
 
@@ -58,7 +60,7 @@ def section(chain, path, d):
     rel = path.relative_to(ROOT).as_posix()
     name = NAMES.get(chain, f"chain {chain}")
     rows = [
-        f"**{name} (`{chain}`)**, deployed at block {int(d['deployBlock']):,} from commit `{d['commit']}`. "
+        f"**{name} (`{chain}`)**, deployed at block {int(d['block']):,}. "
         f"Every address is in [`{rel}`]({rel}).",
         "",
         "| Contract | Address |",
@@ -89,7 +91,7 @@ def main():
     head, rest = text.split(HEADING, 1)
     m = re.search(r"^#{1,6} ", rest, re.M)
     tail = rest[m.start():] if m else ""
-    new = head + HEADING + "\n" + render() + ("\n" + tail if tail else "")
+    new = head + HEADING + render() + ("\n" + tail if tail else "")
     if "--check" in sys.argv:
         if new != text:
             sys.exit("README.md deployment section differs from app/deployments: run python3 .github/scripts/readme-deployments.py")

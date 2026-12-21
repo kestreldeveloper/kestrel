@@ -43,7 +43,9 @@ export function encryptEmail(email: string, batchId: string, rowNo: number): str
 export function decryptEmail(enc: string, batchId: string, rowNo: number): string {
   const [v, iv, ct, tag] = enc.split('.');
   if (v !== ENC_VERSION || !iv || !ct || !tag) throw new Error('unknown batch email format');
-  const decipher = createDecipheriv('aes-256-gcm', requireKey(), Buffer.from(iv, 'base64url'));
+  const decipher = createDecipheriv('aes-256-gcm', requireKey(), Buffer.from(iv, 'base64url'), {
+    authTagLength: 16,
+  });
   decipher.setAAD(aad(batchId, rowNo));
   decipher.setAuthTag(Buffer.from(tag, 'base64url'));
   return Buffer.concat([decipher.update(Buffer.from(ct, 'base64url')), decipher.final()]).toString('utf8');

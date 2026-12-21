@@ -300,7 +300,7 @@ fi
 
 # ---- stage
 SHA="$SHA_IN"
-REL="$(date -u +%Y%m%dT%H%M%SZ)-${SHA:0:12}"
+REL="$(date -u +%Y%m%dT%H%M%SZ)-${SHA:0:12}-$$"
 R="$BASE/releases/$REL"
 log "staging ${SHA:0:12} as release $REL"
 mkdir -m 0755 "$R"

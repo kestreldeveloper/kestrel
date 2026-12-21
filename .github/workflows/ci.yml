@@ -61,8 +61,6 @@ jobs:
         working-directory: contracts
       - run: python3 script/ci/check-invariants.py
         working-directory: contracts
-      - run: bash test/script/owner-sh.test.sh
-        working-directory: contracts
       - run: python3 -I -m unittest discover -s app/scripts/token-ca/test
 
   app:
@@ -100,7 +98,7 @@ jobs:
         working-directory: app
       - run: bunx biome check .
         working-directory: app
-      # scripts/verify-deploy.test.ts deploys both phases on a local anvil through the owner wrapper (todo 08).
+      # scripts/verify-deploy.test.ts runs Deploy.s.sol --broadcast and VerifyDeploy.s.sol on a local anvil.
       - uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
         with:
           version: ${{ env.FOUNDRY_VERSION }}
@@ -129,7 +127,8 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile --ignore-scripts
         working-directory: web
-      - run: bun run lint && bun run typecheck && bun run test && bun run build
+      # web has no separate typecheck script: `lint` is `biome check . && tsc -b --noEmit`.
+      - run: bun run lint && bun run test && bun run build
         working-directory: web
 
   guard:

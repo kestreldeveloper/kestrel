@@ -98,3 +98,49 @@ the owner, who can also replace the anchorer at any time); it cannot backfill, s
   6. each log credits at most one order, and each order id and Relay request id is credited once.
 - **No on-chain fee cap.** The fee is whatever the buyer signed. The server's quote guard and the site's pre-signature
   check limit it; the contract only guarantees the fee goes to the fee Safe.
+
+## Privileged functions
+
+Every function that changes state or is limited to a role, inherited ones included. CI fails when a contract gains one
+that is not in this table, or when the "Who can call" column disagrees with the source
+(`contracts/script/ci/privileged-functions.py --check`). Every owner setter takes effect immediately, with no delay.
+
+<!-- privileged:start -->
+| Contract | Function | Who can call | What it does |
+| --- | --- | --- | --- |
+| KestrelCheckout | `pay()` | payer (`order.payer == msg.sender`) | Pays an order with a Permit2 witness signature: deposit to the order's depository, fee to the fee Safe. |
+| KestrelCheckout | `payWithPermit()` | payer (`order.payer == msg.sender`) | Same payment with USDG's EIP-2612 permit (or an existing allowance). |
+| KestrelCheckout | `recordReceipt()` | anyone | Emits a `CheckoutReceipt` with `payer` = the caller; stores and moves nothing. |
+| KestrelCheckout | `pause()` | owner | Stops new `pay` and `payWithPermit` calls. |
+| KestrelCheckout | `unpause()` | owner | Allows them again. |
+| KestrelCheckout | `setDepository()` | owner | Adds (code required) or removes a depository from the allowlist; emits `DepositoryUpdated`. |
+| KestrelCheckout | `rescue()` | owner | Sends tokens sent to the contract by mistake to the immutable fee Safe. |
+| KestrelCheckout | `renounceOwnership()` | owner | Always reverts: renouncing is disabled. |
+| KestrelCheckout | `transferOwnership()` | owner | Offers ownership to a new account (Ownable2Step); nothing changes until it accepts. |
+| KestrelCheckout | `acceptOwnership()` | pending owner | Completes an ownership transfer. |
+| ReceiptAnchor | `anchor()` | owner or anchorer | Appends the root of exactly `nextHour`, only after that hour has ended. |
+| ReceiptAnchor | `supersede()` | owner | Replaces an anchored root with a reason; the old root stays in `history`. |
+| ReceiptAnchor | `setAnchorer()` | owner | Names or clears (zero) the anchoring account. |
+| ReceiptAnchor | `renounceOwnership()` | owner | Always reverts: renouncing is disabled. |
+| ReceiptAnchor | `transferOwnership()` | owner | Offers ownership to a new account (Ownable2Step); nothing changes until it accepts. |
+| ReceiptAnchor | `acceptOwnership()` | pending owner | Completes an ownership transfer. |
+<!-- privileged:end -->
+
+## Invariants
+
+Each is an `invariant_` function in `contracts/test/Invariants.t.sol`, run by an adversarial handler (200 runs x depth
+500). CI fails when one named here is missing from the tests, or a test invariant is not named here
+(`contracts/script/ci/check-invariants.py`).
+
+<!-- invariants:start -->
+| Test contract | Invariant | What it guarantees |
+| --- | --- | --- |
+| `CheckoutInvariantTest` | `invariant_valueConserved` | Every successful payment is exactly deposit + fee out of the payer, split exactly between the depository and the fee Safe; a malicious depository never keeps tokens. |
+| `CheckoutInvariantTest` | `invariant_noBalanceNoAllowance` | The checkout never keeps buyer funds or leaves an allowance to any depository. |
+| `CheckoutInvariantTest` | `invariant_oneDepositPerOrder` | One deposit per successful payment, and the used-id storage matches the payments that succeeded. |
+| `CheckoutInvariantTest` | `invariant_onlyPayerUsesIds` | No one but its payer can use up an order id or Relay request id. |
+| `CheckoutInvariantTest` | `invariant_rolesFixed` | Owner, fee Safe and the allowlist never change under attacker calls. |
+| `AnchorInvariantTest` | `invariant_contiguous` | Anchored hours are exactly `FIRST_HOUR .. nextHour - 1`, with no gap. |
+| `AnchorInvariantTest` | `invariant_rolesRespected` | Strangers, retired roles and the anchorer never supersede or anchor out of turn. |
+| `AnchorInvariantTest` | `invariant_rootsMatchGhost` | Every anchored hour holds the last root written by a successful anchor or supersede, its history is every replaced root, and it was anchored only after it ended. |
+<!-- invariants:end -->

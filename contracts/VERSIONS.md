@@ -66,8 +66,9 @@ contracts already on chain and the official SafeProxyFactory instead). keccak256
 
 ## Post-deploy verification and source publication
 
-After a real deploy, write `app/deployments/<chainid>.json`
-(`{chainId, checkout, anchor, owner, feeSafe, usdg, permit2, depository, anchorer, firstHour, block}`) and run the
+`Deploy.s.sol` writes `app/deployments/<chainid>.json` itself when run with `--broadcast` (override the path with
+`KESTREL_DEPLOYMENT_FILE`); commit that file. It holds
+`{chainId, checkout, anchor, owner, feeSafe, usdg, permit2, depository, anchorer, firstHour, block}`. Then run the
 read-only check against the LIVE chain (it sends nothing):
 
 ```

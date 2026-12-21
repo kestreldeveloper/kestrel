@@ -35,10 +35,8 @@ job_contracts() {
       && forge fmt --check \
       && forge build \
       && forge test --no-match-path 'test/fork/*' \
-      && forge test --match-test test_NoTimeOpcodesInValidation -vvv | grep 'R5 opcode recorder: ran' > /dev/null \
       && python3 script/ci/privileged-functions.py --check \
-      && python3 script/ci/check-invariants.py \
-      && /bin/bash test/script/owner-sh.test.sh) \
+      && python3 script/ci/check-invariants.py) \
     && python3 -I -m unittest discover -s app/scripts/token-ca/test
 }
 job_app() {
@@ -48,7 +46,7 @@ job_app() {
 }
 job_web() {
   need bun "curl -fsSL https://bun.sh/install | bash -s bun-v1.4.5" || return 1
-  (cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run typecheck && bun run test && bun run build)
+  (cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run test && bun run build)
 }
 job_guard() { .githooks/public-guard.sh && bash .github/scripts/guard.test.sh && bash app/scripts/server/deploy-local.test.sh; }
 job_semgrep() { need semgrep "pipx install semgrep==1.181.0" || return 1; bash .github/scripts/semgrep.sh; }

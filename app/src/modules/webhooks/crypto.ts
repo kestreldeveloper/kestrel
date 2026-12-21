@@ -50,7 +50,9 @@ export function encryptSecret(secret: string, endpointId: string): string {
 export function decryptSecret(enc: string, endpointId: string): string {
   const [v, iv, ct, tag] = enc.split('.');
   if (v !== ENC_VERSION || !iv || !ct || !tag) throw new Error('unknown webhook secret format');
-  const decipher = createDecipheriv('aes-256-gcm', requireKey(), Buffer.from(iv, 'base64url'));
+  const decipher = createDecipheriv('aes-256-gcm', requireKey(), Buffer.from(iv, 'base64url'), {
+    authTagLength: 16,
+  });
   decipher.setAAD(Buffer.from(endpointId));
   decipher.setAuthTag(Buffer.from(tag, 'base64url'));
   return Buffer.concat([decipher.update(Buffer.from(ct, 'base64url')), decipher.final()]).toString('utf8');

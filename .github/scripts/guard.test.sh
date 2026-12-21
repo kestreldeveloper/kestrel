@@ -17,8 +17,10 @@ ko() { echo "FAIL $1"; fail=1; }
 
 # The first case: `git grep` over tracked and untracked-not-ignored files, minus vendored libs and the denylist
 # (the denylist is the one file that must hold the words).
-sp="spin""dle"; w2="sp""dl"; w3="us""dg"; w4="46""63"; w5="r""hc"; w6="robin""hood"
-hits=$(cd "$root" && git grep -nIiE --untracked -e "$sp" -e "$w2" -e "$w3" -e "$w4" -e "$w5" -e "$w6" -- . \
+# Only the base project's own names: the chain, its id and the token (USDG on Robinhood Chain, 4663) are Kestrel's too,
+# so they are not leftovers and are not searched for.
+sp="spin""dle"; w2="sp""dl"
+hits=$(cd "$root" && git grep -nIiE --untracked -e "$sp" -e "$w2" -- . \
   ':!contracts/lib' ':!.githooks/public-guard.denylist' ':!app/bun.lock' ':!web/bun.lock' | head -5)
 case_name="no_""spin""dle_words"
 if [ -z "$hits" ]; then ok "$case_name"; else ko "$case_name: $hits"; fi

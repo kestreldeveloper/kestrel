@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- CI runs every check it names: ABI export checked against the contracts, admin-only functions and invariants listed in SECURITY.md checked against the code, a deploy record written by the deploy script and verified; stored secrets pin the AES-GCM tag length.
 - Bulk card orders from CSV: up to 200 rows checked against the organization's rules, approved, paid in one wallet batch that is decoded line by line before signing, tracked live, with a downloadable report.
 - Contracts hardened after the first review: an order names its payer and only that wallet can use its ids; hourly receipt roots are written in order with an owner correction that keeps history; the deploy script accepts only real multi-signer Safes and the pinned Relay contract; a verify script checks a live deployment.
 - Outgoing webhooks for organizations: order paid or in review, card delivered, activated or failed; signed, encrypted secrets, address checks before every send, retries for about a day; verify helpers in both SDKs.

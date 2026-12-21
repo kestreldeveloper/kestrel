@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ISignatureTransfer} from "permit2/src/interfaces/ISignatureTransfer.sol";
 import {KestrelCheckout} from "../src/KestrelCheckout.sol";
@@ -22,6 +23,11 @@ interface ISafeView {
 ///      KESTREL_PERMIT2 (optional, defaults to the canonical Permit2).
 /// Refuses any chain other than 4663 (Robinhood Chain), 46630 (its testnet) and 31337 (local anvil).
 /// Dry run: forge script script/Deploy.s.sol --rpc-url robinhood   (add --broadcast only with the owner's go)
+/// With --broadcast it writes the deployment record that VerifyDeploy reads and the README is generated from:
+/// app/deployments/<chainid>.json (or KESTREL_DEPLOYMENT_FILE), shape of test/fixtures/deployment.example.json.
+/// `block` is the block the run was simulated on (the transactions land at or after it). FIRST_HOUR comes from the
+/// simulation too: if the transactions land in the next hour, VerifyDeploy fails on "first hour" and the record must
+/// be corrected from the chain before it is committed.
 ///
 /// Checks by chain (every fact pinned here was read live with cast; see docs/research/chain-facts.md):
 /// - all chains: no zero field; USDG, depository and Permit2 have code; no EIP-7702 delegated EOA (code 0xef0100...)
@@ -87,6 +93,36 @@ contract Deploy is Script {
         (checkout, anchor) = _deploy(c);
         vm.stopBroadcast();
         verify(c, checkout, anchor);
+        if (vm.isContext(VmSafe.ForgeContext.ScriptBroadcast)) writeDeployment(c, checkout, anchor, deploymentPath());
+    }
+
+    /// @notice Where the deployment record goes: KESTREL_DEPLOYMENT_FILE, else ../app/deployments/<chainid>.json
+    /// (the same variable and default VerifyDeploy reads).
+    function deploymentPath() public view returns (string memory) {
+        return
+            vm.envOr(
+                "KESTREL_DEPLOYMENT_FILE", string.concat("../app/deployments/", vm.toString(block.chainid), ".json")
+            );
+    }
+
+    /// @notice Write the deployment record {chainId, checkout, anchor, owner, feeSafe, usdg, permit2, depository,
+    /// anchorer, firstHour, block} to `path` (needs a read-write fs_permissions entry for its folder).
+    function writeDeployment(Config memory c, KestrelCheckout checkout, ReceiptAnchor anchor, string memory path)
+        public
+    {
+        string memory o = "deployment";
+        vm.serializeUint(o, "chainId", block.chainid);
+        vm.serializeAddress(o, "checkout", address(checkout));
+        vm.serializeAddress(o, "anchor", address(anchor));
+        vm.serializeAddress(o, "owner", c.ownerSafe);
+        vm.serializeAddress(o, "feeSafe", c.feeSafe);
+        vm.serializeAddress(o, "usdg", c.usdg);
+        vm.serializeAddress(o, "permit2", c.permit2);
+        vm.serializeAddress(o, "depository", c.depository);
+        vm.serializeAddress(o, "anchorer", c.anchorer);
+        vm.serializeUint(o, "firstHour", anchor.FIRST_HOUR());
+        string memory json = vm.serializeUint(o, "block", block.number);
+        vm.writeJson(json, path);
     }
 
     function readConfig() public view returns (Config memory c) {
