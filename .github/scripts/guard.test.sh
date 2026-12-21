@@ -59,7 +59,8 @@ if try_commit "chore: add value"; then ko "key_check: unmarked 32-byte hex commi
 (cd "$repo" && echo "value $key // not-a-key" > k.txt && git add k.txt)
 if try_commit "chore: add marked value"; then ok "key_check (marked value passes)"; else ko "key_check: marked value refused"; fi
 
-# commit_msg_blocks
+# commit_msg_blocks (skipped where the message guard is not part of the copy)
+if [ -f "$root/.githooks/commit-msg" ]; then
 (cd "$repo" && echo more >> fine.txt && git add fine.txt)
 tool="clau""de"
 if try_commit "chore: change, written with $tool"; then ko "commit_msg_blocks: AI tool name accepted"; else ok "commit_msg_blocks (AI tool name refused)"; fi
@@ -67,6 +68,9 @@ if try_commit "chore: change
 
 Co-""Authored-By: Someone <a@b.invalid>"; then ko "commit_msg_blocks: co-author trailer accepted"; else ok "commit_msg_blocks (co-author trailer refused)"; fi
 if try_commit "chore: change the file"; then ok "commit_msg_blocks (plain message passes)"; else ko "commit_msg_blocks: plain message refused"; fi
+else
+  echo "skip commit_msg_blocks (this copy has no commit message guard)"
+fi
 
 # private_mode: the real denylist is used and named
 if [ "$have_private" = 1 ]; then

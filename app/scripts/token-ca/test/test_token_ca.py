@@ -27,7 +27,9 @@ CID = 4663
 COPY = ["README.md", "SECURITY.md", ".github/gitleaks.toml", "CHANGELOG.md", ".githooks/pre-commit", ".githooks/commit-msg",
         ".githooks/public-guard.sh", ".githooks/public-guard.public-words", ".githooks/public-guard.denylist",
         ".githooks/public-guard.allowlist", ".githooks/public-guard.exempt"]
-OPTIONAL_COPY = {".githooks/public-guard.denylist"}  # private word list: a stand-in keeps the hook running without it
+# Not part of every copy of this repository. The private word list gets a stand-in, so the public guard still runs; the
+# others are simply absent.
+OPTIONAL_COPY = {".githooks/public-guard.denylist", ".githooks/public-guard.exempt", ".githooks/commit-msg"}
 README_SLOT = ("**Token address:** not set yet. The team sends it with /token on launch day and the token bot "
                "(`app/scripts/token-ca/`) writes it here.")
 SECURITY_SLOT = "- Token address: not set yet (the token bot writes it here at launch)."
@@ -295,7 +297,8 @@ class TokenCA(unittest.TestCase):
         for f in COPY:
             os.makedirs(os.path.dirname(f"{self.repo}/{f}") or self.repo, exist_ok=True)
             if f in OPTIONAL_COPY and not os.path.exists(f"{BACKEND}/{f}"):
-                open(f"{self.repo}/{f}", "w").write("sandboxtest" "word\n")
+                if f.endswith("denylist"):
+                    open(f"{self.repo}/{f}", "w").write("sandboxtest" "word\n")
                 continue
             shutil.copy2(f"{BACKEND}/{f}", f"{self.repo}/{f}")
         for k, v in {"user.name": "tlauthor", "user.email": "tl@test.invalid", "gpg.format": "ssh", "user.signingkey": key,
