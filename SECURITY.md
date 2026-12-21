@@ -5,9 +5,11 @@ Report a vulnerability privately through this repository's security advisories. 
 Scope: the contracts in `contracts/src` and the API in `app/`. Kestrel stores no card numbers, CVVs or expiry dates.
 
 **Review status: not independently audited.** The review rounds named in this file (r1a, r1b, r2, r3 and their finding
-ids such as r2-money-01) are internal reviews by the team, not audits. Outside audit reports exist for commit `9cc5830`;
-their findings on the pre-signing check (SDK-01 to SDK-04, M-2, L-3 to L-5) are fixed as described under "Decode
-before sign" below. Nothing here is a third-party guarantee.
+ids such as r2-money-01) are internal reviews by the team, not audits. Two automated security reviews were also run for the team on commit
+`9cc5830` (not by an audit firm). Their pre-signing findings SDK-01, SDK-03, SDK-04, M-2 and L-3 to L-5 are fixed;
+SDK-02 is narrowed, not fixed: the client now refuses a deposit id that differs from the order it holds, but it still
+takes the API's first answer on which Relay order that id names. That trust is deliberate and is described under
+"Decode before sign" below. Nothing here is a third-party guarantee.
 
 ## Contracts
 

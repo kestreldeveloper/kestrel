@@ -4,8 +4,9 @@ Prepaid Visa and Mastercard cards for teams, paid in USDG or ETH on Robinhood Ch
 call; the buyer's one signature pays the card provider's invoice and the Kestrel fee. Kestrel never holds the card
 price and never stores card numbers.
 
-Status: in development, not deployed. Security work so far is internal review rounds (r1a, r1b, r2, r3) plus outside
-audit reports on commit `9cc5830`; the code is **not independently audited** and the internal reviews are not audits.
+Status: in development, not deployed. Security work so far is internal review rounds (r1a, r1b, r2, r3) plus two
+automated security reviews run for the team on commit `9cc5830` (not by an audit firm); the code is **not independently
+audited** and none of these reviews is an audit.
 See [SECURITY.md](SECURITY.md).
 
 ## Layout
@@ -61,7 +62,7 @@ None yet.
   addresses once a chain file in `app/deployments/` names them.
 - **What will be published:** KestrelCheckout and ReceiptAnchor on Robinhood Chain (4663), verified on the explorer;
   the API from `app/`; the site from `web/`. The SDKs stay unpublished until a release says otherwise.
-- **Scope of the outside audit reports on `9cc5830`:** `contracts/src` (KestrelCheckout, ReceiptAnchor), `app/` (API,
+- **Scope of the automated security reviews on `9cc5830`:** `contracts/src` (KestrelCheckout, ReceiptAnchor), `app/` (API,
   worker, scripts and server units), `sdk/`, `sdk-python/`, the shared decode (`app/src/shared/decode.ts`, copied to
   `sdk/src/decode.ts` and `web/src/lib/decode.ts`, ported to `sdk-python/kestrel/decode.py`) and `.github/` (CI and
   hooks). `web/` was outside one report's scope. Third-party code in `contracts/lib` was not reviewed.
