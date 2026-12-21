@@ -78,6 +78,12 @@ export const orders = pgTable(
     invoiceExpiresAt: ts('invoice_expires_at').notNull(),
     lockedUntil: ts('locked_until').notNull(),
     recipientEmailHash: text('recipient_email_hash').notNull(),
+    /**
+     * Audit MON-L3: the hint source that asked for the quote (the client network, hashed as payment_hints.source).
+     * Its payment hints get reserved slots and their own post budget, so no other source can push out or block the
+     * buyer's report. Null when the network was not known.
+     */
+    clientSource: text('client_source'),
     txHash: text('tx_hash'),
     userOpHash: text('user_op_hash'),
     /** Provider issue calls made with idem key = order id (at most 2: the first and one retry). */

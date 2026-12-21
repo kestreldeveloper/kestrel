@@ -22,6 +22,10 @@ import {Deploy} from "./Deploy.s.sol";
 /// checkout emitted from the record's `block` to now (eth_getLogs, in chunks of KESTREL_LOG_CHUNK blocks, default
 /// 10000). It fails when a log is missing for the recorded depository (logs incomplete: wrong block or RPC), when the
 /// replay disagrees with live isDepository, or when any depository other than the recorded one is allowlisted.
+/// Record block (L-7 residual): the replay must start at or before creation, so the record's `block` cannot skip an
+/// entry added early. Both contracts' first OwnershipTransferred log in the range must be the constructor's
+/// (previous owner zero, which only a constructor emits), and the checkout's first DepositoryUpdated log must come
+/// from that same creation transaction. A record whose block is after the deploy fails.
 /// Run: forge script script/VerifyDeploy.s.sol --rpc-url robinhood   (no --broadcast; it sends nothing)
 contract VerifyDeploy is Script {
     struct Deployment {
@@ -44,6 +48,9 @@ contract VerifyDeploy is Script {
     }
 
     error VerifyFailed(string what);
+
+    /// @dev Ownable's OwnershipTransferred(address indexed previousOwner, address indexed newOwner).
+    bytes32 internal constant OWNERSHIP_TRANSFERRED = keccak256("OwnershipTransferred(address,address)");
 
     function run() external returns (bool ownershipPending) {
         string memory path = vm.envOr(
@@ -153,7 +160,15 @@ contract VerifyDeploy is Script {
     /// must have a log (else the logs are incomplete), the replayed value of every named depository must equal live
     /// isDepository, and no depository other than the recorded one may be allowlisted.
     function _checkAllowlist(KestrelCheckout k, Deployment memory d) internal view {
-        Vm.EthGetLogs[] memory logs = _depositoryLogs(address(k), d.deployBlock, block.number);
+        Vm.EthGetLogs memory created = _creation(address(k), d, "checkout");
+        _creation(d.anchor, d, "anchor");
+        Vm.EthGetLogs[] memory logs =
+            _eventLogs(address(k), KestrelCheckout.DepositoryUpdated.selector, d.deployBlock, block.number);
+        // the constructor's own entry comes first: a later re-emit of the recorded depository cannot stand in for it
+        if (
+            logs.length == 0 || logs[0].blockNumber != created.blockNumber
+                || logs[0].transactionHash != created.transactionHash || logs[0].logIndex <= created.logIndex
+        ) revert VerifyFailed("depository not set at creation");
         address[] memory seen = new address[](logs.length);
         bool[] memory allowed = new bool[](logs.length);
         uint256 n;
@@ -179,10 +194,26 @@ contract VerifyDeploy is Script {
         if (!recorded) revert VerifyFailed("depository log missing");
     }
 
-    /// @dev Every DepositoryUpdated log of `checkout` in [fromBlock, toBlock], in chain order, read from the RPC in
-    /// chunks (public RPCs cap the range of one eth_getLogs). Virtual so local tests, which have no RPC, can feed the
-    /// logs they recorded.
-    function _depositoryLogs(address checkout, uint256 fromBlock, uint256 toBlock)
+    /// @dev L-7 residual: the contract's creation must fall inside the replayed range, so the record's `block` is at
+    /// or before the deploy. The first OwnershipTransferred log from `block` on must have previous owner zero: only
+    /// Ownable's constructor emits that (after a renounce nobody can become owner again). Returns that log.
+    function _creation(address c, Deployment memory d, string memory which)
+        internal
+        view
+        returns (Vm.EthGetLogs memory created)
+    {
+        Vm.EthGetLogs[] memory logs = _eventLogs(c, OWNERSHIP_TRANSFERRED, d.deployBlock, block.number);
+        if (
+            logs.length == 0 || logs[0].emitter != c || logs[0].topics.length != 3 || logs[0].removed
+                || logs[0].topics[0] != OWNERSHIP_TRANSFERRED || logs[0].topics[1] != bytes32(0)
+        ) revert VerifyFailed(string.concat(which, " creation not in the replayed range (record block after deploy)"));
+        return logs[0];
+    }
+
+    /// @dev Every `topic0` log of `emitter` in [fromBlock, toBlock], in chain order, read from the RPC in chunks
+    /// (public RPCs cap the range of one eth_getLogs). Virtual so local tests, which have no RPC, can feed the logs
+    /// they recorded.
+    function _eventLogs(address emitter, bytes32 topic0, uint256 fromBlock, uint256 toBlock)
         internal
         view
         virtual
@@ -191,11 +222,11 @@ contract VerifyDeploy is Script {
         uint256 chunk = vm.envOr("KESTREL_LOG_CHUNK", uint256(10_000));
         if (chunk == 0) revert VerifyFailed("log chunk");
         bytes32[] memory topics = new bytes32[](1);
-        topics[0] = KestrelCheckout.DepositoryUpdated.selector;
+        topics[0] = topic0;
         for (uint256 from = fromBlock; from <= toBlock; from += chunk) {
             uint256 to = from + chunk - 1;
             if (to > toBlock) to = toBlock;
-            logs = _concat(logs, vm.eth_getLogs(from, to, checkout, topics));
+            logs = _concat(logs, vm.eth_getLogs(from, to, emitter, topics));
         }
     }
 

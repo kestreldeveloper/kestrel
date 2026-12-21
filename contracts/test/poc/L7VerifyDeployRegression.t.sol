@@ -109,4 +109,48 @@ contract L7VerifyDeployRegressionTest is Permit2Signer {
         a.acceptOwnership();
         assertFalse(v.check(d));
     }
+
+    /// L-7 residual (final re-score of e8a18f5, l7_late_block.sh): the interim owner allowlists a hidden depository,
+    /// re-emits the recorded one at a later block and writes that block into the record, so the replay starts after
+    /// the hidden entry. The record's block must now reach back to both contracts' creation: refused while PENDING
+    /// and after the Safe accepts. Control: the true deploy block finds the hidden entry.
+    function test_L7_lateRecordBlockIsRefused() public {
+        address evilDepo = address(new MockDepository());
+        LogFedVerifyDeploy v = new LogFedVerifyDeploy();
+        vm.recordLogs();
+        vm.startPrank(deployer);
+        KestrelCheckout k = new KestrelCheckout(
+            deployer, ISignatureTransfer(PERMIT2_ADDR), IERC20(address(usdg)), feeSafe, address(depo)
+        );
+        ReceiptAnchor a = new ReceiptAnchor(deployer, job);
+        k.setDepository(evilDepo, true); // hidden extra entry
+        vm.stopPrank();
+        v.feed(vm.getRecordedLogs());
+        uint256 deployBlock = block.number;
+        vm.roll(block.number + 10);
+        vm.recordLogs();
+        vm.startPrank(deployer);
+        k.setDepository(address(depo), true); // re-emit the recorded depository
+        k.transferOwnership(ownerSafe);
+        a.transferOwnership(ownerSafe);
+        vm.stopPrank();
+        v.feed(vm.getRecordedLogs());
+        VerifyDeploy.Deployment memory d = _d(k, a); // record block = the re-emit's block
+        assertTrue(k.isDepository(evilDepo));
+        bytes memory late = abi.encodeWithSelector(
+            VerifyDeploy.VerifyFailed.selector,
+            "checkout creation not in the replayed range (record block after deploy)"
+        );
+        vm.expectRevert(late);
+        v.check(d, deployer);
+        vm.prank(ownerSafe);
+        k.acceptOwnership();
+        vm.prank(ownerSafe);
+        a.acceptOwnership();
+        vm.expectRevert(late);
+        v.check(d);
+        d.deployBlock = deployBlock;
+        vm.expectRevert(abi.encodeWithSelector(VerifyDeploy.VerifyFailed.selector, "extra depository allowlisted"));
+        v.check(d);
+    }
 }

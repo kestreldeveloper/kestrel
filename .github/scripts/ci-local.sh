@@ -25,8 +25,13 @@ while [ $# -gt 0 ]; do
 done
 logdir="$root/.ci-local/logs/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$logdir"
-# The commit these logs belong to (and whether the tree had uncommitted changes), so a log ties to a SHA.
-{ git rev-parse HEAD 2>/dev/null || echo "not a git checkout"; git status --porcelain 2>/dev/null | grep -q . && echo "dirty: uncommitted changes in the tree" || echo "clean"; } >"$logdir/HEAD"
+# The commit these logs belong to (and whether the tree had uncommitted changes), so a log ties to a SHA. The pre-push
+# hook runs this in a git-archive copy of the pushed sha and names that sha in KESTREL_CI_SHA.
+if [ -n "${KESTREL_CI_SHA:-}" ]; then
+  { echo "$KESTREL_CI_SHA"; echo "clean: git archive of the pushed commit (pre-push hook)"; } >"$logdir/HEAD"
+else
+  { git rev-parse HEAD 2>/dev/null || echo "not a git checkout"; git status --porcelain 2>/dev/null | grep -q . && echo "dirty: uncommitted changes in the tree" || echo "clean"; } >"$logdir/HEAD"
+fi
 
 need() { # need <binary> <install command>
   command -v "$1" >/dev/null 2>&1 || { echo "ci-local: $1 is not installed. Install it: $2" >&2; return 1; }

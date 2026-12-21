@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
-# pre-push hook: run the local CI (.github/scripts/ci-local.sh, every job of .github/workflows/ci.yml) before any push,
-# and refuse the push on the first failed job (--fail-fast). The private repository's GitHub jobs skip by design, so
-# this hook is what makes CI run on every push.
+# pre-push hook: run the local CI (.github/scripts/ci-local.sh, every job of .github/workflows/ci.yml) on exactly the
+# commit being pushed, and refuse the push on the first failed job (--fail-fast). The private repository's GitHub jobs
+# skip by design, so this hook is what makes CI run on every push.
+#
+# What it tests: each pushed sha is exported with `git archive <sha>` into a fresh temporary directory (never the
+# working tree, so uncommitted edits cannot make a push pass), committed there as a one-commit snapshot so the jobs
+# that read git (hygiene, guard, gitleaks) see exactly the pushed files, and ci-local.sh from that sha runs in it. The
+# logs are copied to .ci-local/logs/<timestamp>-<sha>/ in this clone, and their HEAD file names the pushed sha.
+# A dirty working tree refuses the push: commit or discard the changes first, so what you pushed is what you tested.
 #
 # Install once per clone:  git config core.hooksPath .githooks   (or: bash .github/scripts/setup-hooks.sh)
 # Needs what ci-local.sh needs: Bun, Foundry, Python 3, semgrep, gitleaks, slither, and Postgres (kestrel_test) plus
@@ -12,6 +18,7 @@
 # pushed commit before it is released.
 set -uo pipefail
 root="$(git rev-parse --show-toplevel)"
+zero="0000000000000000000000000000000000000000"
 if [ "${KESTREL_SKIP_PREPUSH:-}" = "1" ]; then
   {
     echo "################################################################################"
@@ -21,15 +28,45 @@ if [ "${KESTREL_SKIP_PREPUSH:-}" = "1" ]; then
   } >&2
   exit 0
 fi
-# git feeds the refs on stdin; nothing to check when the push deletes refs only.
-if ! [ -t 0 ]; then
-  refs="$(cat)"
-  if [ -n "$refs" ] && ! printf '%s\n' "$refs" | awk '$2 != "0000000000000000000000000000000000000000" {f=1} END {exit !f}'; then
-    exit 0
-  fi
+# git feeds "<local ref> <local sha> <remote ref> <remote sha>" lines on stdin; deletions carry the zero sha.
+refs=""
+[ -t 0 ] || refs="$(cat)"
+shas="$(printf '%s\n' "$refs" | awk -v z="$zero" 'NF >= 2 && $2 != z {print $2}' | sort -u)"
+if [ -z "$shas" ]; then
+  [ -n "$refs" ] && exit 0 # the push only deletes refs
+  shas="$(git -C "$root" rev-parse HEAD)" # run by hand with no input: test HEAD
 fi
-echo "pre-push: running .github/scripts/ci-local.sh --fail-fast (KESTREL_SKIP_PREPUSH=1 skips it)" >&2
-if ! bash "$root/.github/scripts/ci-local.sh" --fail-fast </dev/null >&2; then
-  echo "pre-push: local CI failed; the push is refused. Fix it, or skip explicitly with KESTREL_SKIP_PREPUSH=1." >&2
+if [ -n "$(git -C "$root" status --porcelain)" ]; then
+  echo "pre-push: the working tree has uncommitted changes; the push is refused. Commit or discard them first" >&2
+  echo "pre-push: (or skip explicitly with KESTREL_SKIP_PREPUSH=1)." >&2
+  git -C "$root" status --short >&2
   exit 1
 fi
+for sha in $shas; do
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/kestrel-prepush.XXXXXX")" || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  echo "pre-push: testing $sha in a clean copy ($tmp): ci-local.sh --fail-fast (KESTREL_SKIP_PREPUSH=1 skips it)" >&2
+  if ! git -C "$root" archive "$sha" | tar -x -C "$tmp"; then
+    echo "pre-push: git archive $sha failed; the push is refused." >&2
+    exit 1
+  fi
+  # a one-commit snapshot of exactly the pushed files, for the jobs that list files or scan commits with git
+  if ! (cd "$tmp" && git init -q && git add -A \
+    && git -c user.name=prepush -c user.email=prepush@localhost -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+      commit -q -m "snapshot of $sha"); then
+    echo "pre-push: could not snapshot $sha; the push is refused." >&2
+    exit 1
+  fi
+  KESTREL_CI_SHA="$sha" bash "$tmp/.github/scripts/ci-local.sh" --fail-fast </dev/null >&2
+  status=$?
+  mkdir -p "$root/.ci-local/logs"
+  for d in "$tmp"/.ci-local/logs/*; do
+    [ -d "$d" ] && cp -R "$d" "$root/.ci-local/logs/$(basename "$d")-${sha:0:12}"
+  done
+  rm -rf "$tmp"
+  trap - EXIT
+  if [ "$status" -ne 0 ]; then
+    echo "pre-push: local CI failed on $sha; the push is refused. Fix it, or skip explicitly with KESTREL_SKIP_PREPUSH=1." >&2
+    exit 1
+  fi
+done

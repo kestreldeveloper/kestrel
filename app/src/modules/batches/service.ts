@@ -801,9 +801,17 @@ export async function submitBatchPayment(
     .select({ id: orders.id })
     .from(orders)
     .where(and(eq(orders.batchId, b.id), eq(orders.status, 'built')));
-  if (duplicate || waiting.length === 0 || !(await hintBudget(`batch:${b.id}`)))
+  // MON-L3: the member who created the batch has reserved hint slots and its own budget
+  const own = b.createdBy ?? null;
+  if (
+    duplicate ||
+    waiting.length === 0 ||
+    !(await hintBudget(`batch:${b.id}`, source, !!own && own === source))
+  )
     return { batchId: b.id, txHashes: hashes, duplicate, stored: false, orderIds: ids };
-  await addHints({ batchId: b.id }, hashes, { source });
+  const kept = new Set(await addHints({ batchId: b.id }, hashes, { source, own }));
+  if (!hashes.every((h) => kept.has(h)))
+    return { batchId: b.id, txHashes: hashes, duplicate: false, stored: false, orderIds: ids };
   await getDb()
     .update(batches)
     .set({ paySubmittedAt: b.paySubmittedAt ?? new Date(), updatedAt: new Date() })

@@ -57,6 +57,13 @@
       "when": 1797847121847,
       "tag": "0007_lows_claims_and_hints",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797849908743,
+      "tag": "0008_mon_l3_client_source",
+      "breakpoints": true
     }
   ]
 }

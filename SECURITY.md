@@ -12,7 +12,11 @@ takes the API's first answer on which Relay order that id names. That trust is d
 "Decode before sign" below. A re-score of the same reviews on `fe39822` raised Lows that are fixed in the tree after
 it, each with a test that failed before the fix: ACC-02, ACC-03, MON-04, MON-L1, MON-L2, MON-L3, LIM-03, LIM-04,
 SDK-05, and repository review findings L-6 (token-CA bot) and L-7 (deploy check); the Info item on the batch
-approval re-count is fixed the same way.
+approval re-count is fixed the same way. A final re-score on `e8a18f5` found the first MON-L3 fix incomplete (junk
+from many sources, and the per-order post budget, could still keep the buyer's hint out) and one new Low, SDK-06 (the
+TypeScript `cardMicros` pin refused a bigint, so the SDK README's own call refused every order); the repository
+re-score of the same commit found the L-7 fix incomplete (a deployment record whose block points after the deploy).
+All three are fixed in the tree after it, each with a test that failed on `e8a18f5`.
 Nothing here is a third-party guarantee.
 
 ## Contracts
@@ -76,8 +80,12 @@ them. The deploy script pins the Relay depository on 4663 by address and runtime
 accepted, the record may say PENDING; that passes only while each contract's current owner is the `deployer` the
 record names, never any other interim owner. The check also replays every `DepositoryUpdated` log from the record's
 block (in `KESTREL_LOG_CHUNK` blocks, default 10000) and fails on a log of the wrong shape, an allowlist that differs
-from the replay, or a depository allowlisted beyond the one the record pins. Regression:
-`contracts/test/poc/L7VerifyDeployRegression.t.sol`. Every external function of `KestrelCheckout`, `ReceiptAnchor`
+from the replay, or a depository allowlisted beyond the one the record pins. The record's block must reach back to
+creation (L-7 residual): the first `OwnershipTransferred` log of each contract in the replayed range must be its
+constructor's (previous owner zero), and the checkout's first `DepositoryUpdated` log must come from that same
+creation transaction, so a record pointing at a later re-emit of the pinned depository fails. The replay is only as
+complete as the logs the RPC returns. Regressions: `contracts/test/poc/L7VerifyDeployRegression.t.sol` (including the
+late-record-block case) and `contracts/test/VerifyDeploy.t.sol`. Every external function of `KestrelCheckout`, `ReceiptAnchor`
 and `IRelayDepository` carries NatSpec.
 
 ### ReceiptAnchor
@@ -138,7 +146,8 @@ and the app tests replay it through both ports).
   leaves the configured host (repo audit L-4).
 - **The fee is capped client side** (audit SDK-05). The SDKs pin Kestrel's fee rate (150 bps, `KESTREL_FEE_BPS` /
   `max_fee_bps`): the fee line in the decoded calls must not pass that rate of the card amount. When the integrator
-  passes the card amount it expects (`cardMicros` / `card_micros`), the order's card amount must equal it exactly; an
+  passes the card amount it expects (`cardMicros`, a bigint or a canonical decimal string, audit SDK-06 /
+  `card_micros`, an int or a canonical decimal string), the order's card amount must equal it exactly; an
   ETH fee is checked against the deposit with 1% slack for the ETH price. Values the integrator does not pin (the card
   amount when not given) still come from the API.
 
@@ -232,12 +241,21 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   lands. Reconciliation flags any `deposit:` or `fee:` ledger posting without a claim, and any claim without a posting.
 - **Reported hashes are hints, not proof.** `POST /v1/checkout/{id}/submitted` and the batch `submitted` route accept
   any well-formed hash with 202. Hints are kept per source (audit MON-L3: the poster's hashed network on the public
-  route, the reporting member on the batch route): at most `PAYMENT_HINTS_MAX` per source per order or batch (that
-  source's oldest unproven dropped first), at most 8 times that in all (taken from the source holding the most), and
-  the worker reads them round-robin across sources, so junk from one source never pushes out or hides the buyer's own
-  hint. Posts past `PAYMENT_HINTS_PER_MIN` are accepted but not stored. A hash already reported for
-  another order is accepted too: hints never decide who a transaction pays, and a stranger's post can neither block nor
-  replace the buyer's. Hints never mined within `PAYMENT_HINT_DEAD_SEC` stop holding the order.
+  route, the reporting member on the batch route). The buyer's own source is the network that asked for the quote
+  (stored on the order as `client_source`) or the member who created the batch. That source has `PAYMENT_HINTS_MAX`
+  reserved slots that only its own posts can replace, its own budget of `PAYMENT_HINTS_PER_MIN` posts a minute that
+  no other source counts against, and the worker reads its hints first. Every other source keeps at most
+  `PAYMENT_HINTS_MAX` (its own oldest unproven hint dropped first) with its own per-minute budget; together the other
+  sources keep at most 8 times `PAYMENT_HINTS_MAX` (the one holding the most gives way, on a tie the one whose newest
+  hint is oldest, the poster's own source last) and share a ceiling of 8 times `PAYMENT_HINTS_PER_MIN` posts a
+  minute, which never applies to the buyer's source; the worker reads them round-robin. So a poster on any other
+  network can neither push out nor block the hints of the network that asked for the quote. A report from a different
+  network than the quote's (the buyer changed networks, or an integrator quoted from its own server) counts as another
+  source: it keeps its own slots and budget, but enough other sources can push it out, and the order then waits for
+  the worker's own search or the owner's attach. The answer's `stored` is true only when every reported hash is kept
+  when the call returns; posts past a budget are accepted with `stored: false`. Hints proven to come from the payer
+  are never dropped. A hash already reported for another order is accepted too: hints never decide who a transaction
+  pays. Hints never mined within `PAYMENT_HINT_DEAD_SEC` stop holding the order.
 - **The worker searches on its own.** It reads hints first; when they do not match and the order is older than
   `PAYMENT_SCAN_GRACE_SEC`, it searches `eth_getLogs` over the last `PAYMENT_SCAN_BLOCKS` blocks for the order's
   deposit id from the payer (and, for USDG, the fee transfer). The audit row records whether hints or the search found

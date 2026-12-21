@@ -216,10 +216,11 @@ type Found = {
 async function findPayment(
   target: Target,
   x: PaymentExpect,
-  o: { createdAt: Date; legacy: (string | null)[]; blocks?: number },
+  o: { createdAt: Date; legacy: (string | null)[]; blocks?: number; own?: string | null },
 ): Promise<Found> {
   const reader = orderDeps.receipts();
-  const hints = await liveHints(target);
+  // MON-L3: the buyer's own source (who asked for the order or batch) is read first
+  const hints = await liveHints(target, undefined, o.own);
   const hashes = [...new Set([...hints.map((h) => h.txHash), ...o.legacy.filter((h): h is string => !!h)])]
     .map((h) => h.toLowerCase())
     .slice(0, 10);
@@ -462,7 +463,12 @@ async function noPayment(order: OrderRow, found: Found, final: FinalSearch | nul
 async function stepBuiltBatch(order: OrderRow, op: BuiltOpRow): Promise<OrderRow | null> {
   const batchId = order.batchId as string;
   const [batch] = await getDb()
-    .select({ payTxHash: batches.payTxHash, payFeeTxHash: batches.payFeeTxHash, payFee: batches.payFee })
+    .select({
+      payTxHash: batches.payTxHash,
+      payFeeTxHash: batches.payFeeTxHash,
+      payFee: batches.payFee,
+      createdBy: batches.createdBy,
+    })
     .from(batches)
     .where(eq(batches.id, batchId));
   if (!batch) return null;
@@ -498,7 +504,11 @@ async function stepBuiltBatch(order: OrderRow, op: BuiltOpRow): Promise<OrderRow
     fee: { amount: fee, to: op.feeRecipient },
     allowedDepositories: orderSettings.allowedDepositories(),
   };
-  const where = { createdAt: order.createdAt, legacy: [batch.payTxHash, batch.payFeeTxHash] };
+  const where = {
+    createdAt: order.createdAt,
+    legacy: [batch.payTxHash, batch.payFeeTxHash],
+    own: batch.createdBy,
+  };
   const found = await findPayment({ batchId }, x, where);
   if (found.match?.ok) return land(order, op, found.match, found, batchId);
   return noPayment(order, found, {
@@ -527,7 +537,7 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
     contract: rebuilt ? { checkout, orderHash: rebuilt.orderHash } : null,
     allowedDepositories: orderSettings.allowedDepositories(),
   };
-  const where = { createdAt: order.createdAt, legacy: [op.txHash, op.feeTxHash] };
+  const where = { createdAt: order.createdAt, legacy: [op.txHash, op.feeTxHash], own: order.clientSource };
   const found = await findPayment({ orderId: order.id }, x, where);
   if (found.match?.ok) return land(order, op, found.match, found, null);
   if (found.match && !found.match.ok && found.match.reason !== 'no_deposit_event')

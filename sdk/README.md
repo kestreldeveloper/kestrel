@@ -29,7 +29,8 @@ What the check refuses:
 - a fee above `KESTREL_FEE_BPS` (150 bps, the published rate; pass `maxFeeBps` to choose another). Without
   `cardMicros` the rate is applied to the deposit (worth at least the card, with 1% slack for the ETH price); with
   `cardMicros` on a USDG order the fee must be at most exactly ceil(card x bps / 10000), and the order's card amount
-  must be the one you pass. With `asset`, an order in the other asset is refused. The Python SDK takes the same pins
+  must be the one you pass (`cardMicros` is a bigint, as above, or a canonical decimal string such as `'50000000'`;
+  a negative or malformed value is refused). With `asset`, an order in the other asset is refused. The Python SDK takes the same pins
   as keyword arguments: `verify_order(order, buyer, fee_safe, deposit_id, card_micros=..., asset=..., max_fee_bps=...)`.
 
 What the check cannot see:

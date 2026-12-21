@@ -61,11 +61,14 @@ git config core.hooksPath .githooks    # or: bash .github/scripts/setup-hooks.sh
 ```
 - `pre-commit`: the public guard (`.githooks/public-guard.sh`).
 - `commit-msg`: refuses a message that names an AI tool or carries a co-author trailer.
-- `pre-push`: runs `.github/scripts/ci-local.sh --fail-fast` and refuses the push on the first failed job. It needs
-  everything the local CI needs (Bun, Foundry, Python, semgrep, gitleaks, slither, Postgres `kestrel_test` and Redis
-  on localhost). The private repository's GitHub jobs skip by design, so this hook is the CI on every push. The only
-  supported skip is explicit and printed: `KESTREL_SKIP_PREPUSH=1 git push`; a skipped commit still needs a green
-  `ci-local.sh` run before any release.
+- `pre-push`: tests exactly the commit being pushed, not the working tree. It refuses the push when the working tree
+  has uncommitted changes, exports each pushed sha with `git archive` into a fresh temporary directory, runs that
+  commit's `.github/scripts/ci-local.sh --fail-fast` there, and refuses the push on the first failed job. The logs are
+  copied to `.ci-local/logs/<timestamp>-<sha>/`, and their `HEAD` file names the pushed sha. It needs everything the
+  local CI needs (Bun, Foundry, Python, semgrep, gitleaks, slither, Postgres `kestrel_test` and Redis on localhost).
+  The private repository's GitHub jobs skip by design, so this hook is the CI on every push. The only supported skip
+  is explicit and printed: `KESTREL_SKIP_PREPUSH=1 git push`; a skipped commit still needs a green `ci-local.sh` run
+  before any release. (`git push --no-verify` bypasses every hook; do not use it.)
 
 ## Deploy
 From a fresh clone, in this order. Nothing here holds a secret: keys stay in an encrypted keystore or a hardware
@@ -98,8 +101,12 @@ Broadcast only with the owner's go.
    VerifyDeploy and this README read.
 4. **Verify (`contracts/script/VerifyDeploy.s.sol`, read-only, never `--broadcast`).** Checks the live chain against
    the record: code and codehash, every immutable, the owner and pending owner of both contracts (it fails on any
-   owner other than the recorded Safe), the depository allowlist (it fails on any depository beyond the recorded one),
-   unpaused, the anchorer and the anchor start hour.
+   owner other than the recorded Safe, except a pending hand-over from the `deployer` the record names), unpaused, the
+   anchorer and the anchor start hour. The depository allowlist is a mapping, so it is rebuilt from the checkout's
+   `DepositoryUpdated` logs read from the record's `block` through the RPC: it fails when that replay finds a depository
+   beyond the recorded one, disagrees with live state, or does not start at or before both contracts' creation (the
+   constructors' ownership logs and the checkout's first allowlist entry must be inside it). It is only as complete as
+   the logs the RPC returns, and it does not check what the recorded depository itself does.
    ```bash
    forge script script/VerifyDeploy.s.sol --rpc-url robinhood
    ```

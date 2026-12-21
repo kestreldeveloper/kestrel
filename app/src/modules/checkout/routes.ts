@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
-import { catalogLimit, clientIpFrom, hashIp, ipBucket } from '../../lib/ratelimit';
+import { catalogLimit, clientIpFrom, hintSource } from '../../lib/ratelimit';
 import { rawJsonBody } from '../auth/http';
 import { reserveTopup } from '../fraud';
 import { countryOf, peerOf } from '../fraud/geofence';
@@ -184,12 +184,12 @@ export function checkoutRoutes(app: Hono<Env>): void {
     c.header('cache-control', 'no-store');
     const parsed = SubmittedBody.safeParse(await rawJsonBody(c));
     if (!parsed.success) throw new AppError('VALIDATION', 'Send the transaction hash (or both, for ETH).');
-    // MON-L3: hints are kept per source (the poster's network, hashed as for rate limits)
-    const ip = clientIpFrom(c, peerOf(c));
+    // MON-L3: hints are kept per source (the poster's network, hashed as for rate limits); the network that asked
+    // for the quote has reserved hint slots and its own budget
     return c.json(
       await onSubmitted(c.req.param('id'), parsed.data.txHashes, {
         userOpHash: parsed.data.userOpHash,
-        source: ip ? hashIp(ipBucket(ip)) : '',
+        source: hintSource(clientIpFrom(c, peerOf(c))),
       }),
       202,
     );

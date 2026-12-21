@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { and, asc, eq, inArray, ne, or, sql } from 'drizzle-orm';
 import { config } from '../../config';
 import { type DbOrTx, getDb } from '../../db/client';
@@ -22,8 +23,15 @@ const where = (t: Target) =>
 export const hintSettings = {
   /** Hints kept per source (MON-L3: per poster, not per order). */
   max: () => config.PAYMENT_HINTS_MAX,
-  /** Hints kept per order or batch across all sources (the largest, then newest, source gives way first). */
+  /**
+   * Hints kept per order or batch across the sources other than its own buyer's (the largest, then the stalest,
+   * source gives way first). The buyer's own source is not counted here: its `max` slots are reserved.
+   */
   total: () => config.PAYMENT_HINTS_MAX * 8,
+  /** Hint posts per minute per order or batch and per source. */
+  perSourcePerMin: () => config.PAYMENT_HINTS_PER_MIN,
+  /** Hint posts per minute per order or batch from all sources but the buyer's own, together. */
+  othersPerMin: () => config.PAYMENT_HINTS_PER_MIN * 8,
   deadSec: () => config.PAYMENT_HINT_DEAD_SEC,
   /** The clock hints are stamped with; the worker points it at its own clock so ages agree. */
   now: () => Date.now(),
@@ -37,17 +45,23 @@ const dropOrder = (rows: HintRow[], n: number) =>
     .sort((a, b) => rank(a) - rank(b) || Number(a.id - b.id))
     .slice(0, Math.max(n, 0));
 
+/** The order's or batch's own buyer source (MON-L3): who asked for it. Empty or missing means none is known. */
+const isOwn = (source: string, own: string | null | undefined) => !!own && source === own;
+
 /**
  * Stores transaction hashes as hints for an order or a batch, under the poster's source. A hash this source already
  * stored is left as it is. Audit MON-L3: the window is per source. Past `max` for this source, its own oldest hint
  * that is not proven ours is dropped (dead ones first), so one source's junk never pushes out another source's
- * hint (an ETH fee that is not mined yet has only its hint). Past `total` for the order, the source holding the most
- * hints (the newest such source on a tie) gives way. Returns the hashes now stored.
+ * hint (an ETH fee that is not mined yet has only its hint). `own` is the source that asked for the order or batch
+ * (the quote's client network; the batch's creator): its `max` slots are reserved and only its own posts can replace
+ * them. Past `total` for the other sources together, the one holding the most hints gives way (on a tie, the one
+ * whose newest hint is oldest), and the poster's own source only when no other can. Returns the hashes of this source that
+ * are stored once the call returns: the caller reports `stored` only for those.
  */
 export async function addHints(
   t: Target,
   hashes: string[],
-  opts: { userOpHash?: string; source?: string } = {},
+  opts: { userOpHash?: string; source?: string; own?: string | null } = {},
   db: DbOrTx = getDb(),
 ): Promise<string[]> {
   const clean = [...new Set(hashes.map((h) => h.toLowerCase()))];
@@ -69,14 +83,18 @@ export async function addHints(
     let rows = await tx.select().from(paymentHints).where(where(t)).orderBy(asc(paymentHints.id));
     const mine = rows.filter((r) => r.source === source);
     const drop = new Set(dropOrder(mine, mine.length - hintSettings.max()).map((r) => r.id));
-    rows = rows.filter((r) => !drop.has(r.id));
+    // the buyer's own source holds reserved slots: other sources' overflow never counts or evicts them
+    rows = rows.filter((r) => !drop.has(r.id) && !isOwn(r.source, opts.own));
     while (rows.length > hintSettings.total()) {
       const by = new Map<string, HintRow[]>();
       for (const r of rows) by.set(r.source, [...(by.get(r.source) ?? []), r]);
-      const first = (g: HintRow[]) => Number((g[0] as HintRow).id);
-      const [, biggest] = [...by.entries()]
-        .filter(([, g]) => dropOrder(g, 1).length > 0)
-        .sort(([, a], [, b]) => b.length - a.length || first(b) - first(a))[0] ?? [null, null];
+      const newest = (g: HintRow[]) => Number((g[g.length - 1] as HintRow).id);
+      const open = [...by.entries()].filter(([, g]) => dropOrder(g, 1).length > 0);
+      // the poster's own new hints give way last: the answer reports what this post keeps
+      const others = open.filter(([s]) => s !== source);
+      const [, biggest] = (others.length ? others : open).sort(
+        ([, a], [, b]) => b.length - a.length || newest(a) - newest(b),
+      )[0] ?? [null, null];
       const gone = biggest ? dropOrder(biggest, 1)[0] : undefined;
       if (!gone) break;
       drop.add(gone.id);
@@ -93,10 +111,10 @@ export async function addHints(
 
 /**
  * Hints the worker should read (dead ones are skipped). MON-L3: fair across sources, so one source's junk cannot
- * crowd the read window either: each source's newest hint first, sources in the order they first reported, then
- * each source's next newest, and so on.
+ * crowd the read window either: the buyer's own source (`own`) first, then each other source's newest hint, sources
+ * in the order they first reported, then each source's next newest, and so on.
  */
-export async function liveHints(t: Target, db: DbOrTx = getDb()): Promise<HintRow[]> {
+export async function liveHints(t: Target, db: DbOrTx = getDb(), own?: string | null): Promise<HintRow[]> {
   const rows = await db
     .select()
     .from(paymentHints)
@@ -111,10 +129,16 @@ export async function liveHints(t: Target, db: DbOrTx = getDb()): Promise<HintRo
   const by = new Map<string, HintRow[]>();
   for (const r of [...rows].reverse()) by.set(r.source, [...(by.get(r.source) ?? []), r]);
   const groups = [...by.entries()]
-    .sort(([a], [b]) => Number((order.get(a) ?? 0n) - (order.get(b) ?? 0n)))
-    .map(([, g]) => g);
+    .sort(
+      ([a], [b]) =>
+        Number(isOwn(b, own)) - Number(isOwn(a, own)) || Number((order.get(a) ?? 0n) - (order.get(b) ?? 0n)),
+    )
+    .map(([s, g]) => ({ own: isOwn(s, own), g }));
   const out: HintRow[] = [];
-  for (let i = 0; out.length < rows.length; i++) for (const g of groups) if (g[i]) out.push(g[i] as HintRow);
+  // the buyer's own hints all come first; the rest round robin
+  for (const { own: o, g } of groups) if (o) out.push(...g);
+  const rest = groups.filter((x) => !x.own).map((x) => x.g);
+  for (let i = 0; out.length < rows.length; i++) for (const g of rest) if (g[i]) out.push(g[i] as HintRow);
   return out;
 }
 
@@ -262,16 +286,26 @@ export async function claimCounts(orderIds: string[], db: DbOrTx = getDb()) {
 }
 
 /**
- * Per order or batch hint posts per minute (Redis counter). Past the budget the caller still answers 202 but stores
- * nothing; a Redis failure allows the post (hints decide nothing, the cap above still bounds them).
+ * Hint post budget (Redis counters, per minute). MON-L3: every source has its own budget per order or batch, so junk
+ * from other sources never uses up the buyer's; the sources other than the buyer's own (`isOwnSource`) also share one
+ * ceiling per order, which bounds the work strangers can cause. The buyer's own source is held only to its own
+ * budget. Past a budget the caller still answers 202 but stores nothing (`stored: false`); a Redis failure allows
+ * the post (hints decide nothing, the caps in addHints still bound them).
  */
-export async function hintBudget(key: string): Promise<boolean> {
+export async function hintBudget(key: string, source = '', isOwnSource = false): Promise<boolean> {
   try {
-    const k = `kestrel:hints:${key}:${Math.floor(hintSettings.now() / 60_000)}`;
+    const minute = Math.floor(hintSettings.now() / 60_000);
     const redis = getRedis();
-    const n = await redis.incr(k);
-    if (n === 1) await redis.expire(k, 120);
-    return n <= config.PAYMENT_HINTS_PER_MIN;
+    const hit = async (k: string) => {
+      const n = await redis.incr(k);
+      if (n === 1) await redis.expire(k, 120);
+      return n;
+    };
+    const src = createHash('sha256').update(source).digest('hex').slice(0, 32);
+    if ((await hit(`kestrel:hints:${key}:src:${src}:${minute}`)) > hintSettings.perSourcePerMin())
+      return false;
+    if (isOwnSource) return true;
+    return (await hit(`kestrel:hints:${key}:others:${minute}`)) <= hintSettings.othersPerMin();
   } catch {
     return true;
   }

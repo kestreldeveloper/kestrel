@@ -576,7 +576,8 @@ function batchPaths() {
         }),
         responses: {
           '202': ok(
-            'Accepted as a hint (`stored` false: not waiting for a payment, or over the per-minute budget)',
+            'Accepted as a hint (`stored` true only when every hash is kept; false: not waiting for a payment, over the ' +
+              'per-minute budget, or not kept)',
           ),
           '400': error,
           '404': error,
@@ -868,7 +869,9 @@ export function openApiDocument() {
           responses: {
             '202': {
               description:
-                'Accepted; `stored` is false when nothing was kept (the order is not waiting, or over the budget)',
+                'Accepted; `stored` is true only when every reported hash is kept (false: the order is not waiting, ' +
+                'over the budget, or not kept). The network that asked for the quote has its own budget and reserved ' +
+                'hint slots (MON-L3).',
             },
             '404': { description: 'No such order' },
             '409': { description: 'The order is one row of a bulk batch (report on the batch)' },

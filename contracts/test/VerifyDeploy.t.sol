@@ -215,23 +215,54 @@ contract VerifyDeployTest is Permit2Signer {
     }
 
     function test_check_allowlistLogsIncomplete() public {
-        // Logs read from after the deploy block miss the constructor's entry: refused, never a silent pass.
+        // A record block after the deploy misses the constructor's logs: refused, never a silent pass (L-7 residual:
+        // the creation itself must be inside the replayed range).
         VerifyDeploy.Deployment memory d = _d();
         vm.roll(block.number + 5);
         d.deployBlock = block.number;
-        _expectFail(d, "depository log missing");
+        _expectFail(d, "checkout creation not in the replayed range (record block after deploy)");
         // Replay that disagrees with live state (a log the chain does not back) is refused.
         LogFedVerifyDeploy v2 = new LogFedVerifyDeploy();
         vm.recordLogs();
+        KestrelCheckout k3 = new KestrelCheckout(ownerSafe, k.PERMIT2(), k.USDG(), feeSafe, address(depo));
+        ReceiptAnchor a3 = new ReceiptAnchor(ownerSafe, job);
         vm.prank(ownerSafe);
-        k.setDepository(address(depo), false);
+        k3.setDepository(address(depo), false);
         vm.prank(ownerSafe);
-        k.setDepository(address(depo), true);
-        Vm.Log[] memory logs = new Vm.Log[](1);
-        logs[0] = vm.getRecordedLogs()[0]; // keep only the "removed" log
+        k3.setDepository(address(depo), true);
+        Vm.Log[] memory all = vm.getRecordedLogs();
+        Vm.Log[] memory logs = new Vm.Log[](all.length - 1);
+        for (uint256 i; i < logs.length; ++i) {
+            logs[i] = all[i]; // drop the last log: the re-add
+        }
         v2.feed(logs);
+        VerifyDeploy.Deployment memory d3 = _d();
+        d3.checkout = address(k3);
+        d3.anchor = address(a3);
         vm.expectRevert(abi.encodeWithSelector(VerifyDeploy.VerifyFailed.selector, "depository log mismatch"));
-        v2.check(d);
+        v2.check(d3);
+    }
+
+    function test_check_depositoryMustBeSetAtCreation() public {
+        // A checkout created with no depository, the recorded one added later: the first allowlist log is not the
+        // constructor's, so a later re-emit cannot stand in for the creation entry.
+        LogFedVerifyDeploy v2 = new LogFedVerifyDeploy();
+        vm.recordLogs();
+        KestrelCheckout k3 = new KestrelCheckout(ownerSafe, k.PERMIT2(), k.USDG(), feeSafe, address(0));
+        ReceiptAnchor a3 = new ReceiptAnchor(ownerSafe, job);
+        v2.feed(vm.getRecordedLogs());
+        // a later transaction (the log-fed double tells transactions apart by block only)
+        vm.roll(block.number + 1);
+        vm.recordLogs();
+        vm.prank(ownerSafe);
+        k3.setDepository(address(depo), true);
+        v2.feed(vm.getRecordedLogs());
+        VerifyDeploy.Deployment memory d3 = _d();
+        d3.checkout = address(k3);
+        d3.anchor = address(a3);
+        d3.deployBlock = block.number - 1;
+        vm.expectRevert(abi.encodeWithSelector(VerifyDeploy.VerifyFailed.selector, "depository not set at creation"));
+        v2.check(d3);
     }
 
     function test_check_rerunsDeployRules() public {

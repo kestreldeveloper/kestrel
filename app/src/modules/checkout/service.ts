@@ -2,6 +2,7 @@ import { decodeFunctionData, encodeFunctionData, erc20Abi, type Hex, keccak256, 
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
+import { hintSource } from '../../lib/ratelimit';
 import { getRedis } from '../../lib/redis';
 import {
   type Call,
@@ -72,6 +73,11 @@ export type CheckoutOrder = {
    * atomic batching. The buyer signs `permitTypedData`, fills v, r, s into `call` and sends that one transaction.
    */
   contract?: CheckoutContract;
+  /**
+   * Audit MON-L3: the hint source of the network that asked for the quote (never returned to clients). Its payment
+   * hints get reserved slots and their own budget on POST .../submitted.
+   */
+  clientSource?: string;
   createdAt: number;
 };
 
@@ -288,6 +294,7 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       batchHash: batchHash(calls),
       calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value.toString() })),
       ...(contract ? { contract } : {}),
+      ...(req.ip ? { clientSource: hintSource(req.ip) } : {}),
       createdAt: now,
     };
     // counted before it is stored: a reservation that expired is refused here, never committed past a limit; the

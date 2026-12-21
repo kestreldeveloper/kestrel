@@ -18,7 +18,7 @@ contract LogFedVerifyDeploy is VerifyDeploy {
         }
     }
 
-    function _depositoryLogs(address checkout, uint256 fromBlock, uint256 toBlock)
+    function _eventLogs(address emitter, bytes32 topic0, uint256 fromBlock, uint256 toBlock)
         internal
         view
         override
@@ -26,12 +26,12 @@ contract LogFedVerifyDeploy is VerifyDeploy {
     {
         uint256 n;
         for (uint256 i; i < fed.length; ++i) {
-            if (_match(i, checkout, fromBlock, toBlock)) ++n;
+            if (_match(i, emitter, topic0, fromBlock, toBlock)) ++n;
         }
         out = new Vm.EthGetLogs[](n);
         n = 0;
         for (uint256 i; i < fed.length; ++i) {
-            if (!_match(i, checkout, fromBlock, toBlock)) continue;
+            if (!_match(i, emitter, topic0, fromBlock, toBlock)) continue;
             Vm.EthGetLogs memory l;
             l.emitter = fed[i].emitter;
             l.topics = fed[i].topics;
@@ -42,9 +42,13 @@ contract LogFedVerifyDeploy is VerifyDeploy {
         }
     }
 
-    function _match(uint256 i, address checkout, uint256 fromBlock, uint256 toBlock) internal view returns (bool) {
+    function _match(uint256 i, address emitter, bytes32 topic0, uint256 fromBlock, uint256 toBlock)
+        internal
+        view
+        returns (bool)
+    {
         Vm.Log storage l = fed[i];
-        return l.emitter == checkout && fedBlock[i] >= fromBlock && fedBlock[i] <= toBlock && l.topics.length > 0
-            && l.topics[0] == keccak256("DepositoryUpdated(address,bool)");
+        return l.emitter == emitter && fedBlock[i] >= fromBlock && fedBlock[i] <= toBlock && l.topics.length > 0
+            && l.topics[0] == topic0;
     }
 }

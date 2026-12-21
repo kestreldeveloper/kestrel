@@ -9,6 +9,7 @@ import {
   DecodeRefused,
   decodeCheckoutBatch,
   decodeTopupBatch,
+  MAX_UINT256,
   topupSource,
   type WireContract,
 } from './decode';
@@ -203,7 +204,10 @@ export type VerifyExpect = {
   depositId?: string;
   /** The highest Kestrel fee rate you accept, in bps (default KESTREL_FEE_BPS). Whole number, 0 to 1000. */
   maxFeeBps?: number;
-  /** The card amount you asked for, in USD micros: the fee must be at most maxFeeBps of exactly this (USDG). */
+  /**
+   * The card amount you asked for, in USD micros: the fee must be at most maxFeeBps of exactly this (USDG). A bigint
+   * (0 to 2^256 - 1) or a canonical decimal string; a negative, padded, hex or fractional value is refused.
+   */
   cardMicros?: bigint | string;
   /** The asset you asked to pay with: the order's unit must be this one. */
   asset?: 'USDG' | 'ETH';
@@ -211,6 +215,18 @@ export type VerifyExpect = {
 
 const expectOf = (e: string | VerifyExpect | undefined): VerifyExpect =>
   typeof e === 'string' ? { depositId: e } : (e ?? {});
+
+/**
+ * SDK-06: an amount the caller pins, as a bigint (the README's `50_000_000n`) or a canonical decimal string. A bigint
+ * must be in [0, 2^256); a string goes through the same strict parse as the wire. Anything else is refused.
+ */
+function pinnedAmount(x: unknown, what: string): bigint {
+  if (typeof x === 'bigint') {
+    if (x < 0n || x > MAX_UINT256) throw new DecodeRefused(`${what} does not parse`);
+    return x;
+  }
+  return amountFromWire(x, what);
+}
 
 /**
  * SDK-05: the fee in the decoded calls must be at most the pinned rate. Without the card amount, the bound is taken
@@ -234,7 +250,7 @@ function checkFee(
   const b = BigInt(bps);
   if (fee * 1_000_000n > deposited * b * 101n + 1_000_000n) throw new DecodeRefused('fee above the Kestrel fee rate');
   if (e.cardMicros !== undefined) {
-    const card = amountFromWire(e.cardMicros, 'the card amount');
+    const card = pinnedAmount(e.cardMicros, 'the card amount');
     if (amountFromWire(order.fees?.cardMicros, 'the card amount shown') !== card)
       throw new DecodeRefused('card amount differs from the one asked for');
     if (asset === 'USDG' && fee > (card * b + 9_999n) / 10_000n) throw new DecodeRefused('fee above the Kestrel fee rate');
@@ -247,7 +263,8 @@ function checkFee(
  * buyer, every deposit paying the Relay order `order.depositId` (and the expected deposit id, when given), no more than
  * the amount shown, and a fee no higher than KESTREL_FEE_BPS (or `maxFeeBps`) of the order (SDK-05). The fourth
  * argument is the deposit id you hold, or a VerifyExpect; pass `cardMicros` (the amount you asked for) so the fee is
- * checked against the card itself, and `asset` so the unit is yours too. Values must be canonical decimal strings.
+ * checked against the card itself, and `asset` so the unit is yours too. Values in the response must be canonical
+ * decimal strings; `cardMicros` may be a bigint or a canonical decimal string (SDK-06).
  * Throws DecodeRefused otherwise. Returns the lines to show.
  */
 export function verifyOrder(order: Order, buyer: string, feeSafe: string, expect?: string | VerifyExpect) {

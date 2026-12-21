@@ -182,6 +182,12 @@ export function hashIp(ip: string): string {
 
 export const ipKey = (c: Context<Env>): string => hashIp(ipBucket(clientIp(c)));
 
+/**
+ * Audit MON-L3: the payment hint source of a client network (its hashed bucket, as for limits); '' when unknown. The
+ * quote stores it on the order and POST .../submitted tags hints with it, so the two compare equal.
+ */
+export const hintSource = (ip: string | null | undefined): string => (ip ? hashIp(ipBucket(ip)) : '');
+
 /** One limit check with points chosen per request (an API key's own limit). Throws RATE_LIMITED past `points`. */
 export async function enforceLimit(
   c: Pick<Context, 'header'>,

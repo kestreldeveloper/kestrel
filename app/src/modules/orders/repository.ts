@@ -148,6 +148,7 @@ export async function recordBuiltOrder(order: CheckoutOrder, db: DbOrTx = getDb(
           invoiceExpiresAt: new Date(order.invoiceExpiresAt),
           lockedUntil: new Date(order.lockedUntil),
           recipientEmailHash: order.recipientEmailHash,
+          clientSource: order.clientSource || null,
           createdAt: new Date(order.createdAt),
         })
         .onConflictDoNothing({ target: orders.id })
@@ -398,7 +399,9 @@ export async function transition(
  * only (security review r1b-money-02): bounded per order, rate limited, never exclusive. The worker reads them first
  * and searches the chain for the order's deposit id itself, so a wrong or junk hash posted by anyone cannot hold the
  * order, block a later hash, or change what the order is credited with. One or two hashes per post (a batch, or the
- * deposit and the fee sent one by one); `stored` is false when nothing was kept (not waiting, or over the budget).
+ * deposit and the fee sent one by one); `stored` is true only when every reported hash is kept (false when not
+ * waiting, over the budget, or dropped by the caps). Audit MON-L3: the network that asked for the quote (the order's
+ * client source) has its own budget and reserved slots, so other sources can neither use up its budget nor evict it.
  */
 export async function submitTx(
   orderId: string,
@@ -425,15 +428,24 @@ export async function submitTx(
       'This card is one row of a bulk batch. Report the payment on the batch, not on the card.',
     );
   // MON-L3: a duplicate is a hash this same source already reported (another source's copy can be pushed out)
+  const source = opts.source ?? '';
   const before = new Set(
-    (await liveHints({ orderId }, db)).filter((h) => h.source === (opts.source ?? '')).map((h) => h.txHash),
+    (await liveHints({ orderId }, db)).filter((h) => h.source === source).map((h) => h.txHash),
   );
   const duplicate = hashes.every((h) => before.has(h));
-  if (duplicate || order.status !== 'built' || !(await hintBudget(`order:${orderId}`)))
+  // the network that asked for the quote has reserved hint slots and its own budget: no other source can block it
+  const own = order.clientSource || null;
+  if (
+    duplicate ||
+    order.status !== 'built' ||
+    !(await hintBudget(`order:${orderId}`, source, !!own && own === source))
+  )
     return { orderId, txHashes: hashes, duplicate, stored: false };
-  await addHints({ orderId }, hashes, opts, db);
-  await audit(db, { orderId, actor: 'api', action: 'submitted', detail: { txHashes: hashes } });
-  return { orderId, txHashes: hashes, duplicate: false, stored: true };
+  const kept = new Set(await addHints({ orderId }, hashes, { ...opts, own }, db));
+  // `stored` only when every reported hash is kept (never for one dropped on the way in)
+  const stored = hashes.every((h) => kept.has(h));
+  await audit(db, { orderId, actor: 'api', action: 'submitted', detail: { txHashes: hashes, stored } });
+  return { orderId, txHashes: hashes, duplicate: false, stored };
 }
 
 export async function setTxState(

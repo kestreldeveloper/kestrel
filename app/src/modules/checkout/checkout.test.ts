@@ -1,18 +1,21 @@
 // biome-ignore-all lint/style/noNonNullAssertion: the fixture's step and item indexes are fixed
 // biome-ignore-all lint/suspicious/noExplicitAny: tests tamper with the raw Relay order on purpose
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { encodeFunctionData, erc20Abi, type Hex } from 'viem';
 import fixture from '../../../test/fixtures/relay-quote-usdg-bsc';
 import { createApp } from '../../app';
 import { config } from '../../config';
 import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
+import { orders } from '../../db/schema';
+import { hintSource } from '../../lib/ratelimit';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
 import { BSC_CHAIN_ID, BSC_USDT } from '../provider/mock';
 import { quoteInvoicePay, type RelayQuote, RelayQuoteResponse, relayDeps } from '../relay/client';
 import { assertQuoteIsSafe, depositoryAbi, type QuoteExpect, QuoteRefused } from './guard';
+import { view } from './routes';
 import { checkoutSettings, createCheckout, getCheckout, kestrelFee } from './service';
 
 const USDG = config.USDG_ADDRESS.toLowerCase();
@@ -274,6 +277,12 @@ describe('checkout service and routes (mock provider, stubbed Relay)', () => {
       BigInt(o.totalMicros),
     );
     expect(d.totalOut).toBe(53_040_000n);
+  });
+  test('MON-L3: the order keeps the hint source of the network that asked for the quote (never shown)', async () => {
+    const o = await createCheckout({ ...req, ip: '203.0.113.7' });
+    const [row] = await getDb().select().from(orders).where(eq(orders.id, o.orderId));
+    expect(row?.clientSource).toBe(hintSource('203.0.113.7'));
+    expect(JSON.stringify(view(o))).not.toContain(hintSource('203.0.113.7'));
   });
   test('a Relay quote above the cap is refused with a plain message and nothing is recorded', async () => {
     relayExtra = 5_000_000n;
