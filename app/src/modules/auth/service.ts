@@ -64,6 +64,10 @@ export const STEP_UP_STATEMENTS = {
   'add-member': 'Add a member to your organization on Kestrel.',
   'set-role': 'Change the role of a member of your organization on Kestrel.',
   'set-policy': 'Change the spending policy of your organization on Kestrel.',
+  // r3-auth-01: the owner actions that also run on a session alone before
+  'remove-member': 'Remove a member from your organization on Kestrel.',
+  'revoke-api-key': 'Revoke an API key of your organization on Kestrel.',
+  'manage-webhook': 'Create, disable or rotate a webhook of your organization on Kestrel.',
 } as const;
 export type StepUpPurpose = keyof typeof STEP_UP_STATEMENTS;
 export const STEP_UP_PURPOSES = Object.keys(STEP_UP_STATEMENTS) as StepUpPurpose[];
@@ -137,6 +141,12 @@ export async function knownPasskeyIds(p: Principal, db: DbOrTx = getDb()): Promi
 export async function addPasskey(
   memberIds: string[],
   resp: RegistrationResponseJSON,
+  /** r3-auth-08: writes the audit rows inside the insert's transaction. */
+  audit?: (
+    tx: DbOrTx,
+    cred: PasskeyCredential,
+    added: { orgId: string; memberId: string }[],
+  ) => Promise<void>,
 ): Promise<{ cred: PasskeyCredential; added: { orgId: string; memberId: string }[] }> {
   if (memberIds.length === 0)
     throw new AppError('FORBIDDEN', 'You are not a member of any organization yet.');
@@ -156,23 +166,27 @@ export async function addPasskey(
     .limit(1);
   if (known && (known.pubX !== cred.pubX.toLowerCase() || known.pubY !== cred.pubY.toLowerCase()))
     throw new AppError('CONFLICT', 'This passkey id is already registered with another key.');
-  const added = await getDb()
-    .insert(memberCredentials)
-    .values(
-      members.map((m) => ({
-        orgId: m.orgId,
-        memberId: m.memberId,
-        kind: 'passkey' as const,
-        credentialId: cred.credentialId,
-        pubX: cred.pubX.toLowerCase(),
-        pubY: cred.pubY.toLowerCase(),
-        rpId: cred.rpId,
-        counter: cred.counter ?? 0,
-        userHandle: cred.userHandle ?? null,
-      })),
-    )
-    .onConflictDoNothing()
-    .returning({ orgId: memberCredentials.orgId, memberId: memberCredentials.memberId });
+  const added = await getDb().transaction(async (tx) => {
+    const rows = await tx
+      .insert(memberCredentials)
+      .values(
+        members.map((m) => ({
+          orgId: m.orgId,
+          memberId: m.memberId,
+          kind: 'passkey' as const,
+          credentialId: cred.credentialId,
+          pubX: cred.pubX.toLowerCase(),
+          pubY: cred.pubY.toLowerCase(),
+          rpId: cred.rpId,
+          counter: cred.counter ?? 0,
+          userHandle: cred.userHandle ?? null,
+        })),
+      )
+      .onConflictDoNothing()
+      .returning({ orgId: memberCredentials.orgId, memberId: memberCredentials.memberId });
+    if (audit) await audit(tx, cred, rows);
+    return rows;
+  });
   logger.info({ credential: cred.credentialId.slice(0, 8), memberships: added.length }, 'passkey added');
   return { cred, added };
 }

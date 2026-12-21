@@ -70,6 +70,8 @@ export const orderSettings = {
   scanGraceSec: () => config.PAYMENT_SCAN_GRACE_SEC,
   /** r2-money-02: an unpaid order whose invoice-state read gets no Provider permit expires this long after its invoice. */
   expiryNoReadGraceSec: () => config.PROVIDER_EXPIRY_NO_READ_GRACE_SEC,
+  /** r3-money-03: blocks per second at most, to size the final search over an order's whole life. */
+  blocksPerSecMax: () => config.CHAIN_BLOCKS_PER_SEC_MAX,
   /** Provider issue calls per order with the same idem key: the first and one retry. */
   maxIssueAttempts: 2,
   sweepEveryMs: 10_000,
@@ -211,7 +213,7 @@ type Found = {
 async function findPayment(
   target: Target,
   x: PaymentExpect,
-  o: { createdAt: Date; legacy: (string | null)[] },
+  o: { createdAt: Date; legacy: (string | null)[]; blocks?: number },
 ): Promise<Found> {
   const reader = orderDeps.receipts();
   const hints = await liveHints(target);
@@ -257,10 +259,11 @@ async function findPayment(
       const logs = orderDeps.logs();
       const now = orderDeps.now();
       const found = new Set<string>();
+      const blocks = o.blocks ?? orderSettings.scanBlocks();
       const deposits = await recentLogs(
         logs,
         { address: [...x.allowedDepositories], topics: [[ERC20_DEPOSIT_TOPIC, NATIVE_DEPOSIT_TOPIC]] },
-        orderSettings.scanBlocks(),
+        blocks,
         now,
       );
       for (const e of depositEvents(deposits, x.allowedDepositories))
@@ -270,7 +273,7 @@ async function findPayment(
         const fees = await recentLogs(
           logs,
           { address: x.usdg, topics: feeTransferTopics(x.payer, x.fee.to) },
-          orderSettings.scanBlocks(),
+          blocks,
           now,
         );
         for (const l of fees.slice(-20)) found.add(l.transactionHash.toLowerCase());
@@ -293,31 +296,20 @@ async function findPayment(
 const eqAddr = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 /**
- * Review r2-money-01: counts a landed payment on the wallet that SENT it (the buyer wallet unless the deposit
- * transaction came from another address) and drops the order's quote hold. Null when Redis did not answer (retried
- * from the landed step).
+ * Review r3-money-01: counts a landed payment on the order's BUYER wallet (the landed match proves the buyer's own
+ * funds moved; the transaction's sender is never a key: for smart wallets it is a shared bundler) and drops the order's
+ * quote hold. Null when Redis did not answer (retried from the landed step).
  */
-async function countPayment(order: OrderRow, sender: string | null): Promise<PaymentCount | null> {
+async function countPayment(order: OrderRow): Promise<PaymentCount | null> {
   try {
     return await countPaidCard({
       orderId: order.id,
       buyer: order.payerAddress,
-      payer: sender ?? order.payerAddress,
       micros: order.amountMicros,
+      orgId: order.orgId,
     });
   } catch (e) {
     logger.warn({ err: (e as Error).message, orderId: order.id }, 'paid card not counted yet; will retry');
-    return null;
-  }
-}
-
-/** The sender of the order's landed deposit transaction (null when it cannot be read: the buyer is used then). */
-async function depositSender(order: OrderRow): Promise<string | null> {
-  if (!order.txHash) return null;
-  try {
-    const tx = await orderDeps.receipts().getTransaction({ hash: order.txHash as Hex });
-    return tx.from.toLowerCase();
-  } catch {
     return null;
   }
 }
@@ -369,13 +361,12 @@ async function land(
         await postLanded(tx, order, op);
       },
     });
-    const sender = m.senders.find((x) => x !== null && !eqAddr(x, order.payerAddress)) ?? null;
-    const counted = await countPayment(landed, sender);
+    const counted = await countPayment(landed);
     if (orderDeps.now() >= order.invoiceExpiresAt.getTime()) return toReview(landed, 'landed_after_expiry');
     // r2-money-01: the wallet window caps what a wallet PAYS; a payment past it is on chain, so it lands, and a
     // person decides (it can only come from the wallet's own owner: a stranger cannot pay from it)
     if (counted === 'over_limit')
-      return toReview(landed, 'wallet_limit_at_payment', { payer: sender ?? order.payerAddress });
+      return toReview(landed, 'wallet_limit_at_payment', { buyer: order.payerAddress });
     return landed;
   } catch (e) {
     if (!(e instanceof ClaimConflict)) throw e;
@@ -393,12 +384,24 @@ async function land(
   }
 }
 
+/** The last look before an order expires unread (r3-money-03): a search over its whole life, and how to land it. */
+type FinalSearch = { search: () => Promise<Found>; land: (found: Found) => Promise<OrderRow | null> };
+
+/** Blocks back to just before the order was built (an upper bound: blocks per second at most, plus the usual window). */
+const lifeBlocks = (order: OrderRow) =>
+  Math.min(
+    1_000_000,
+    Math.ceil(ageSec(order.createdAt) * orderSettings.blocksPerSecMax()) + orderSettings.scanBlocks(),
+  );
+
 /**
  * Nothing matched (yet). Before the invoice expiry: keep looking. After it: wait a short tail while a reported hash is
  * still unmined or the search failed, then decide by the invoice: paid -> review (someone paid it, not through a
  * landed payment of ours: "do not pay again"); otherwise expired. Junk hints never send an order to review.
+ * r3-money-03: an order is never expired without either a successful invoice-state read or, when the read cannot be
+ * made, the invoice's expiry plus the grace AND a final search over the order's whole life that finds no payment.
  */
-async function noPayment(order: OrderRow, found: Found): Promise<OrderRow | null> {
+async function noPayment(order: OrderRow, found: Found, final: FinalSearch | null): Promise<OrderRow | null> {
   if (orderDeps.now() < order.invoiceExpiresAt.getTime()) return null;
   const pastTail = ageSec(order.invoiceExpiresAt) > orderSettings.stuckSec;
   // never give up on an order while the chain cannot be searched: a payment may be sitting there unseen
@@ -406,13 +409,13 @@ async function noPayment(order: OrderRow, found: Found): Promise<OrderRow | null
   if (!pastTail && found.pendingHints > 0) return null;
   // our own deposit is on chain but its fee is not (an ETH fee is a plain transfer no log search can find): wait out
   // the tail for the buyer to report it, then hand it to the owner (attach-payment), never expire it
-  const depositSeen = !!found.match && !found.match.ok && found.match.depositsFound === true;
-  if (depositSeen) {
+  const depositSeen = (f: Found) => !!f.match && !f.match.ok && f.match.depositsFound === true;
+  if (depositSeen(found)) {
     if (!pastTail) return null;
     return toReview(order, 'deposit_without_fee', { reason: found.match?.ok ? null : found.match?.reason });
   }
-  // r2-money-02: this read is for an order nobody paid, so it runs in the capped `expiry` lane, never in `fulfil`
-  // (junk orders expiring must not take the Provider calls a paid order needs)
+  // r2-money-02: this read is for an order nobody paid, so it runs in the capped `expiry` lane (with its own floor,
+  // r3-money-03), never in `fulfil` (junk orders expiring must not take the Provider calls a paid order needs)
   let state: Awaited<ReturnType<CardProvider['invoiceState']>> | null = null;
   let noPermit = false;
   try {
@@ -421,20 +424,32 @@ async function noPayment(order: OrderRow, found: Found): Promise<OrderRow | null
     noPermit = e instanceof ProviderError && e.outcome === 'not_sent';
     state = null;
   }
-  // no permit for the read: decide on the invoice's own expiry (a paid-elsewhere invoice is caught by reconcile)
-  if (state === null && noPermit && ageSec(order.invoiceExpiresAt) > orderSettings.expiryNoReadGraceSec())
-    return transition(order.id, 'built', 'expired', {
-      actor: 'worker',
-      detail: { invoiceState: null, read: 'no_permit' },
-    });
-  if (state === null && !pastTail) return null;
   if (state === 'paid') {
     if (!pastTail) return null;
     return toReview(order, 'paid_without_landed_payment', {
       reason: found.match && !found.match.ok ? found.match.reason : 'nothing_found',
     });
   }
-  return transition(order.id, 'built', 'expired', { actor: 'worker', detail: { invoiceState: state } });
+  if (state !== null)
+    return transition(order.id, 'built', 'expired', { actor: 'worker', detail: { invoiceState: state } });
+  // no read: wait the grace (no permit) or the tail (the Provider failed), then look once more over the whole life
+  if (!(noPermit ? ageSec(order.invoiceExpiresAt) > orderSettings.expiryNoReadGraceSec() : pastTail))
+    return null;
+  if (final) {
+    const last = await final.search();
+    if (last.match?.ok) return final.land(last);
+    if (last.scanError || last.pendingHints > 0) return null;
+    if (depositSeen(last))
+      return pastTail ? toReview(order, 'deposit_without_fee', { reason: 'final_search' }) : null;
+  }
+  return transition(order.id, 'built', 'expired', {
+    actor: 'worker',
+    detail: {
+      invoiceState: null,
+      read: noPermit ? 'no_permit' : 'failed',
+      finalSearch: final ? 'nothing_found' : 'no_deposit_id',
+    },
+  });
 }
 
 /**
@@ -465,12 +480,12 @@ async function stepBuiltBatch(order: OrderRow, op: BuiltOpRow): Promise<OrderRow
     const rowOp = o.id === order.id ? op : ops.find((x) => x.orderId === o.id);
     const id = rowOp ? depositIdOf(rowOp) : null;
     if (!rowOp || !id)
-      return noPayment(order, { match: null, fromHints: new Set(), pendingHints: 0, scanError: false });
+      return noPayment(order, { match: null, fromHints: new Set(), pendingHints: 0, scanError: false }, null);
     rows.push({ orderId: o.id, depositId: id, depository: rowOp.depository, amount: rowOp.amountIn });
     fee += rowOp.feeAmount;
   }
   if (batch.payFee !== null && fee !== batch.payFee)
-    return noPayment(order, { match: null, fromHints: new Set(), pendingHints: 0, scanError: false });
+    return noPayment(order, { match: null, fromHints: new Set(), pendingHints: 0, scanError: false }, null);
   const x: PaymentExpect = {
     chainId: orderSettings.chainId(),
     payer: order.payerAddress,
@@ -480,12 +495,13 @@ async function stepBuiltBatch(order: OrderRow, op: BuiltOpRow): Promise<OrderRow
     fee: { amount: fee, to: op.feeRecipient },
     allowedDepositories: orderSettings.allowedDepositories(),
   };
-  const found = await findPayment({ batchId }, x, {
-    createdAt: order.createdAt,
-    legacy: [batch.payTxHash, batch.payFeeTxHash],
-  });
+  const where = { createdAt: order.createdAt, legacy: [batch.payTxHash, batch.payFeeTxHash] };
+  const found = await findPayment({ batchId }, x, where);
   if (found.match?.ok) return land(order, op, found.match, found, batchId);
-  return noPayment(order, found);
+  return noPayment(order, found, {
+    search: () => findPayment({ batchId }, x, { ...where, blocks: lifeBlocks(order) }),
+    land: (f) => (f.match?.ok ? land(order, op, f.match, f, batchId) : Promise.resolve(null)),
+  });
 }
 
 /** built: find the order's own payment on chain (hints first, then the worker's own search), else expiry. */
@@ -495,7 +511,7 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
   if (order.batchId) return stepBuiltBatch(order, op);
   const depositId = depositIdOf(op);
   const empty: Found = { match: null, fromHints: new Set(), pendingHints: 0, scanError: false };
-  if (!depositId) return noPayment(order, empty);
+  if (!depositId) return noPayment(order, empty, null);
   const checkout = orderSettings.checkout();
   const rebuilt = order.payWith === 'USDG' && checkout ? contractOrderHash(order, op) : null;
   const x: PaymentExpect = {
@@ -508,34 +524,37 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
     contract: rebuilt ? { checkout, orderHash: rebuilt.orderHash } : null,
     allowedDepositories: orderSettings.allowedDepositories(),
   };
-  const found = await findPayment({ orderId: order.id }, x, {
-    createdAt: order.createdAt,
-    legacy: [op.txHash, op.feeTxHash],
-  });
+  const where = { createdAt: order.createdAt, legacy: [op.txHash, op.feeTxHash] };
+  const found = await findPayment({ orderId: order.id }, x, where);
   if (found.match?.ok) return land(order, op, found.match, found, null);
   if (found.match && !found.match.ok && found.match.reason !== 'no_deposit_event')
     logger.info(
       { orderId: order.id, reason: found.match.reason },
       'reported payment does not match the order',
     );
-  return noPayment(order, found);
+  return noPayment(order, found, {
+    search: () => findPayment({ orderId: order.id }, x, { ...where, blocks: lifeBlocks(order) }),
+    land: (f) => (f.match?.ok ? land(order, op, f.match, f, null) : Promise.resolve(null)),
+  });
 }
 
 /** landed: Relay request status. */
 async function stepLanded(order: OrderRow): Promise<OrderRow | null> {
   // r2-money-01: a landing whose paid card was not counted (Redis did not answer, or an owner attach) is counted
-  // first; past the wallet limit the order is held for review
-  let counted: boolean;
+  // first; past the wallet limit the order is held for review. r3-money-06: an answer that was given but lost (the
+  // reply timed out) is read back from the marker, so `over` still goes to review.
+  let marker: Awaited<ReturnType<typeof paymentCounted>>;
   try {
-    counted = await paymentCounted(order.id);
+    marker = await paymentCounted(order.id);
   } catch {
     return null;
   }
-  if (!counted) {
-    const c = await countPayment(order, await depositSender(order));
+  if (marker === null) {
+    const c = await countPayment(order);
     if (c === null) return null;
-    if (c === 'over_limit') return toReview(order, 'wallet_limit_at_payment');
-  }
+    if (c === 'over_limit') return toReview(order, 'wallet_limit_at_payment', { buyer: order.payerAddress });
+  } else if (marker === 'over')
+    return toReview(order, 'wallet_limit_at_payment', { buyer: order.payerAddress });
   const state = await orderDeps.relayStatus(order.relayRequestId);
   if (state === 'success')
     return transition(order.id, 'landed', 'bridged', {

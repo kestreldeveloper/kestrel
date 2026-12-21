@@ -295,6 +295,30 @@ const envSchema = z.object({
   WEBHOOK_ORG_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(2),
   /** After a failed attempt the endpoint is not tried again for this long (its other deliveries wait too). */
   WEBHOOK_ENDPOINT_BACKOFF_MS: z.coerce.number().int().min(1000).max(3_600_000).default(30_000),
+
+  // Review r3 (velocity and limits): only a proven buyer's own payments touch its wallet window, and every global cap
+  // is rationed per client. Shares are percent of UNPAID_ORDERS_PER_HOUR (public) or UNPAID_ORDERS_PER_HOUR_ORG (org).
+  /** Unpaid public orders at once from one network (IPv4 address or IPv6 /64), and from one IPv6 /48. */
+  UNPAID_SHARE_NET_PCT: z.coerce.number().int().min(1).max(100).default(10),
+  UNPAID_SHARE_NET48_PCT: z.coerce.number().int().min(1).max(100).default(10),
+  /** Unpaid org orders at once for one org with a landed payment, and for one org with none yet. */
+  UNPAID_SHARE_ORG_PCT: z.coerce.number().int().min(1).max(100).default(25),
+  UNPAID_SHARE_NEW_ORG_PCT: z.coerce.number().int().min(1).max(100).default(5),
+  /** All orgs with no landed payment together (the rest of the org cap is always left to orgs that have paid). */
+  UNPAID_NEW_ORG_POOL_PCT: z.coerce.number().int().min(1).max(100).default(20),
+  /** Minutes of unpaid-quote holds one buyer wallet gives out per rolling 24 h, all quoters together (then: no hold). */
+  VELOCITY_WALLET_HOLD_BUDGET_MIN: z.coerce.number().int().min(0).max(1440).default(60),
+  /** Provider calls per minute kept for the expiry lane: public quotes stop this far below their own ceiling. */
+  PROVIDER_EXPIRY_FLOOR_PER_MIN: z.coerce.number().int().min(0).max(600).default(2),
+  /** Upper bound on blocks per second, to size the final payment search over an order's whole life (measured ~8.4). */
+  CHAIN_BLOCKS_PER_SEC_MAX: z.coerce.number().min(0.1).max(100).default(10),
+  /** A failed Provider catalog call is remembered this long (the last good catalog is served meanwhile, if any). */
+  CATALOG_FAIL_CACHE_SEC: z.coerce.number().int().min(0).max(600).default(10),
+  /** GET /v1/catalog requests per minute per client network (IPv4 address or IPv6 /64). */
+  CATALOG_RATE_PER_IP_MIN: z.coerce.number().int().min(1).max(6000).default(60),
+  /** Self-serve org creations (POST /v1/orgs) per rolling day per network, and per IPv6 /48. */
+  ORG_CREATE_PER_IP_DAY: z.coerce.number().int().min(1).max(10_000).default(5),
+  ORG_CREATE_PER_48_DAY: z.coerce.number().int().min(1).max(10_000).default(20),
 });
 
 type Env = z.infer<typeof envSchema>;
@@ -332,6 +356,10 @@ export function loadConfig(env: Record<string, string | undefined>): { config: C
     throw new ConfigError([...new Set(result.error.issues.map((i) => String(i.path[0] ?? 'environment')))]);
   }
   const parsed = result.data;
+  // r3-money-01: a landed payment proves the buyer paid only through the fee, which must come from the buyer. With a
+  // zero fee a stranger could pay a deposit naming any wallet and put a paid card on it, so production refuses it.
+  if (parsed.NODE_ENV === 'production' && parsed.KESTREL_FEE_BPS === 0)
+    throw new ConfigError(['KESTREL_FEE_BPS']);
   const secrets = {} as Record<string, unknown>;
   const rest: Record<string, unknown> = { ...parsed };
   for (const key of SECRET_KEYS) {

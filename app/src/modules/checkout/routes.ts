@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
-import { clientIpFrom } from '../../lib/ratelimit';
+import { catalogLimit, clientIpFrom } from '../../lib/ratelimit';
 import { rawJsonBody } from '../auth/http';
 import { reserveTopup } from '../fraud';
 import { countryOf, peerOf } from '../fraud/geofence';
@@ -25,7 +25,17 @@ export const QuoteBody = z.object({
   recipientEmail: z.string().max(254),
   cardholderName: z.string().max(80).optional(),
   payWith: z.enum(['USDG', 'ETH']).default('USDG'),
+  /** The wallet will send the calls as one batch (EIP-5792). An ETH order cannot be paid that way (see below). */
+  atomic: z.boolean().optional(),
 });
+
+/**
+ * r3 side observation: an ETH fee is a plain transfer, so the matcher finds it only as its own top-level transaction
+ * (to the fee Safe, empty input, from the buyer). Inside a wallet batch (EIP-7702 or ERC-4337) it is an internal call
+ * that no log shows and the public RPC cannot trace, so the order would never land. Refused at quote time.
+ */
+export const ETH_BATCH_REFUSED =
+  'ETH cannot be paid as one batched wallet call: the Kestrel fee must be its own transaction. Pay with USDG, or send the ETH transactions one by one.';
 
 const TopupBody = z.object({
   buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
@@ -63,38 +73,52 @@ export function view(o: CheckoutOrder) {
 }
 
 /**
- * Review r2 (skeptic, r2-money-02): GET /v1/catalog is public and unauthenticated, so it is served from a per-process
- * cache at most CATALOG_CACHE_SEC old. Concurrent misses share one Provider call; a failed call is not cached.
+ * Review r2 (skeptic, r2-money-02) and r3-money-05: GET /v1/catalog is public and unauthenticated, so it is served from
+ * a per-process cache at most CATALOG_CACHE_SEC old, and limited per client network. Concurrent misses share one
+ * Provider call. A failed call is remembered for CATALOG_FAIL_CACHE_SEC (the last good catalog is served meanwhile when
+ * there is one), so a Provider fault never turns every request into a call.
  */
 export const catalogCache = {
   ttlMs: () => config.CATALOG_CACHE_SEC * 1000,
+  failTtlMs: () => config.CATALOG_FAIL_CACHE_SEC * 1000,
   now: () => Date.now(),
-  entry: null as null | { at: number; products: Promise<Product[]> },
+  entry: null as null | { at: number; failed: boolean; products: Promise<Product[]> },
+  lastGood: null as Product[] | null,
   clear() {
     this.entry = null;
+    this.lastGood = null;
   },
 };
 
 function cachedCatalog(): Promise<Product[]> {
   const now = catalogCache.now();
-  const ttl = catalogCache.ttlMs();
   const e = catalogCache.entry;
-  if (ttl > 0 && e && now - e.at < ttl) return e.products;
-  const products = getProvider().catalog();
-  if (ttl > 0) {
-    const entry = { at: now, products };
-    catalogCache.entry = entry;
-    products.catch(() => {
-      if (catalogCache.entry === entry) catalogCache.entry = null;
-    });
-  }
-  return products;
+  if (e && now - e.at < (e.failed ? catalogCache.failTtlMs() : catalogCache.ttlMs())) return e.products;
+  const entry = { at: now, failed: false, products: Promise.resolve([] as Product[]) };
+  entry.products = getProvider()
+    .catalog()
+    .then(
+      (p) => {
+        catalogCache.lastGood = p;
+        return p;
+      },
+      (err) => {
+        entry.failed = true;
+        entry.at = catalogCache.now();
+        if (catalogCache.lastGood) return catalogCache.lastGood;
+        throw err;
+      },
+    );
+  entry.products.catch(() => undefined);
+  catalogCache.entry = entry;
+  return entry.products;
 }
 
 // Review r2: the checkout POSTs read JSON only (415 otherwise, as the auth and org routes), so a cross-site form post
 // cannot reach them.
 export function checkoutRoutes(app: Hono<Env>): void {
   app.get('/v1/catalog', async (c) => {
+    await catalogLimit(c);
     c.header('cache-control', 'public, max-age=60');
     const products = await cachedCatalog();
     return c.json({
@@ -165,6 +189,7 @@ export function checkoutRoutes(app: Hono<Env>): void {
     const parsed = QuoteBody.safeParse(await rawJsonBody(c));
     if (!parsed.success) throw new AppError('VALIDATION', 'Invalid checkout request.');
     const b = parsed.data;
+    if (b.payWith === 'ETH' && b.atomic === true) throw new AppError('VALIDATION', ETH_BATCH_REFUSED);
     const order = await createCheckout({
       buyer: b.buyer as `0x${string}`,
       productId: b.productId,

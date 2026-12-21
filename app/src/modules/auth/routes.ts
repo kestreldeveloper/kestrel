@@ -125,17 +125,20 @@ export function authRoutes(app: Hono<Env>): void {
       memberIds: await stepUpMembers(principal, null),
       target: b.registration.id,
     });
-    const { cred, added } = await addPasskey(proof.memberIds, b.registration);
-    await writeAudit(
-      added.map((m) => ({
-        orgId: m.orgId,
-        actorMemberId: m.memberId,
-        actor: principal,
-        action: 'credential.add' as const,
-        targetMemberId: m.memberId,
-        proof,
-        detail: { kind: 'passkey', credentialId: cred.credentialId },
-      })),
+    // r3-auth-08: the passkey rows and their audit rows commit together
+    const { cred, added } = await addPasskey(proof.memberIds, b.registration, (tx, cr, rows) =>
+      writeAudit(
+        rows.map((m) => ({
+          orgId: m.orgId,
+          actorMemberId: m.memberId,
+          actor: principal,
+          action: 'credential.add' as const,
+          targetMemberId: m.memberId,
+          proof,
+          detail: { kind: 'passkey', credentialId: cr.credentialId },
+        })),
+        tx,
+      ),
     );
     await noticeCredentialChange('added', added, cred.credentialId, proof);
     return c.json({ credentialId: cred.credentialId, memberships: added.length }, 201);
@@ -145,9 +148,18 @@ export function authRoutes(app: Hono<Env>): void {
   r.post('/v1/auth/sessions/revoke-all', readSession, async (c) => {
     const principal = c.get('principal');
     if (!principal) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
-    const ended = await revokeAllMySessions(principal);
+    const { ended, madeWith } = await revokeAllMySessions(principal);
     endSessionCookie(c);
-    return c.json({ ok: true, sessionsEnded: ended });
+    // r3-auth-09: keys and webhooks confirmed by these credentials belong to the org and stay; list them
+    return c.json({
+      ok: true,
+      sessionsEnded: ended,
+      confirmedByYourCredentials: {
+        apiKeys: madeWith.apiKeys,
+        webhooks: madeWith.webhooks,
+        notice: 'These are still active. If you did not make them, sign in again and revoke them.',
+      },
+    });
   });
 
   r.post('/v1/auth/passkey/login-options', async (c) => {

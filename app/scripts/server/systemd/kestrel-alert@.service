@@ -10,6 +10,9 @@ User=kestrel-watch
 Group=kestrel-watch
 # only the watch's own keys (r2-ops-02), never api.env or db.env
 EnvironmentFile=/etc/kestrel/watch.env
+# r3-auth-02: before each run, root (+) re-syncs watch.env from api.env, so ALERT_WEBHOOK_URL has one source of truth
+# (edit api.env; the watch follows within a minute, no deploy). A failed sync (-) never stops the alerts themselves.
+ExecStartPre=-+/usr/local/lib/kestrel/provision.sh --watch-env-sync
 Environment=KESTREL_WATCH_STATE=/var/lib/kestrel-watch
 StateDirectory=kestrel-watch
 StateDirectoryMode=0750

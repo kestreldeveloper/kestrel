@@ -13,6 +13,7 @@ import {
 } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import type { PasskeyCredential } from '../accounts/webauthn';
+import { dropMemberCredentials } from '../auth/credentials';
 import { sha256Hex } from '../auth/service';
 import { DEFAULT_POLICY, type Policy } from './policy';
 
@@ -172,20 +173,23 @@ async function activeOwners(tx: DbOrTx, orgId: string): Promise<number> {
  * Adds a member. With a wallet the member is active at once (they sign in with that wallet). Without one, the member
  * is an invite: a one-time code (shown once) that the new member redeems with their own passkey or wallet.
  */
-export async function addMember(input: {
-  orgId: string;
-  role: Exclude<MemberRole, 'api'>;
-  label: string;
-  wallet?: string | null;
-  addedBy: string;
-  now?: Date;
-}): Promise<{ memberId: string; inviteCode: string | null; inviteExpiresAt: Date | null }> {
+export async function addMember(
+  input: {
+    orgId: string;
+    role: Exclude<MemberRole, 'api'>;
+    label: string;
+    wallet?: string | null;
+    addedBy: string;
+    now?: Date;
+  },
+  db: DbOrTx = getDb(),
+): Promise<{ memberId: string; inviteCode: string | null; inviteExpiresAt: Date | null }> {
   const memberId = newId('mem');
   const now = input.now ?? new Date();
   const inviteCode = input.wallet ? null : `kin_${randomBytes(24).toString('base64url')}`;
   const inviteExpiresAt = inviteCode ? new Date(now.getTime() + INVITE_TTL_MS) : null;
   try {
-    await getDb().transaction(async (tx) => {
+    await db.transaction(async (tx) => {
       await lockOrg(tx, input.orgId);
       await tx.insert(orgMembers).values({
         id: memberId,
@@ -241,9 +245,17 @@ export async function acceptInvite(
   }
 }
 
-/** Removes a member (never the last owner). An API member's keys are revoked with it. */
-export async function removeMember(orgId: string, memberId: string, now = new Date()): Promise<void> {
-  await getDb().transaction(async (tx) => {
+/**
+ * Removes a member (never the last owner). An API member's keys are revoked with it. Its credentials leave with it
+ * (r3-auth-04): the same wallet or passkey can be added again later, and a credential now on no member is signed out.
+ */
+export async function removeMember(
+  orgId: string,
+  memberId: string,
+  now = new Date(),
+  db: DbOrTx = getDb(),
+): Promise<Awaited<ReturnType<typeof dropMemberCredentials>>> {
+  return db.transaction(async (tx) => {
     await lockOrg(tx, orgId);
     const m = await getMember(orgId, memberId, tx);
     if (!m) throw new AppError('NOT_FOUND', 'Member not found.');
@@ -254,6 +266,7 @@ export async function removeMember(orgId: string, memberId: string, now = new Da
       .update(apiKeys)
       .set({ revokedAt: now })
       .where(and(eq(apiKeys.memberId, memberId), isNull(apiKeys.revokedAt)));
+    return dropMemberCredentials(orgId, memberId, tx);
   });
 }
 
@@ -262,8 +275,9 @@ export async function setRole(
   orgId: string,
   memberId: string,
   role: Exclude<MemberRole, 'api'>,
+  db: DbOrTx = getDb(),
 ): Promise<void> {
-  await getDb().transaction(async (tx) => {
+  await db.transaction(async (tx) => {
     await lockOrg(tx, orgId);
     const m = await getMember(orgId, memberId, tx);
     if (!m) throw new AppError('NOT_FOUND', 'Member not found.');
@@ -284,8 +298,13 @@ export async function getPolicy(orgId: string, db: DbOrTx = getDb()): Promise<Po
   return row ?? null;
 }
 
-export async function setPolicy(orgId: string, policy: Policy, by: string): Promise<PolicyRow> {
-  const [row] = await getDb()
+export async function setPolicy(
+  orgId: string,
+  policy: Policy,
+  by: string,
+  db: DbOrTx = getDb(),
+): Promise<PolicyRow> {
+  const [row] = await db
     .insert(orgPolicies)
     .values({ orgId, ...policy, updatedBy: by })
     .onConflictDoUpdate({

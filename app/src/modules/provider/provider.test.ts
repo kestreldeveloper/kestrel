@@ -206,13 +206,16 @@ describe('signed client', () => {
     respond(200, { success: true, data: {} });
     const savedRate = httpSettings.ratePerMin;
     const savedReserve = httpSettings.fulfilReservePerMin;
+    const savedFloor = httpSettings.expiryFloorPerMin;
     httpSettings.ratePerMin = () => 2;
     httpSettings.fulfilReservePerMin = () => 0;
+    httpSettings.expiryFloorPerMin = () => 0;
     await providerRequest('GET', '/r1');
     await providerRequest('GET', '/r2');
     await rejects(providerRequest('GET', '/r3'), 'not_sent');
     httpSettings.ratePerMin = savedRate;
     httpSettings.fulfilReservePerMin = savedReserve;
+    httpSettings.expiryFloorPerMin = savedFloor;
   });
 });
 

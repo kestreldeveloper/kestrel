@@ -193,6 +193,50 @@ export const orderRoutesLimit = (): MiddlewareHandler<Env> => async (c, next) =>
   await next();
 };
 
+/**
+ * One limit per client network with the IPv6 /48 tier: `perWindow` per IPv4 address or IPv6 /64, and `per48` per /48
+ * (IPv6 only). 429 with Retry-After past either; 503 when the counter store does not answer.
+ */
+export async function enforceNetworkLimit(
+  c: Pick<Context, 'header'>,
+  name: string,
+  ip: string,
+  perWindow: number,
+  per48: number,
+  windowSec: number,
+): Promise<void> {
+  await enforceLimit(c, name, hashIp(ipBucket(ip)), perWindow, windowSec);
+  const site = ipBucket48(ip);
+  if (site) await enforceLimit(c, `${name}48`, hashIp(site), per48, windowSec);
+}
+
+/** Review r3-money-05: GET /v1/catalog per client network (each miss of the cache can be a Provider call). */
+export const catalogLimit = (c: Context<Env>) => {
+  const per = config.CATALOG_RATE_PER_IP_MIN;
+  return enforceNetworkLimit(
+    c,
+    'catalog-ip',
+    clientIp(c),
+    per,
+    per * rateLimitSettings.ipv6Site48Multiplier(),
+    60,
+  );
+};
+
+/**
+ * Review r3-money-02: self-serve org creation (POST /v1/orgs) per rolling day per client network and per IPv6 /48, so
+ * throwaway orgs for the new-org pool cost one network each a few times a day.
+ */
+export const orgCreateLimit = (c: Context<Env>) =>
+  enforceNetworkLimit(
+    c,
+    'org-create',
+    clientIp(c),
+    config.ORG_CREATE_PER_IP_DAY,
+    config.ORG_CREATE_PER_48_DAY,
+    86_400,
+  );
+
 /** The per-organization half of the same limit, called by the org routes once the org is known. */
 export const enforceOrgOrderLimit = (c: Pick<Context, 'header'>, orgId: string) =>
   enforceLimit(c, 'order-org', orgId, rateLimitSettings.orderRoutesPerOrgMin(), 60);

@@ -179,13 +179,17 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   review as `deposit_without_fee`) is attached with
   `bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <hash>] --reason "<text>"`, which runs the same
   matcher and claims, and moves review to landed.
-- **A paid card counts on the wallet that paid it** (review r2-money-01). When an order lands, the matcher's deposit
-  transaction gives the sender (`tx.from`); the card is committed to that wallet's daily window (the buyer's, unless
-  someone else sent the deposit) in one Redis script that also drops the order's quote hold and its unpaid-order
-  entry. A wallet already at its daily cards or USD in paid cards does not get the card counted: the order lands (the
-  money is on chain) and goes to review as `wallet_limit_at_payment`. The script answers once per order (a marker
-  kept two days), so the worker's retries and an owner attach never count a payment twice; when Redis does not answer,
-  the landed step counts it on its next run.
+- **A paid card counts on the order's buyer** (reviews r2-money-01, r3-money-01). A landed payment proves the buyer's
+  own funds moved: the fee must come from the buyer (a USDG Transfer from the buyer, `msg.sender == payer` in
+  KestrelCheckout, or an ETH fee transaction from the buyer), so a stranger funding a deposit that names someone else
+  never lands. The API refuses to boot in production with `KESTREL_FEE_BPS=0`, where that proof would be missing.
+  The card is committed to the buyer wallet's daily window and to nothing else: the transaction's sender (`tx.from`)
+  is never a key, because for smart wallets it is a shared bundler or relayer. One Redis script also drops the
+  order's quote hold and its places in the unpaid-order caps, and marks an org order's org as having a paid history.
+  A wallet already at its daily cards or USD in paid cards does not get the card counted: the order lands (the money
+  is on chain) and goes to review as `wallet_limit_at_payment`. The script answers once per order (a marker kept two
+  days, which also keeps an over-limit answer for the landed step), so the worker's retries and an owner attach never
+  count a payment twice; when Redis does not answer, the landed step counts it on its next run.
 - **Quote binding.** The checkout guard requires the quote's top-level `requestId` and every step's status-check
   request id to equal the steps' request id, and binds the deposit id (the quote's order id) into the server-side
   decode, which refuses a deposit carrying any other id, approvals above the deposits into the same depository, and a
@@ -220,17 +224,37 @@ How the API caps what one client, wallet, recipient or organization can order (`
   30 minutes); the card is committed to the wallet for 24 h when a payment from it lands (see Payment attribution).
   An org quote or batch sees only the wallet's paid cards and that org's own holds, never public holds, so a stranger
   cannot stop an org paying from its known wallet at all, and a retail wallet for at most one invoice lifetime.
-- **Unpaid-order cap** (review r2-money-02). At most `UNPAID_ORDERS_PER_HOUR` (default 240) public orders built and
-  not yet paid in any hour, checked in the same script before any Provider or Relay call; past it public quotes get
-  503 `NO_CAPACITY` with `Retry-After` (seconds until the oldest one leaves the hour). Org quotes and batch rows have
-  their own share, `UNPAID_ORDERS_PER_HOUR_ORG` (default 400), so a public flood never stops them. A payment removes
-  its order from the cap.
-- **Provider lanes for unpaid orders** (review r2-money-02). The invoice-state read when an unpaid order expires runs
-  in the `expiry` lane, at most `PROVIDER_EXPIRY_PER_MIN` (default 4) calls a minute and never from the fulfilment
-  reserve, so junk orders expiring cannot take the calls a paid order needs. When no permit is left, the order expires
-  on the invoice's own expiry time once `PROVIDER_EXPIRY_NO_READ_GRACE_SEC` (default 300) have passed after it
-  (reconciliation still catches an invoice paid elsewhere). `GET /v1/catalog` is served from a per-process cache at
-  most `CATALOG_CACHE_SEC` (default 60) old.
+- **Unpaid-order caps, rationed per client** (reviews r2-money-02, r3-money-02). At most `UNPAID_ORDERS_PER_HOUR`
+  (default 240) public orders and `UNPAID_ORDERS_PER_HOUR_ORG` (default 400) org orders and batch rows are built and
+  unpaid at once. An order holds its place only until its invoice expires (30 minutes), or until its payment lands.
+  Each cap is shared out in the same script, before any Provider or Relay call: one network (IPv4 address or IPv6
+  /64) holds at most `UNPAID_SHARE_NET_PCT` (10%) of the public cap and one IPv6 /48 at most `UNPAID_SHARE_NET48_PCT`
+  (10%); an org with a landed payment holds at most `UNPAID_SHARE_ORG_PCT` (25%) of the org cap; an org with none
+  yet holds at most `UNPAID_SHARE_NEW_ORG_PCT` (5%), and all such orgs together at most `UNPAID_NEW_ORG_POOL_PCT`
+  (20%), so orgs with a paid history always have the other 80%. A client past its share gets 429; a full cap gets
+  503 `NO_CAPACITY`; a request larger than a share gets 400 saying how many cards fit. `Retry-After` on every refusal
+  is the time the counted entries really leave (a quote hold at its invoice expiry, a paid card after 24 h).
+- **Quote holds on a wallet are bounded** (review r3-money-04). A wallet counts as held while any unpaid quote holds
+  it. Quotes from anyone, together, hold one wallet at most `VELOCITY_WALLET_HOLD_BUDGET_MIN` (60) minutes in any
+  24 h; after that, new quotes for it are still limited by every other window but hold the wallet no longer.
+- **Self-serve orgs** (r3-money-02). `POST /v1/orgs` is limited to `ORG_CREATE_PER_IP_DAY` (5) a day per network and
+  `ORG_CREATE_PER_48_DAY` (20) a day per IPv6 /48.
+- **Provider lanes for unpaid orders** (reviews r2-money-02, r3-money-03). The invoice-state read when an unpaid order
+  expires runs in the `expiry` lane, at most `PROVIDER_EXPIRY_PER_MIN` (default 4) calls a minute and never from the
+  fulfilment reserve, so junk orders expiring cannot take the calls a paid order needs. The lane has a floor:
+  public quotes stop `PROVIDER_EXPIRY_FLOOR_PER_MIN` (2) calls a minute below their own ceiling. An order is never
+  expired without either a successful invoice-state read, or (no read possible) its invoice expiry plus
+  `PROVIDER_EXPIRY_NO_READ_GRACE_SEC` (300) AND a final on-chain search over the order's whole life (blocks since it
+  was built, at `CHAIN_BLOCKS_PER_SEC_MAX` (10) a second) that finds no payment. A payment found then lands (late:
+  review); a failed search leaves the order open.
+- **Catalog** (r2-money-02, r3-money-05). `GET /v1/catalog` is served from a per-process cache at most
+  `CATALOG_CACHE_SEC` (60) old; a failed Provider call is remembered `CATALOG_FAIL_CACHE_SEC` (10) (the last good
+  catalog is served meanwhile when there is one); and one network may ask `CATALOG_RATE_PER_IP_MIN` (60) times a
+  minute.
+- **ETH fees are never batched.** An ETH fee is a plain transfer the matcher finds only as its own top-level
+  transaction to the fee Safe. Inside an EIP-5792 batch (EIP-7702 or ERC-4337) it is an internal call that no log
+  shows and the public RPC cannot trace, so an ETH quote with `atomic: true` is refused with a clear message, and the
+  site sends ETH orders one transaction at a time.
 - **Request rate limits.** Every order-creating POST is limited to `QUOTE_RATE_PER_IP_MIN` requests a minute per
   network (and an IPv6 /48 to `IPV6_48_MULTIPLIER` times that), before authentication or validation, and the org routes (org quote, batch upload, batch pay) to
   `QUOTE_RATE_PER_ORG_MIN` a minute per organization; API keys keep their own per-key limit. Past a limit the answer
@@ -238,19 +262,48 @@ How the API caps what one client, wallet, recipient or organization can order (`
 - **Fail closed.** When Redis errors or does not answer within 2 s, the reservation and the rate limit both refuse
   with 503 "The service is busy. Please try again shortly." Nothing is sent upstream. (Tests may opt into failing open
   under `NODE_ENV=test` only.)
-- **Known limits.** Batches larger than the wallet limit are refused for every org. A higher, owner-granted tier for
+- **Known limits.** Batches larger than the wallet limit, or than the org's share of the unpaid cap, are refused. A higher, owner-granted tier for
   vetted organizations does not exist yet. The top-up quote window per buyer wallet still counts quotes (a top-up
   is a Relay call, not a card); a stranger can use up a wallet's daily top-up quotes but not its card buying. Wallet
   entries written before the r2 change keep counting until they are 24 h old.
 
+### Limits: the one rule
+
+Only a proven buyer's own payments touch its wallet window, and every global cap is rationed per client. A wallet's
+paid cards are what its limit caps; a quote anyone makes only holds it briefly and within a daily budget. Every cap
+that all clients share is split so that one network, one /48 or one org can take only its share, and orgs without a
+paid history share a small pool. Upstream calls are reserved the same way: fulfilment first, then an expiry floor,
+then public quotes.
+
+### Accepted risks (limits)
+
+- **A distributed attack can still fill the shared caps** (defaults). Public cap 240: each IPv4 network builds at
+  most 20 cards a day (`VELOCITY_CARDS_PER_IP_DAY`, below its 24-order share), so **12 IPv4 networks** fill it at
+  once, or **10 IPv6 /48s** (24 each). Keeping it full all day (each place frees when its 30-minute invoice expires:
+  about 11,500 unpaid orders a day) needs about **576 IPv4 networks** or **72 /48s** (160 cards a day each). Org cap
+  400: orgs with no landed payment can take only the 80-order pool, which **4 new orgs** fill at once; keeping it full
+  all day (50 cards per org a day) takes about **77 new orgs** a day, i.e. **16 networks** at 5 orgs each or **4 /48s**
+  at 20. Orgs with a paid history are untouched by that; **4 orgs that have each landed a real, fee-paying card**
+  could fill the org cap (100 each). While a cap is full, new public buyers (or new orgs) get 503 with an honest
+  `Retry-After`; a client with share left is never refused for another client's use below these numbers.
+- **A wallet can be held up to 60 minutes a day** by strangers quoting for it (two 30-minute rounds), then not again
+  that day.
+- **Not built (owner decision):** a buyer signature on the quote (proving the named wallet asked for it) would let
+  holds and shares follow the wallet instead of the network.
+
 ## Accounts, sessions and privileged actions (API)
 
 How a member proves who they are, and what a stolen session can and cannot do (`app/src/modules/auth/`,
-`app/src/modules/orgs/routes.ts`; review round 2, r2-ops-01).
+`app/src/modules/orgs/routes.ts`, `app/src/modules/webhooks/routes.ts`; review round 2, r2-ops-01; round 3,
+r3-auth-01, -04, -08, -09).
 
 - **Sign-in.** A member signs in with a passkey (user verification required) or a wallet (SIWE, one purpose per
   statement and nonce). A session is a random token, stored hashed, sent as an HttpOnly cookie or a bearer token.
-- **Step-up for privileged actions.** A session alone never adds a credential or performs an owner action. The request
+- **Step-up for privileged actions.** A session alone never adds a credential or performs an owner action: every owner
+  action is in the table below, and every other state-changing route is listed with the reason it needs no step-up in
+  `app/src/modules/auth/stepup.routes.test.ts`, which reads the routes from the mounted app (a new route that is in
+  neither list fails CI) and checks that each step-up route answers 403 `REAUTH_REQUIRED` to an owner session with no
+  proof. The request
   must carry `stepUp`: a passkey assertion (user verification required) from a credential the acting member already
   holds, or a wallet SIWE message with that action's own statement. The client asks
   `POST /v1/auth/step-up/options` with the purpose, the org, the target and the exact body; the challenge (or wallet
@@ -266,15 +319,35 @@ How a member proves who they are, and what a stolen session can and cannot do (`
 | Change a role | `POST /v1/orgs/:id/members/:memberId/role` | owner | `set-role` (the member id) |
 | Change the spending policy | `POST /v1/orgs/:id/policy` | owner | `set-policy` |
 | Create an API key | `POST /v1/orgs/:id/api-keys` | owner | `create-api-key` |
+| Revoke an API key | `POST /v1/orgs/:id/api-keys/:keyId/revoke` | owner | `revoke-api-key` (the key id) |
+| Remove a member (owners and approvers included) | `POST /v1/orgs/:id/members/:memberId/remove` | owner | `remove-member` (the member id) |
+| Create a webhook | `POST /v1/orgs/:id/webhooks` | owner, or an API key with `webhooks:write` | `manage-webhook` (`create`) |
+| Disable a webhook | `POST /v1/orgs/:id/webhooks/:hookId/disable` | owner, or an API key with `webhooks:write` | `manage-webhook` (`disable:<hookId>`) |
+| Rotate a webhook secret | `POST /v1/orgs/:id/webhooks/:hookId/rotate` | owner, or an API key with `webhooks:write` | `manage-webhook` (`rotate:<hookId>`) |
 
+- **What stays session-only, and why.** Sign-in and its challenges and nonces (they prove a credential themselves),
+  step-up options (they change nothing), sign-out and sign-out-everywhere (they only end access), creating an org and
+  accepting an invite (each carries a fresh, purpose-bound credential proof), and the buying routes (checkout quote,
+  order proposals, batches, approval requests) that act within the policy an owner set with a step-up. Approving an
+  order carries the approver's own passkey assertion or wallet signature over it. An API key with `webhooks:write`
+  manages webhooks without a step-up: creating that key needed one, and its changes are audited as the key.
 - **A new passkey joins only what its prover holds.** `passkey/add` adds the new credential only to the memberships
   the proving credential belongs to, not to every membership of the session.
 - **Never the last credential.** Removing a member's last passkey or wallet is refused (409). A credential removed
-  from its last membership has its sessions ended at once. `GET /v1/orgs/:id/members/:memberId/credentials`
+  from its last membership has its sessions ended at once.
+- **Removing a member.** The member loses the org at once (memberships are read per request), and its passkeys and
+  wallets leave with it (the audit row records which): a credential left on no active
+  member anywhere has its sessions ended, and the same wallet or passkey can be added to the org again later. `GET /v1/orgs/:id/members/:memberId/credentials`
   lists them (the member for their own, owners for any member).
 - **Sign out everywhere.** `POST /v1/auth/sessions/revoke-all` ends every session of every credential of the person.
+- **What recovery leaves.** API keys and webhooks belong to the org, not to the credential that confirmed them, so
+  removing a credential or signing out everywhere does not revoke them. Both answers (`confirmedByThisCredential`,
+  `confirmedByYourCredentials`) and their audit rows (`apiKeysLeft`, `webhooksLeft`) list the ones still active whose
+  creation that credential confirmed, for an owner to revoke.
 - **Audit and notice.** Each credential add or remove, API key create or revoke, member add, role change, member
-  removal, policy change and sign-out-everywhere writes an `auth_audit` row (actor, target, the proving credential).
+  removal, policy change, webhook create, disable or rotate, and sign-out-everywhere writes an `auth_audit` row (actor,
+  target, the proving credential; an API key actor is `api_key:<keyId>`). The row is written in the same database
+  transaction as the action: if it cannot be written, the action is rolled back (no unaudited change).
   `GET /v1/orgs/:id/audit` shows owners every row of their org and other members the rows by or about them. Each
   credential add or remove also raises an operator alert keyed to the member (`credential-added:` or
   `credential-removed:`); there is no member email yet.
@@ -288,5 +361,10 @@ How a member proves who they are, and what a stolen session can and cannot do (`
   gives curl the webhook URL as a config on stdin (`curl -K -`). `provision.sh` matches and writes the Redis password
   through a pattern file and awk's environment, never a grep or sed argument (r2-ops-02).
 - **Least environment.** The watch and alert units load only `/etc/kestrel/watch.env` (root:kestrel-watch 0640:
-  health URL, Redis host, port and password file path, webhook URL), written by `provision.sh --watch-env` on each
-  deploy, never `api.env` or `db.env`.
+  health URL, Redis host, port and password file path, webhook URL), never `api.env` or `db.env`.
+- **One source for the alert webhook.** `ALERT_WEBHOOK_URL` is set in `/etc/kestrel/api.env` only. `watch.env` is a
+  derived copy: kestrel-watch and kestrel-alert@ re-sync it as root before every run
+  (`ExecStartPre=-+/usr/local/lib/kestrel/provision.sh --watch-env-sync`; it rewrites the file only when api.env or
+  redis.pass changed, and a failed sync never stops the alert run), and `provision.sh --watch-env` writes it on each
+  deploy. A rotated webhook therefore reaches the Redis-independent watch within a minute, with no deploy (r3-auth-02;
+  `app/scripts/server/watch-env-sync.test.sh`).

@@ -10,6 +10,8 @@
 #                                  copy, /usr/local/lib/kestrel/provision.sh, for each release)
 #   provision.sh --watch-env       (re)write /etc/kestrel/watch.env (root:kestrel-watch 0640) and watch-redis.pass
 #                                  (kestrel-watch 0600) for kestrel-watch; deploy.sh calls it for each release
+#   provision.sh --watch-env-sync  the same, silent when nothing changed: kestrel-watch and kestrel-alert@ run it as
+#                                  root before each check (ExecStartPre=-+), so api.env stays the one place to edit
 #   provision.sh --set-domain <domain>   fill the __DOMAIN__ placeholders of api.env and stage the Caddy site
 #   provision.sh --enable-caddy    after DNS: import the staged site, validate, reload Caddy
 #   provision.sh --geoip           (re)install the pinned country database only (the card country check)
@@ -45,13 +47,14 @@ GEOIP_URL=https://download.db-ip.com/free/dbip-country-lite-2026-12.mmdb.gz
 GEOIP_SHA256=377db6bea7629904eace4bfc84291d1bf9008bc05c71a1b24af2ffa37b10c521
 GEOIP_DIR=/var/lib/kestrel-geoip; GEOIP_FILE=dbip-country-lite.mmdb
 GEOIP_MONTH="${GEOIP_URL##*dbip-country-lite-}"; GEOIP_MONTH="${GEOIP_MONTH%.mmdb.gz}"
-MODE=full; DOMAIN=""; REPO_URL=""; OPS_USER=kestrel-ops
-usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; }
+MODE=full; DOMAIN=""; REPO_URL=""; OPS_USER=kestrel-ops; SYNC=0
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --preflight) MODE=preflight; shift ;;
     --units-only) MODE=units; shift ;;
     --watch-env) MODE=watchenv; shift ;;
+    --watch-env-sync) MODE=watchenv; SYNC=1; shift ;;
     --enable-caddy) MODE=caddy; shift ;;
     --deploy-key) MODE=deploykey; shift ;;
     --geoip) MODE=geoip; shift ;;
@@ -93,13 +96,18 @@ install_units() {
 
 # kestrel-watch's own environment (r2-ops-02): only the keys it needs, so the watch and alert units never load api.env
 # or db.env. The Redis password is a copy of redis.pass the watch user can read (0600), named by path, never a value
-# here; the webhook URL comes from api.env (empty: alerts are only logged). Rewritten on each run, nothing printed.
+# here; the webhook URL comes from api.env (empty: alerts are only logged). Nothing secret is printed.
+# r3-auth-02: api.env is the single place to set ALERT_WEBHOOK_URL. kestrel-watch.service and kestrel-alert@.service
+# run `provision.sh --watch-env-sync` as root before each run (ExecStartPre=-+), so a changed webhook reaches the watch
+# within a minute with no deploy. The file is replaced only when its content changes; --watch-env-sync is then silent.
 write_watch_env() {
   local hook t own_w=() own_p=()
   [[ -z "${KESTREL_TEST_ROOT:-}" ]] && { own_w=(-o root -g kestrel-watch); own_p=(-o kestrel-watch -g kestrel-watch); }
   install -d -m 0755 ${OWN[@]+"${OWN[@]}"} "$ETC"
   if [[ -s "$ETC/redis.pass" ]]; then
-    install -m 0600 ${own_p[@]+"${own_p[@]}"} "$ETC/redis.pass" "$ETC/watch-redis.pass"
+    if [[ "$SYNC" == 0 ]] || ! cmp -s "$ETC/redis.pass" "$ETC/watch-redis.pass"; then
+      install -m 0600 ${own_p[@]+"${own_p[@]}"} "$ETC/redis.pass" "$ETC/watch-redis.pass"
+    fi
   else
     say "WARNING: $ETC/redis.pass is missing: the watch pings Redis without a password (and alerts)"
   fi
@@ -111,10 +119,11 @@ write_watch_env() {
     printf 'REDIS_HOST=127.0.0.1\nREDIS_PORT=6379\nREDIS_PASS_FILE=%s\n' "$ETC/watch-redis.pass"
     printf 'ALERT_WEBHOOK_URL=%s\n' "$hook"
   } >"$t"
+  unset hook
+  if [[ "$SYNC" == 1 ]] && cmp -s "$t" "$ETC/watch.env"; then rm -f "$t"; return 0; fi
   chmod 0640 "$t"
   [[ ${#own_w[@]} == 0 ]] || chown root:kestrel-watch "$t"
   mv -f "$t" "$ETC/watch.env"
-  unset hook
   say "watch.env: health URL, Redis host/port/password file, webhook $([[ -n "$(awk -F= '/^ALERT_WEBHOOK_URL=./{print 1}' "$ETC/watch.env")" ]] && echo set || echo 'not set (alerts only logged)') ($ETC/watch.env, 0640)"
 }
 

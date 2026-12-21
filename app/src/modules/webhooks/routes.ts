@@ -3,15 +3,26 @@ import { z } from 'zod';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
 import { enforceLimit } from '../../lib/ratelimit';
+import { type AuditActor, type AuditInput, writeAudit } from '../auth/audit';
 import { type Actor, type AuthEnv, jsonBody, readSession } from '../auth/http';
 import { membershipsOf } from '../auth/service';
+import { requireStepUp, type StepUpResult } from '../auth/stepup';
 import { authenticateKey } from '../orgs/apikeys';
 import { ORG_ID } from '../orgs/repository';
 import { WEBHOOK_EVENTS } from './events';
-import { createEndpoint, disableEndpoint, listEndpoints, rotateSecret } from './repository';
+import {
+  type AuditHook,
+  createEndpoint,
+  disableEndpoint,
+  findEndpoint,
+  listEndpoints,
+  rotateSecret,
+} from './repository';
 
 // /v1/orgs/:id/webhooks (spec section 5): an org owner signed in, or an API key of that org with `webhooks:write`.
-// The signing secret is in the answer to create and rotate only.
+// The signing secret is in the answer to create and rotate only. r3-auth-01: an owner session confirms each change
+// (create, disable, rotate) with a step-up (purpose manage-webhook, target `create` or `<action>:<hookId>`); an API
+// key with webhooks:write acts as before. Every change writes an auth_audit row in its own transaction.
 
 const CreateBody = z.object({
   url: z.string().trim().min(1).max(2048),
@@ -19,6 +30,7 @@ const CreateBody = z.object({
 });
 
 const SCOPE = 'webhooks:write';
+const EmptyBody = z.preprocess((v) => v ?? {}, z.object({}).strict());
 const ORG_API_LIMIT_PER_MIN = 600;
 
 /**
@@ -59,6 +71,37 @@ async function allowWebhooks(c: Context<AuthEnv>): Promise<Actor> {
   return a;
 }
 
+/** The step-up of an owner session for one webhook change; null for an API key (its scope is the permission). */
+function confirm(c: Context<AuthEnv>, a: Actor, target: string): Promise<StepUpResult | null> {
+  if (a.via === 'api_key') return Promise.resolve(null);
+  return requireStepUp(c, { purpose: 'manage-webhook', orgId: a.orgId, memberIds: [a.memberId], target });
+}
+
+/** The audit row of a webhook change, written by the repository inside the change's transaction. */
+function auditOf(
+  c: Context<AuthEnv>,
+  a: Actor,
+  action: 'webhook.create' | 'webhook.disable' | 'webhook.rotate',
+  proof: StepUpResult | null,
+  extra: Record<string, unknown> = {},
+): AuditHook {
+  const principal = c.get('principal');
+  const actor: AuditActor =
+    a.via === 'api_key' ? { kind: 'api_key', id: a.keyId ?? 'unknown' } : (principal as AuditActor);
+  if (!actor) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
+  return async (tx, e) => {
+    const row: AuditInput = {
+      orgId: a.orgId,
+      actorMemberId: a.memberId,
+      actor,
+      action,
+      proof: proof ? { kind: proof.kind, id: proof.id } : null,
+      detail: { webhookId: e.webhookId, url: e.url, events: e.events, via: a.via, ...extra },
+    };
+    await writeAudit([row], tx);
+  };
+}
+
 export function webhookRoutes(app: Hono<Env>): void {
   const r = new Hono<AuthEnv>();
   r.use('/v1/orgs/:id/webhooks', readSession);
@@ -78,8 +121,13 @@ export function webhookRoutes(app: Hono<Env>): void {
       c,
       CreateBody,
       `Send an https url and the events to receive (${WEBHOOK_EVENTS.join(', ')}).`,
+      { stepUp: true },
     );
-    const created = await createEndpoint({ orgId: a.orgId, url: b.url, events: b.events });
+    const proof = await confirm(c, a, 'create');
+    const created = await createEndpoint(
+      { orgId: a.orgId, url: b.url, events: b.events },
+      auditOf(c, a, 'webhook.create', proof),
+    );
     return c.json({ ...created, notice: 'Copy this signing secret now. Kestrel cannot show it again.' }, 201);
   });
 
@@ -90,12 +138,22 @@ export function webhookRoutes(app: Hono<Env>): void {
 
   r.post('/v1/orgs/:id/webhooks/:hookId/disable', async (c) => {
     const a = await allowWebhooks(c);
-    return c.json(await disableEndpoint(a.orgId, c.req.param('hookId')));
+    const hookId = c.req.param('hookId');
+    await jsonBody(c, EmptyBody, 'Send no fields other than stepUp.', { stepUp: true });
+    await findEndpoint(a.orgId, hookId);
+    const proof = await confirm(c, a, `disable:${hookId}`);
+    return c.json(
+      await disableEndpoint(a.orgId, hookId, 'owner', new Date(), auditOf(c, a, 'webhook.disable', proof)),
+    );
   });
 
   r.post('/v1/orgs/:id/webhooks/:hookId/rotate', async (c) => {
     const a = await allowWebhooks(c);
-    const rotated = await rotateSecret(a.orgId, c.req.param('hookId'));
+    const hookId = c.req.param('hookId');
+    await jsonBody(c, EmptyBody, 'Send no fields other than stepUp.', { stepUp: true });
+    await findEndpoint(a.orgId, hookId);
+    const proof = await confirm(c, a, `rotate:${hookId}`);
+    const rotated = await rotateSecret(a.orgId, hookId, new Date(), auditOf(c, a, 'webhook.rotate', proof));
     return c.json({ ...rotated, notice: 'Copy this signing secret now. The previous one no longer signs.' });
   });
 

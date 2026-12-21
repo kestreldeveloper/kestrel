@@ -1,26 +1,30 @@
-import { and, desc, eq, lt, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or } from 'drizzle-orm';
 import { type DbOrTx, getDb } from '../../db/client';
-import { type AuthAuditAction, authAudit } from '../../db/schema';
+import { type AuthAuditAction, apiKeys, authAudit, webhookEndpoints } from '../../db/schema';
 import { sendAlert } from '../../lib/alerts';
 import { logger } from '../../lib/logger';
 import type { Principal } from './service';
 
 // Security audit rows (r2-ops-01): credential adds and removals, owner actions (API keys, members, roles, policy) and
-// "sign out everywhere". A credential add also raises a notice: an alert to the operator channel (one per credential)
+// "sign out everywhere", webhook changes (r3-auth-01). The row is written in the same transaction as the action
+// (r3-auth-08): pass the action's `tx` to writeAudit, so an action without its row never commits. A credential add also raises a notice: an alert to the operator channel (one per credential)
 // and the row itself, which the member and the org's owners read at GET /v1/orgs/:id/audit. Members have no email
 // address in Kestrel, so the alert channel and the audit list are the notice.
+
+/** Who acted: the session's credential, or (webhooks with `webhooks:write`) an API key. */
+export type AuditActor = Principal | { kind: 'api_key'; id: string };
 
 export type AuditInput = {
   orgId: string | null;
   actorMemberId?: string | null;
-  actor: Principal;
+  actor: AuditActor;
   action: AuthAuditAction;
   targetMemberId?: string | null;
   proof?: { kind: 'passkey' | 'wallet'; id: string } | null;
   detail?: Record<string, unknown>;
 };
 
-export const principalTag = (p: Principal): string =>
+export const principalTag = (p: AuditActor): string =>
   `${p.kind}:${p.kind === 'wallet' ? p.id.toLowerCase() : p.id}`;
 
 export async function writeAudit(rows: AuditInput[], db: DbOrTx = getDb()): Promise<void> {
@@ -60,7 +64,12 @@ export async function noticeCredentialChange(
     try {
       await auditDeps.notify(
         `credential-${kind}:${r.orgId}:${r.memberId}:${credential.slice(0, 16)}`,
-        `A sign-in credential was ${kind} for a member. If the member did not do this, remove it and sign out everywhere.`,
+        kind === 'added'
+          ? 'A sign-in credential was added for a member. If the member did not do this, remove it and sign out ' +
+              'everywhere, then revoke the API keys and webhooks it confirmed (GET /v1/orgs/:id/audit, rows ' +
+              'api_key.create and webhook.create with this proof; the remove answer lists them).'
+          : 'A sign-in credential was removed from a member. The API keys and webhooks it confirmed stay until an ' +
+              'owner revokes them (the remove answer and the audit row list them).',
         {
           orgId: r.orgId,
           memberId: r.memberId,
@@ -118,4 +127,68 @@ export async function listAudit(
     detail: r.detail,
     at: r.ts.toISOString(),
   }));
+}
+
+export type MadeWith = {
+  apiKeys: { orgId: string; keyId: string; name: string }[];
+  webhooks: { orgId: string; webhookId: string; url: string }[];
+};
+
+/**
+ * r3-auth-09: the API keys and webhooks, still active, whose creation was confirmed (step-up proof) by one of these
+ * credentials, in these orgs. They belong to the org, not to the credential, so removing the credential or signing
+ * out everywhere leaves them: the answer and the audit row list them so an owner can revoke them.
+ */
+export async function madeWith(
+  orgIds: string[],
+  credentials: Principal[],
+  db: DbOrTx = getDb(),
+): Promise<MadeWith> {
+  const out: MadeWith = { apiKeys: [], webhooks: [] };
+  if (orgIds.length === 0 || credentials.length === 0) return out;
+  const tags = new Set(credentials.map((p) => principalTag(p)));
+  const rows = await db
+    .select({
+      orgId: authAudit.orgId,
+      action: authAudit.action,
+      kind: authAudit.proofKind,
+      id: authAudit.proofId,
+      detail: authAudit.detail,
+    })
+    .from(authAudit)
+    .where(
+      and(
+        inArray(authAudit.orgId, orgIds),
+        inArray(authAudit.action, ['api_key.create', 'webhook.create']),
+        inArray(
+          authAudit.proofId,
+          credentials.map((p) => (p.kind === 'wallet' ? p.id.toLowerCase() : p.id)),
+        ),
+      ),
+    );
+  const keyIds: string[] = [];
+  const hookIds: string[] = [];
+  for (const r of rows) {
+    if (!r.kind || !r.id || !tags.has(principalTag({ kind: r.kind, id: r.id }))) continue;
+    const d = (r.detail ?? {}) as { keyId?: unknown; webhookId?: unknown };
+    if (r.action === 'api_key.create' && typeof d.keyId === 'string') keyIds.push(d.keyId);
+    if (r.action === 'webhook.create' && typeof d.webhookId === 'string') hookIds.push(d.webhookId);
+  }
+  if (keyIds.length)
+    out.apiKeys = await db
+      .select({ orgId: apiKeys.orgId, keyId: apiKeys.id, name: apiKeys.name })
+      .from(apiKeys)
+      .where(and(inArray(apiKeys.id, keyIds), inArray(apiKeys.orgId, orgIds), isNull(apiKeys.revokedAt)));
+  if (hookIds.length)
+    out.webhooks = await db
+      .select({ orgId: webhookEndpoints.orgId, webhookId: webhookEndpoints.id, url: webhookEndpoints.url })
+      .from(webhookEndpoints)
+      .where(
+        and(
+          inArray(webhookEndpoints.id, hookIds),
+          inArray(webhookEndpoints.orgId, orgIds),
+          eq(webhookEndpoints.active, true),
+        ),
+      );
+  return out;
 }

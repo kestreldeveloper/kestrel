@@ -12,7 +12,7 @@ import { closeRedis, getRedis } from '../../lib/redis';
 import { softAuthenticator } from '../accounts/testkit';
 import { openApiDocument } from '../api/openapi';
 import { authSettings } from '../auth/service';
-import { withStepUp } from '../auth/stepup.testkit';
+import { signOwnerAction, withStepUp } from '../auth/stepup.testkit';
 import { transition, updateCardStatus } from '../orders/repository';
 import { decryptSecret, encryptSecret, signatureHeader, webhookKeySettings } from './crypto';
 import { type EmitJob, emitBatchCompleted, JOB_DRAIN, JOB_EMIT, WEBHOOK_EVENTS, webhookDeps } from './events';
@@ -35,7 +35,16 @@ async function call(method: string, path: string, body?: unknown, token?: string
   });
   return { status: r.status, body: (await r.json().catch(() => ({}))) as Body };
 }
-const post = (path: string, body: unknown = {}, token?: string) => call('POST', path, body, token);
+/** POST; an owner action (r3-auth-01: webhook changes too) carries the owner's step-up, as the console sends it. */
+const post = async (path: string, body: unknown = {}, token?: string) => {
+  const auth = token ? owners.get(token) : undefined;
+  return call(
+    'POST',
+    path,
+    await signOwnerAction(app, path, body, token, auth ? { auth } : undefined),
+    token,
+  );
+};
 const get = (path: string, token?: string) => call('GET', path, undefined, token);
 
 /** The owner passkey behind each owner session (owner actions carry a step-up, r2-ops-01). */

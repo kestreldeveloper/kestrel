@@ -59,7 +59,9 @@ export async function decodeAndSend(opts: {
   check();
   if (!opts.stillValid()) throw new Error('The price lock ended before signing. Get a new quote.');
 
-  if (await supportsAtomic(opts.account, opts.chainId)) {
+  // An ETH fee is a plain transfer the server can only find as its own transaction (never inside a batch), so ETH
+  // orders are always sent one by one, even by wallets that can batch.
+  if (opts.unit !== 'ETH' && (await supportsAtomic(opts.account, opts.chainId))) {
     check();
     opts.onStep('Confirm the batch in your wallet');
     const { id } = await sendCalls(wagmiConfig, {

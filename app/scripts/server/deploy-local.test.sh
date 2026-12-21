@@ -221,6 +221,10 @@ check "fault drill: each fault gives exactly one message, one reminder an hour, 
 if bash "$HERE/watch-secrets.test.sh" >"$T/wsec.out" 2>&1; then wrc=0; else wrc=1; fi
 sed 's/^/  watch-secrets: /' "$T/wsec.out"
 check "kestrel-watch puts no secret on a command line and its units load only watch.env (r2-ops-02)" '[[ $wrc == 0 ]]'
+# shellcheck disable=SC2034  # src is read by check (eval)
+if bash "$HERE/watch-env-sync.test.sh" "$HERE" >"$T/wsync.out" 2>&1; then src=0; else src=1; fi
+sed 's/^/  watch-env-sync: /' "$T/wsync.out"
+check "kestrel-watch and kestrel-alert@ take ALERT_WEBHOOK_URL from api.env at each run, no deploy (r3-auth-02)" '[[ $src == 0 ]]'
 
 echo
 echo "deploy-local.test.sh: $pass passed, $fail failed"

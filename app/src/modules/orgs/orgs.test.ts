@@ -376,11 +376,11 @@ describe('members and roles', () => {
     expect(
       (await post(`/v1/orgs/${o.orgId}/members/${o.ownerId}/role`, { role: 'viewer' }, o.token)).status,
     ).toBe(200);
-    // a removed member loses access at once
+    // a removed member loses access at once; with no membership left its sessions end too (r3-auth-04)
     expect(
       (await post(`/v1/orgs/${o.orgId}/members/${buyer.memberId}/remove`, {}, approver.token)).status,
     ).toBe(200);
-    expect((await get(`/v1/orgs/${o.orgId}`, buyer.token)).status).toBe(403);
+    expect((await get(`/v1/orgs/${o.orgId}`, buyer.token)).status).toBe(401);
   });
 
   test('a member of one org cannot read another', async () => {

@@ -185,7 +185,11 @@ describe('r2-money-01: a stranger cannot spend a wallet daily window', () => {
     expect(holds).toBe(0);
   });
 
-  test('a deposit sent by another address counts on the sender, never on the named buyer', async () => {
+  // Superseded by r3-money-01: the sender (tx.from) is a bundler or relayer for smart wallets, never a key. The deposit
+  // and the fee here move the BUYER's own USDG, so the paid card counts on the buyer and on nothing else. A stranger
+  // funding a deposit that names the victim does not land at all (no fee Transfer from the victim): see
+  // velocity.r3.regression.test.ts.
+  test('a payment of the buyer funds relayed by another address counts on the buyer, never on the sender', async () => {
     const victim = wallet(6);
     const stranger = wallet(66);
     const r = await quote({ buyer: victim, email: 'proxy@junk.example', ip: '198.51.100.31' });
@@ -195,11 +199,11 @@ describe('r2-money-01: a stranger cannot spend a wallet daily window', () => {
       (await getRedis().zrange(velocity.velocityKey('w', w), '0', '-1')).filter((m) => m.startsWith('c|'))
         .length;
     console.log(
-      `[r2-money-01] proxy deposit: order ${status}; victim committed ${await c(victim)}, sender ${await c(stranger)}`,
+      `[r2-money-01] relayed payment: order ${status}; buyer committed ${await c(victim)}, sender ${await c(stranger)}`,
     );
     expect(status).toBe('landed');
-    expect(await c(victim)).toBe(0); // defcc68: 1
-    expect(await c(stranger)).toBe(1);
+    expect(await c(victim)).toBe(1);
+    expect(await c(stranger)).toBe(0); // c61b131: 1 (counted on tx.from)
   });
 
   test('a payment past the wallet limit lands (it is on chain) and is held for review, never counted over the limit', async () => {

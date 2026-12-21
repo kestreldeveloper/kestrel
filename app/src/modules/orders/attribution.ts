@@ -46,8 +46,6 @@ export type MatchResult =
       path: 'batch' | 'contract';
       block: bigint;
       txHashes: string[];
-      /** The sender (tx.from, lowercased) of each deposit transaction; null when the transaction was unreadable. */
-      senders: (string | null)[];
     }
   | {
       ok: false;
@@ -191,11 +189,7 @@ export function matchPayment(
   const done = (path: 'batch' | 'contract'): MatchResult => {
     let block = 0n;
     for (const c of claims) if (c.block > block) block = c.block;
-    const senders = [...depositTxs].map((h) => {
-      const tx = sent.find((t) => eq(t.hash, h))?.tx;
-      return tx ? tx.from.toLowerCase() : null;
-    });
-    return { ok: true, claims, path, block, txHashes: [...new Set(claims.map((c) => c.txHash))], senders };
+    return { ok: true, claims, path, block, txHashes: [...new Set(claims.map((c) => c.txHash))] };
   };
 
   // Contract path: the deposit's own receipt carries a CheckoutReceipt from the configured checkout. Then the r1a
@@ -254,11 +248,15 @@ export function matchPayment(
     }
   }
 
+  // r3-money-01: the fee from the payer is what proves the buyer's own funds moved (the paid card is counted on the
+  // buyer). A zero fee proves nothing, so production refuses KESTREL_FEE_BPS=0 at boot (config.ts).
   if (x.fee.amount === 0n) return done('batch');
   const feeOrderId = x.rows.length === 1 ? (x.rows[0] as ExpectRow).orderId : null;
   if (x.asset === 'ETH') {
     // A plain ETH transfer leaves no log: the fee is a whole transaction from the payer to the fee Safe carrying
-    // exactly the fee and nothing else. Claimed by its hash (log index -1).
+    // exactly the fee and nothing else. Claimed by its hash (log index -1). An ETH fee inside a wallet batch (EIP-5792,
+    // EIP-7702 or ERC-4337) is an internal call no log shows and the public RPC cannot trace, so it never matches here:
+    // the ETH quote refuses `atomic: true` and the site sends ETH calls one by one (r3 side observation).
     const fee = sent.find(
       (s) =>
         s.tx !== null &&

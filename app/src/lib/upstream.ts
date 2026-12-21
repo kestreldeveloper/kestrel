@@ -9,7 +9,8 @@ import { getRedis } from './redis';
 //           orders expiring cannot take the calls a paid order needs; it has its own per-minute cap
 //   public  everything else, above all public quotes (the default outside a job)
 // Fulfilment may use the whole budget. Every other lane stops at the budget minus the fulfilment reserve, so no amount
-// of public load can take the calls a paid order needs.
+// of public load can take the calls a paid order needs. A lane may also have a floor (review r3-money-03: the expiry
+// lane's): every OTHER non-fulfil lane stops that much lower, so public quotes can never take the floor's calls.
 
 export type Lane = 'fulfil' | 'public' | 'topups' | 'expiry';
 
@@ -55,17 +56,24 @@ export async function takePermit(windows: { key: string; cap: number }[]): Promi
 }
 
 /**
- * The windows a call in `lane` must fit: the service's whole budget for fulfilment, the budget minus the reserve for
- * any other lane, plus the lane's own cap when it has one.
+ * The windows a call in `lane` must fit: the service's whole budget for fulfilment, the budget minus the reserve (and
+ * minus the floors of the other lanes) for any other lane, plus the lane's own cap when it has one.
  */
 export function laneWindows(
   service: string,
   lane: Lane,
-  b: { perMin: number; fulfilReserve: number; laneCaps?: Partial<Record<Lane, number>> },
+  b: {
+    perMin: number;
+    fulfilReserve: number;
+    laneCaps?: Partial<Record<Lane, number>>;
+    laneFloors?: Partial<Record<Lane, number>>;
+  },
 ): { key: string; cap: number }[] {
   const global = `${service}:budget`;
   if (lane === 'fulfil') return [{ key: global, cap: b.perMin }];
-  const out = [{ key: global, cap: b.perMin - Math.max(0, b.fulfilReserve) }];
+  let floors = 0;
+  for (const [l, f] of Object.entries(b.laneFloors ?? {})) if (l !== lane) floors += Math.max(0, f ?? 0);
+  const out = [{ key: global, cap: b.perMin - Math.max(0, b.fulfilReserve) - floors }];
   const own = b.laneCaps?.[lane];
   if (own !== undefined) out.push({ key: `${service}:budget:${lane}`, cap: own });
   return out;

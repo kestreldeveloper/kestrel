@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { and, desc, eq, isNull, lt, or } from 'drizzle-orm';
 import type { Context } from 'hono';
 import { config } from '../../config';
-import { getDb } from '../../db/client';
+import { type DbOrTx, getDb } from '../../db/client';
 import { apiKeys, orgMembers } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
@@ -50,17 +50,20 @@ const view = (k: typeof apiKeys.$inferSelect): ApiKeyView => ({
 });
 
 /** Creates a key and its api member. The returned `key` is the only time the full key exists outside the caller. */
-export async function createApiKey(input: {
-  orgId: string;
-  name: string;
-  scopes: ApiScope[];
-  rateLimitPerMin?: number;
-  createdBy: string;
-}): Promise<ApiKeyView & { key: string }> {
+export async function createApiKey(
+  input: {
+    orgId: string;
+    name: string;
+    scopes: ApiScope[];
+    rateLimitPerMin?: number;
+    createdBy: string;
+  },
+  db: DbOrTx = getDb(),
+): Promise<ApiKeyView & { key: string }> {
   const key = `kst_${randomBytes(30).toString('base64url')}`;
   const keyId = newId('key');
   const memberId = newId('mem');
-  const row = await getDb().transaction(async (tx) => {
+  const row = await db.transaction(async (tx) => {
     await tx.insert(orgMembers).values({
       id: memberId,
       orgId: input.orgId,
@@ -97,9 +100,14 @@ export async function listApiKeys(orgId: string): Promise<ApiKeyView[]> {
 }
 
 /** Revokes a key (and its api member). Idempotent for a key of this org; unknown keys are NOT_FOUND. */
-export async function revokeApiKey(orgId: string, keyId: string, now = new Date()): Promise<ApiKeyView> {
+export async function revokeApiKey(
+  orgId: string,
+  keyId: string,
+  now = new Date(),
+  db: DbOrTx = getDb(),
+): Promise<ApiKeyView> {
   if (!KEY_ID.test(keyId)) throw new AppError('NOT_FOUND', 'API key not found.');
-  return getDb().transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     const [k] = await tx
       .select()
       .from(apiKeys)

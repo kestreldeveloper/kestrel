@@ -51,16 +51,41 @@ export async function withStepUp(
   return { ...body, stepUp: { message, signature: await a.signer.account.signMessage({ message }) } };
 }
 
-const OWNER_ACTIONS: [RegExp, 'add-member' | 'set-role' | 'set-policy' | 'create-api-key'][] = [
-  [/^\/v1\/orgs\/([^/]+)\/members$/, 'add-member'],
-  [/^\/v1\/orgs\/([^/]+)\/members\/([^/]+)\/role$/, 'set-role'],
-  [/^\/v1\/orgs\/([^/]+)\/policy$/, 'set-policy'],
-  [/^\/v1\/orgs\/([^/]+)\/api-keys$/, 'create-api-key'],
+type OwnerAction = {
+  re: RegExp;
+  purpose: StepUpPurpose;
+  /** The step-up target from the path's captures (m[1] is the org id). */
+  target: (m: RegExpMatchArray) => string | null;
+};
+
+/** Every owner route with a step-up (r2-ops-01, r3-auth-01), and the target it binds. */
+export const OWNER_ACTIONS: OwnerAction[] = [
+  { re: /^\/v1\/orgs\/([^/]+)\/members$/, purpose: 'add-member', target: () => null },
+  { re: /^\/v1\/orgs\/([^/]+)\/members\/([^/]+)\/role$/, purpose: 'set-role', target: (m) => m[2] ?? null },
+  {
+    re: /^\/v1\/orgs\/([^/]+)\/members\/([^/]+)\/remove$/,
+    purpose: 'remove-member',
+    target: (m) => m[2] ?? null,
+  },
+  { re: /^\/v1\/orgs\/([^/]+)\/policy$/, purpose: 'set-policy', target: () => null },
+  { re: /^\/v1\/orgs\/([^/]+)\/api-keys$/, purpose: 'create-api-key', target: () => null },
+  {
+    re: /^\/v1\/orgs\/([^/]+)\/api-keys\/([^/]+)\/revoke$/,
+    purpose: 'revoke-api-key',
+    target: (m) => m[2] ?? null,
+  },
+  { re: /^\/v1\/orgs\/([^/]+)\/webhooks$/, purpose: 'manage-webhook', target: () => 'create' },
+  {
+    re: /^\/v1\/orgs\/([^/]+)\/webhooks\/([^/]+)\/(disable|rotate)$/,
+    purpose: 'manage-webhook',
+    target: (m) => `${m[3]}:${m[2]}`,
+  },
 ];
 
 /**
- * For a test's own `post` helper: when `path` is an owner action (add member, role, policy, API key) and the token's
- * signer is known, the body with a step-up for it; otherwise the body unchanged (the route then refuses as it should).
+ * For a test's own `post` helper: when `path` is an owner action with a step-up and the token's signer is known, the
+ * body with a step-up for it; otherwise the body unchanged (the route then refuses as it should). An undefined body
+ * counts as `{}` for the body-less owner actions (remove a member, revoke a key, disable or rotate a webhook).
  */
 export async function signOwnerAction(
   app: AppLike,
@@ -69,15 +94,17 @@ export async function signOwnerAction(
   token: string | undefined,
   signer: StepUpSigner | undefined,
 ): Promise<unknown> {
-  const action = OWNER_ACTIONS.find(([re]) => re.test(path));
-  if (!action || !token || !signer || !body || typeof body !== 'object' || Array.isArray(body)) return body;
-  const m = path.match(action[0]) ?? [];
+  const action = OWNER_ACTIONS.find((x) => x.re.test(path));
+  const b = body ?? {};
+  if (!action || !token || !signer || typeof b !== 'object' || Array.isArray(b)) return body;
+  if ('stepUp' in (b as Record<string, unknown>)) return body; // already confirmed by the caller
+  const m = path.match(action.re) ?? ([] as unknown as RegExpMatchArray);
   return withStepUp(app, {
     token,
     signer,
-    purpose: action[1],
+    purpose: action.purpose,
     orgId: m[1] ?? null,
-    target: action[1] === 'set-role' ? (m[2] ?? null) : null,
-    body: body as Record<string, unknown>,
+    target: action.target(m),
+    body: b as Record<string, unknown>,
   }).catch(() => body);
 }

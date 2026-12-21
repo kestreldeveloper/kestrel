@@ -733,6 +733,10 @@ export const AUTH_AUDIT_ACTIONS = [
   'member.remove',
   'policy.set',
   'sessions.revoke_all',
+  // r3-auth-01: webhook changes (owner sessions with a step-up, or a webhooks:write API key)
+  'webhook.create',
+  'webhook.disable',
+  'webhook.rotate',
 ] as const;
 export type AuthAuditAction = (typeof AUTH_AUDIT_ACTIONS)[number];
 

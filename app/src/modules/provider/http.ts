@@ -18,7 +18,17 @@ export const httpSettings = {
   fulfilReservePerMin: () => config.PROVIDER_FULFIL_RESERVE_PER_MIN,
   /** The `expiry` lane's own cap (expiring unpaid orders), inside the non-reserved part. */
   expiryPerMin: () => config.PROVIDER_EXPIRY_PER_MIN,
+  /** r3-money-03: calls per minute only the expiry lane may use (public quotes stop below them). */
+  expiryFloorPerMin: () => config.PROVIDER_EXPIRY_FLOOR_PER_MIN,
 };
+
+/** The Provider's per-minute budget split by lane (lib/upstream.ts). */
+export const providerBudget = () => ({
+  perMin: httpSettings.ratePerMin(),
+  fulfilReserve: httpSettings.fulfilReservePerMin(),
+  laneCaps: { expiry: httpSettings.expiryPerMin() },
+  laneFloors: { expiry: httpSettings.expiryFloorPerMin() },
+});
 
 const FORK_CHAIN_IDS: readonly number[] = [31337];
 const LOOPBACK = new Set(['127.0.0.1', 'localhost']);
@@ -72,13 +82,7 @@ export async function providerRequest(
     url = `${base.origin}${prefix}${path}`;
     // the budget is split by lane (lib/upstream.ts): a public quote flood never takes fulfilment's reserve
     if ((await redis.exists('provider:cooldown')) === 1) throw new ProviderError('not_sent', 'rate');
-    const allowed = await takePermit(
-      laneWindows('provider', currentLane(), {
-        perMin: httpSettings.ratePerMin(),
-        fulfilReserve: httpSettings.fulfilReservePerMin(),
-        laneCaps: { expiry: httpSettings.expiryPerMin() },
-      }),
-    );
+    const allowed = await takePermit(laneWindows('provider', currentLane(), providerBudget()));
     if (!allowed) throw new ProviderError('not_sent', 'rate');
     // a signature is never sent twice: an identical request in the same second waits for the next second
     for (let attempt = 0; ; attempt++) {

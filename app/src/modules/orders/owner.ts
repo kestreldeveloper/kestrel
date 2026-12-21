@@ -206,10 +206,15 @@ export async function attachPayment(
         });
     },
   });
-  // r2-money-01: the paid card counts on the sender's wallet window. The owner already decided, so a wallet past its
-  // limit is only logged here, and the landed step sees this answer and does not send the order back to review.
-  const sender = m.senders.find((s) => s !== null) ?? order.payerAddress;
-  await countPaidCard({ orderId, buyer: order.payerAddress, payer: sender, micros: order.amountMicros })
+  // r3-money-01: the paid card counts on the buyer's wallet window. The owner already decided, so a wallet past its
+  // limit is only logged here, and the landed step sees this answer (owner_over) and does not send it back to review.
+  await countPaidCard({
+    orderId,
+    buyer: order.payerAddress,
+    micros: order.amountMicros,
+    orgId: order.orgId,
+    owner: true,
+  })
     .then((r) => {
       if (r === 'over_limit') logger.warn({ orderId }, 'attached payment is past the wallet limit');
     })
