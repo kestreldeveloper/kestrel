@@ -1,0 +1,6 @@
+[Unit]
+Description=Kestrel developer sandbox (API and worker), separate from kestrel.target
+Wants=kestrel-sandbox-api.service kestrel-sandbox-worker.service
+
+[Install]
+WantedBy=multi-user.target

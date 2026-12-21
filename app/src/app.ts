@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { config } from './config';
+import { environmentSettings } from './lib/environment';
 import { AppError } from './lib/errors';
 import { type Env, jsonError, notFound, requestId } from './lib/http';
 import { idempotency } from './lib/idempotency';
@@ -22,6 +23,7 @@ import { orgRoutes } from './modules/orgs/routes';
 import { providerWebhooks } from './modules/provider/webhooks';
 import { receiptRoutes } from './modules/receipts/routes';
 import { lastAnchoredHour } from './modules/receipts/store';
+import { sandboxRoutes } from './modules/sandbox/routes';
 import { mountLedgerRoutes } from './modules/settlement/routes';
 import { webhookRoutes } from './modules/webhooks/routes';
 
@@ -106,6 +108,7 @@ export function createApp() {
     const receiptAnchor = await healthSettings.receiptAnchor();
     return c.json({
       ok: true,
+      environment: environmentSettings.env(),
       chainId: config.CHAIN_ID,
       version: config.APP_VERSION,
       nodeEnv: config.NODE_ENV,
@@ -131,6 +134,8 @@ export function createApp() {
     '/v1/checkout/:id/topup',
   ])
     app.use(path, idempotency());
+  // the developer sandbox only (a no-op on the live API): simulated orders, and no real quote or payment call
+  sandboxRoutes(app);
   providerWebhooks(app);
   checkoutRoutes(app);
   authRoutes(app);

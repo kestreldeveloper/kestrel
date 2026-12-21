@@ -1,5 +1,6 @@
 import type { Hono } from 'hono';
 import { config } from '../../config';
+import { isSandbox } from '../../lib/environment';
 import type { Env } from '../../lib/http';
 
 // Public API description (OpenAPI 3.1). The test in openapi.test.ts fails if a path here is not served, so the
@@ -778,6 +779,88 @@ function webhookPaths() {
   };
 }
 
+/** Served by the sandbox only, so documented by the sandbox only. */
+function sandboxPaths() {
+  const view = {
+    type: 'object',
+    properties: {
+      orderId: str,
+      simulated: { const: true },
+      status: { type: 'string', enum: ['built', 'bridged', 'paid', 'fulfilled', 'review', 'expired'] },
+      productId: str,
+      fees: { type: 'object' },
+      invoiceExpiresAt: { type: 'string', format: 'date-time' },
+      card: { type: ['object', 'null'], properties: { status: str, last4: { type: ['string', 'null'] } } },
+      reviewReason: { type: ['string', 'null'] },
+      supportId: { type: ['string', 'null'] },
+      createdAt: { type: 'string', format: 'date-time' },
+    },
+  };
+  const id = [{ name: 'id', in: 'path', required: true, schema: str }];
+  return {
+    '/v1/sandbox/orders': {
+      post: {
+        summary:
+          'Create a simulated order (sandbox key with orders:write); policy, budget and approvals apply',
+        requestBody: {
+          required: true,
+          content: json({
+            type: 'object',
+            required: ['buyer', 'productId', 'amountUsd', 'recipientEmail'],
+            properties: {
+              buyer: address,
+              productId: str,
+              amountUsd: { type: 'string', pattern: '^\\d{1,6}(\\.\\d{1,2})?$' },
+              recipientEmail: { type: 'string', description: 'Kept as a hash only. Nothing is sent to it.' },
+              memo: str,
+              costCenter: str,
+              approvalRequestId: str,
+            },
+          }),
+        },
+        responses: {
+          '201': { description: 'Order built; it has no calls to sign', content: json(view) },
+          '400': error,
+          '401': error,
+          '403': error,
+          '409': error,
+        },
+      },
+    },
+    '/v1/sandbox/orders/{id}': {
+      get: {
+        summary: 'A simulated order (orders:read)',
+        parameters: id,
+        responses: { '200': { description: 'Order', content: json(view) }, '401': error, '404': error },
+      },
+    },
+    '/v1/sandbox/orders/{id}/move': {
+      post: {
+        summary: 'Move a simulated order one step (orders:write); its webhooks are sent as on the live API',
+        description:
+          'pay: the payment arrives and the card is issued (order.paid). deliver: the card is delivered ' +
+          '(card.delivered). fail: before pay, the order goes to review (order.review); after it, the card fails ' +
+          '(card.failed).',
+        parameters: id,
+        requestBody: {
+          required: true,
+          content: json({
+            type: 'object',
+            required: ['step'],
+            properties: { step: { enum: ['pay', 'deliver', 'fail'] } },
+          }),
+        },
+        responses: {
+          '200': { description: 'Order after the step', content: json(view) },
+          '401': error,
+          '404': error,
+          '409': error,
+        },
+      },
+    },
+  };
+}
+
 /** The OpenAPI 3.1 document of the public API (openapi.test.ts checks every path in it is served). */
 export function openApiDocument() {
   return {
@@ -787,8 +870,26 @@ export function openApiDocument() {
       version: config.APP_VERSION,
       description:
         'Prepaid Visa and Mastercard cards paid in USDG or ETH on Robinhood Chain. The buyer signs every payment; ' +
-        'Kestrel never holds the card price. Decode the returned calls before asking for a signature.',
+        'Kestrel never holds the card price. Decode the returned calls before asking for a signature.\n\n' +
+        'API keys: a live key starts with kst_ and works only on the live server. A sandbox key starts with kst_test_ ' +
+        'and works only on the sandbox server, which has its own organizations and keys: sign up there separately. ' +
+        'Each server answers 401 to the other kind. GET /health says which one you reached (environment: live or ' +
+        'sandbox).\n\n' +
+        'The sandbox runs on Robinhood Chain testnet (46630) with a mock card Provider. No money moves and no card is ' +
+        'real. The routes that return calls to sign answer 409 there, because no payment route serves testnet; create ' +
+        'an order with POST /v1/sandbox/orders and move it with POST /v1/sandbox/orders/{id}/move (steps pay, deliver ' +
+        'and fail). The openapi.json served by the sandbox documents both.',
     },
+    servers: [
+      {
+        url: 'https://api.get-kestrel.com',
+        description: 'Live: Robinhood Chain (4663), real cards and payments',
+      },
+      {
+        url: 'https://sandbox-api.get-kestrel.com',
+        description: 'Sandbox: Robinhood Chain testnet (46630), mock Provider, kst_test_ keys only',
+      },
+    ],
     paths: {
       '/health': { get: { summary: 'Service health', responses: { '200': { description: 'OK' } } } },
       '/v1/catalog': {
@@ -1060,6 +1161,7 @@ export function openApiDocument() {
         },
       },
       ...orgPaths(),
+      ...(isSandbox() ? sandboxPaths() : {}),
     },
     webhooks: webhookEvents(),
   };

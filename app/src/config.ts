@@ -32,8 +32,19 @@ const chainId = (defaultId: number, allowed: readonly number[]) =>
 /** Robinhood Chain mainnet, testnet, local fork. */
 export const ALLOWED_CHAIN_IDS = [4663, 46630, 31337] as const;
 
+/** Provider sandbox and test keys by prefix (spec section 2): they never run in production. */
+export const SANDBOX_KEY = /^(sk_test_|test_|sandbox_|mock_|[a-z]+_test_)/i;
+/** The one chain the developer sandbox runs on. */
+export const SANDBOX_CHAIN_ID = 46630;
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  /**
+   * `sandbox` marks the separate developer instance (own database, Redis db and env file): Robinhood Chain testnet, the
+   * mock Provider, simulated payments. It is never a switch inside the live API: sandboxProblems() refuses the boot
+   * unless every setting is a sandbox one.
+   */
+  KESTREL_ENV: z.enum(['live', 'sandbox']).default('live'),
   ROLE: z.enum(['api', 'worker', 'migrate']).default('api'),
   PORT: z.coerce.number().int().min(1).max(65535).default(8080),
   /** Interface the API listens on (audit LIM-04): loopback, behind Caddy on the same host. */
@@ -433,6 +444,33 @@ export function scrubSecretFromEnv(key: SecretKey): void {
   delete process.env[key];
 }
 
+/**
+ * The settings that stop an instance marked KESTREL_ENV=sandbox from booting. Database and Redis are checked too: a
+ * sandbox on the live database or on Redis db 0 (the live queues) would touch real orders.
+ */
+function sandboxProblems(e: Env): string[] {
+  const bad: string[] = [];
+  if (e.CHAIN_ID !== SANDBOX_CHAIN_ID) bad.push('CHAIN_ID');
+  if (e.PROVIDER_MODE !== 'mock') bad.push('PROVIDER_MODE');
+  if (e.PROVIDER_LIVE_WRITES) bad.push('PROVIDER_LIVE_WRITES');
+  if (e.PROVIDER_API_KEY && !SANDBOX_KEY.test(e.PROVIDER_API_KEY)) bad.push('PROVIDER_API_KEY');
+  // the mock Provider signs nothing, and a signing secret does not say which account it belongs to
+  if (e.PROVIDER_API_SECRET) bad.push('PROVIDER_API_SECRET');
+  // simulated orders are never anchored, and the sandbox holds no key
+  if (e.RECEIPT_ANCHOR_ADDRESS) bad.push('RECEIPT_ANCHOR_ADDRESS');
+  if (e.ANCHORER_KEYSTORE_FILE) bad.push('ANCHORER_KEYSTORE_FILE');
+  const path = (url: string) => {
+    try {
+      return new URL(url).pathname.slice(1);
+    } catch {
+      return '';
+    }
+  };
+  if (!/sandbox/.test(path(e.DATABASE_URL))) bad.push('DATABASE_URL');
+  if (!/^[1-9]\d*$/.test(path(e.REDIS_URL))) bad.push('REDIS_URL');
+  return bad;
+}
+
 /** Parses env and splits secrets from config. Throws ConfigError carrying variable names only. */
 export function loadConfig(env: Record<string, string | undefined>): { config: Config; secrets: Secrets } {
   const result = envSchema.safeParse(env);
@@ -442,6 +480,10 @@ export function loadConfig(env: Record<string, string | undefined>): { config: C
   const parsed = result.data;
   const leaked = Object.keys(env).filter((k) => FORBIDDEN_SECRET_ENV.test(k) && env[k]);
   if (leaked.length) throw new ConfigError(leaked);
+  if (parsed.KESTREL_ENV === 'sandbox') {
+    const problems = sandboxProblems(parsed);
+    if (problems.length) throw new ConfigError(['KESTREL_ENV', ...problems]);
+  }
   // r3-money-01: a landed payment proves the buyer paid only through the fee, which must come from the buyer. With a
   // zero fee a stranger could pay a deposit naming any wallet and put a paid card on it, so production refuses it.
   if (parsed.NODE_ENV === 'production' && parsed.KESTREL_FEE_BPS === 0)

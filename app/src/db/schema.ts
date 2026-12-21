@@ -497,7 +497,7 @@ export const apiKeys = pgTable(
       .notNull()
       .references(() => orgMembers.id),
     name: text('name').notNull().default(''),
-    /** kst_ plus the first 8 characters of the secret part: enough to tell keys apart, never enough to use one. */
+    /** kst_ (sandbox: kst_test_) plus the first 8 characters of the secret: tells keys apart, never enough to use one. */
     prefix: text('prefix').notNull(),
     hash: text('hash').notNull(),
     scopes: jsonb('scopes').$type<string[]>().notNull(),

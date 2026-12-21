@@ -15,6 +15,9 @@ const lines = verifyOrder(order, buyer, feeSafe, { cardMicros: 50_000_000n, asse
 verifyOrder(await k.order(order.orderId), buyer, feeSafe, { depositId: order.depositId, cardMicros: 50_000_000n });
 // show lines and order.fees, then send order.calls from the buyer's wallet
 
+// the developer sandbox (simulated orders, no money) is another baseUrl with its own kst_test_ API keys; it has no
+// calls to sign, so verifyOrder has nothing to check there. See the backend README, Developer sandbox.
+
 // a top-up from another chain: pass the chain the wallet is on now, not the one in the response
 const t = await k.topup({ buyer, originChainId: 42161, amountUsd: '50' });
 verifyTopup(t, buyer, walletChainId);

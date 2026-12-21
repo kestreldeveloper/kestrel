@@ -131,6 +131,14 @@ describe('mode and live safety', () => {
       checkProviderMode({ nodeEnv: 'development', mode: 'mock', apiKey: '', liveWrites: true }).writes,
     ).toBe(false);
   });
+  test('the sandbox runs the mock in production, and nothing else', () => {
+    const base = { nodeEnv: 'production', liveWrites: false, sandbox: true };
+    expect(checkProviderMode({ ...base, mode: 'mock', apiKey: '' }).mode).toBe('mock');
+    expect(() => checkProviderMode({ ...base, mode: 'live', apiKey: 'sk_live_abc' })).toThrow();
+    expect(() => checkProviderMode({ ...base, mode: 'live', apiKey: 'sk_test_abc' })).toThrow();
+    expect(() => checkProviderMode({ ...base, mode: 'mock', apiKey: 'sk_live_abc' })).toThrow();
+    expect(() => checkProviderMode({ ...base, mode: 'mock', apiKey: '', liveWrites: true })).toThrow();
+  });
   test('live provider (izipay, D7): writes off refuses invoice, issue and cancel first', async () => {
     expect(liveProvider.kind).toBe('live');
     await rejects(

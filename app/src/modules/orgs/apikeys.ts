@@ -4,14 +4,16 @@ import type { Context } from 'hono';
 import { config } from '../../config';
 import { type DbOrTx, getDb } from '../../db/client';
 import { apiKeys, orgMembers } from '../../db/schema';
+import { isSandbox } from '../../lib/environment';
 import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { enforceLimit } from '../../lib/ratelimit';
 import { newId } from './repository';
 
-// Org API keys (spec section 5). A key is `kst_` + 40 base64url characters (240 random bits). Kestrel keeps only the
-// key's sha256 and its first 12 characters; the full key is shown once, when it is created. Each key acts as its own
-// org member with the role `api`, so orders it places are attributed and its access ends when the key is revoked.
+// Org API keys (spec section 5). A live key is `kst_` + 40 base64url characters (240 random bits); a key made in the
+// developer sandbox is `kst_test_` + 40. Kestrel keeps only the key's sha256 and the part up to 8 characters into the
+// secret (12 characters live, 17 in the sandbox); the full key is shown once, when it is created. Each key acts as its
+// own org member with the role `api`, so orders it places are attributed and its access ends when the key is revoked.
 
 export const API_SCOPES = [
   'orders:read',
@@ -24,6 +26,27 @@ export type ApiScope = (typeof API_SCOPES)[number];
 export const KEY_FORMAT = /^kst_[A-Za-z0-9_-]{40}$/;
 export const KEY_ID = /^key_[0-9a-f]{32}$/;
 export const PREFIX_LEN = 12;
+/** A sandbox key. Never also a live key: a live one is 44 characters, this one 49 (a live secret may begin `test_`). */
+export const TEST_KEY_FORMAT = /^kst_test_[A-Za-z0-9_-]{40}$/;
+export const TEST_PREFIX_LEN = 17;
+
+/** The format of the environment this process runs as, and the other environment's format it refuses. */
+const keyKind = () =>
+  isSandbox()
+    ? {
+        lead: 'kst_test_',
+        format: TEST_KEY_FORMAT,
+        prefixLen: TEST_PREFIX_LEN,
+        other: KEY_FORMAT,
+        refusal: 'This is a live API key. The sandbox takes only sandbox keys, which start with kst_test_.',
+      }
+    : {
+        lead: 'kst_',
+        format: KEY_FORMAT,
+        prefixLen: PREFIX_LEN,
+        other: TEST_KEY_FORMAT,
+        refusal: 'This is a sandbox API key (kst_test_). It works only on the sandbox API, never here.',
+      };
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest();
 
@@ -60,7 +83,8 @@ export async function createApiKey(
   },
   db: DbOrTx = getDb(),
 ): Promise<ApiKeyView & { key: string }> {
-  const key = `kst_${randomBytes(30).toString('base64url')}`;
+  const kind = keyKind();
+  const key = `${kind.lead}${randomBytes(30).toString('base64url')}`;
   const keyId = newId('key');
   const memberId = newId('mem');
   const row = await db.transaction(async (tx) => {
@@ -78,7 +102,7 @@ export async function createApiKey(
         orgId: input.orgId,
         memberId,
         name: input.name,
-        prefix: key.slice(0, PREFIX_LEN),
+        prefix: key.slice(0, kind.prefixLen),
         hash: sha256(key).toString('hex'),
         scopes: [...new Set(input.scopes)],
         rateLimit: input.rateLimitPerMin ?? config.API_KEY_RATE_PER_MIN,
@@ -133,15 +157,19 @@ export type KeyContext = {
 
 /**
  * Finds the live key for a presented secret. Rows are looked up by the non-secret prefix and the hashes compared in
- * constant time. Any failure is the same answer (null), so a caller cannot tell a revoked key from a wrong one.
+ * constant time. Any failure is the same answer (null), so a caller cannot tell a revoked key from a wrong one. A key
+ * of the other environment is refused by its format alone, before any lookup: the answer says which kind it is, never
+ * whether it exists.
  */
 export async function authenticateKey(presented: string, now = new Date()): Promise<KeyContext | null> {
-  if (!KEY_FORMAT.test(presented)) return null;
+  const kind = keyKind();
+  if (kind.other.test(presented)) throw new AppError('UNAUTHENTICATED', kind.refusal);
+  if (!kind.format.test(presented)) return null;
   const want = sha256(presented);
   const rows = await getDb()
     .select()
     .from(apiKeys)
-    .where(and(eq(apiKeys.prefix, presented.slice(0, PREFIX_LEN)), isNull(apiKeys.revokedAt)));
+    .where(and(eq(apiKeys.prefix, presented.slice(0, kind.prefixLen)), isNull(apiKeys.revokedAt)));
   let found: (typeof rows)[number] | null = null;
   for (const r of rows) {
     const have = Buffer.from(r.hash, 'hex');

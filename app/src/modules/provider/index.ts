@@ -1,4 +1,5 @@
-import { config, secrets } from '../../config';
+import { config, SANDBOX_KEY, secrets } from '../../config';
+import { isSandbox } from '../../lib/environment';
 import { logger } from '../../lib/logger';
 import { liveProvider } from './live';
 import { mockProvider } from './mock';
@@ -6,20 +7,27 @@ import { type CardProvider, type InvoiceState, ProviderError } from './types';
 
 export * from './types';
 
-/** Sandbox and test keys by prefix (spec section 2): they never run in production. */
-export const SANDBOX_KEY = /^(sk_test_|test_|sandbox_|mock_|[a-z]+_test_)/i;
+export { SANDBOX_KEY };
 
 export type ProviderMode = { mode: 'mock' | 'live'; sandboxKey: boolean; writes: boolean };
 
-/** Refuses to boot a mock or a sandbox key in production; returns what the startup log prints. */
+/**
+ * Refuses a mock or a sandbox key in production; returns what the startup log prints. Only the developer sandbox
+ * (KESTREL_ENV=sandbox, which config.ts holds to testnet) runs the mock in production, and it runs nothing else.
+ */
 export function checkProviderMode(env: {
   nodeEnv: string;
   mode: 'mock' | 'live';
   apiKey: string;
   liveWrites: boolean;
+  sandbox?: boolean;
 }): ProviderMode {
   const sandboxKey = SANDBOX_KEY.test(env.apiKey);
-  if (env.nodeEnv === 'production') {
+  if (env.sandbox) {
+    if (env.mode !== 'mock' || env.liveWrites)
+      throw new Error('Provider: the sandbox runs the mock Provider only.');
+    if (env.apiKey && !sandboxKey) throw new Error('Provider: a live key never runs in the sandbox.');
+  } else if (env.nodeEnv === 'production') {
     if (env.mode === 'mock') throw new Error('Provider: the mock Provider never runs in production.');
     if (sandboxKey) throw new Error('Provider: a sandbox key never runs in production.');
     if (!env.apiKey) throw new Error('Provider: live mode needs PROVIDER_API_KEY.');
@@ -36,6 +44,7 @@ export function getProvider(): CardProvider {
     mode: config.PROVIDER_MODE,
     apiKey: secrets.PROVIDER_API_KEY,
     liveWrites: config.PROVIDER_LIVE_WRITES,
+    sandbox: isSandbox(),
   });
   logger.info(
     mode,

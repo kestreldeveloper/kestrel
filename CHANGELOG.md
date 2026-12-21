@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Developer sandbox: `KESTREL_ENV=sandbox` marks a separate instance on Robinhood Chain testnet with the mock Provider, its own database and its own `kst_test_` API keys. It refuses to start on any other chain, with a live Provider key or on the live database, and neither API accepts the other's keys. Simulated orders (`/v1/sandbox/orders`) go from built to delivered, review or failed with the real policy checks and webhooks and no money. `/health` and the startup lines name the environment. The server files (`app/scripts/server/sandbox/`) are off by default.
 - `GET /v1/orgs/{id}/approvals` lists the open approval requests, and the workspace shows them all (single payouts too, not only batches). Unknown site pages answer 404.
 - Private card link: once a card is loaded, its recipient gets an email with a private link and no card number. They confirm a 6-digit code sent to the same address and see the card on `/card`; Kestrel reads it from the Provider for that answer and never stores it. izipay now gets the recipient's own address, so its payment verification codes reach them directly; the team email pool is gone.
 - The public checkout, organization quotes and spend policies accept izipay's card ids (`visa_online`); the old rule refused underscores, so a live card could not be quoted over HTTP. The site moves to TanStack Start 1.170.1 and Vite 8.1.7, past published security advisories.

@@ -15,7 +15,7 @@ check() { if eval "$2"; then ok "$1"; else bad "$1" "${OUT:-}"; fi; }
 
 # ---------------------------------------------------------------- lint
 SCRIPTS=()
-for f in "$HERE"/*.sh "$APP"/scripts/token-ca/*.sh "$APP"/scripts/token-ca/sbin/*; do
+for f in "$HERE"/*.sh "$HERE"/sandbox/*.sh "$APP"/scripts/token-ca/*.sh "$APP"/scripts/token-ca/sbin/*; do
   [[ -f "$f" ]] || continue
   SCRIPTS+=("$f")
   if bash -n "$f"; then ok "bash -n $(basename "$f")"; else bad "bash -n $(basename "$f")"; fi
@@ -225,6 +225,119 @@ check "kestrel-watch puts no secret on a command line and its units load only wa
 if bash "$HERE/watch-env-sync.test.sh" "$HERE" >"$T/wsync.out" 2>&1; then src=0; else src=1; fi
 sed 's/^/  watch-env-sync: /' "$T/wsync.out"
 check "kestrel-watch and kestrel-alert@ take ALERT_WEBHOOK_URL from api.env at each run, no deploy (r3-auth-02)" '[[ $src == 0 ]]'
+
+# ---------------------------------------------------------------- developer sandbox (sandbox/sandbox.sh)
+OUT="$(find "$ROOT" "$T/units" -path '*sandbox*' | grep -v '/releases/' | head -5; grep -n 'sandbox' "$T/calls" || true)"
+check "the live deploys and provision runs above left no trace of the sandbox" '[[ -z "$OUT" ]]'
+OUT="$(grep -niE 'sandbox' "$HERE/provision.sh" "$HERE/deploy.sh" "$HERE/Caddyfile" "$HERE"/systemd/* || true)"
+check "the live scripts, units and Caddy site never mention the sandbox" '[[ -z "$OUT" ]]'
+
+S="$T/sbroot"; SB="$T/sbbin"; SCALLS="$T/sbcalls"
+SHA1="$(printf 'a%.0s' {1..40})"; SHA2="$(printf 'b%.0s' {1..40})"; SHA3="$(printf 'c%.0s' {1..40})"
+mkdir -p "$S/opt/kestrel/bin" "$S/etc/kestrel" "$S/etc/caddy" "$SB"; : >"$SCALLS"
+printf '#!/bin/bash\n' >"$S/opt/kestrel/bin/bun"; chmod +x "$S/opt/kestrel/bin/bun"
+printf 'redispw-%s\n' "$RANDOM$RANDOM" >"$S/etc/kestrel/redis.pass"; echo example.test >"$S/etc/kestrel/domain"
+printf 'DATABASE_URL=live\n' >"$S/etc/kestrel/db.env"; printf 'KESTREL_ENV=live\n' >"$S/etc/kestrel/api.env"
+printf 'import /etc/caddy/kestrel-api.caddy\n' >"$S/etc/caddy/Caddyfile"; echo live >"$S/etc/caddy/kestrel-api.caddy"
+for h in "$SHA1" "$SHA2" "$SHA3"; do
+  d="$S/opt/kestrel/releases/r-${h:0:4}"; mkdir -p "$d/app/src/modules/sandbox"
+  echo "$h" >"$d/REVISION"; echo "APP_VERSION=$h" >"$d/release.env"; touch "$d/.healthy" "$d/app/src/modules/sandbox/routes.ts"
+done
+rm "$S/opt/kestrel/releases/r-cccc/.healthy"
+cat >"$SB/systemctl" <<EOF
+#!/bin/bash
+echo "systemctl \$*" >>"$SCALLS"
+case "\$1" in
+  start) [[ -e "$T/sb-migrate-fail" ]] && exit 1 ;;
+  show) echo 123 ;;
+esac
+exit 0
+EOF
+cat >"$SB/curl" <<EOF
+#!/bin/bash
+[[ "\$*" == *127.0.0.1:8081/health* ]] || exit 7
+rev="\$(cat "$S/opt/kestrel-sandbox/current/REVISION" 2>/dev/null)"
+printf '{"ok":true,"chainId":46630,"environment":"%s","version":"%s"}' "\$(cat "$T/sb-env-\$rev" 2>/dev/null || echo sandbox)" "\$rev"
+EOF
+cat >"$SB/runuser" <<EOF
+#!/bin/bash
+echo "runuser \$*" >>"$SCALLS"
+[[ "\$*" == *psql* ]] && cat >>"$T/sbsql"
+exit 0
+EOF
+printf '#!/bin/bash\n[[ "$1" == passwd ]] && exit 2\nexit 0\n' >"$SB/getent"
+printf '#!/bin/bash\necho "useradd $*" >>"%s"\n' "$SCALLS" >"$SB/useradd"
+chmod +x "$SB"/*
+sbx() { # runs sandbox.sh against the fake root; sets RC and OUT
+  set +e
+  OUT="$(env PATH="$SB:$PATH" KESTREL_TEST_ROOT="$S" KESTREL_SETTLE=0 KESTREL_HEALTH_TIMEOUT=0 KESTREL_HEALTH_POLL=0 "$@" 2>&1)"
+  RC=$?
+  set -e
+}
+SBSH="$HERE/sandbox/sandbox.sh"; SE="$S/etc/kestrel-sandbox"
+livesum() { (cd "$S" && find opt/kestrel etc/kestrel etc/caddy/kestrel-api.caddy -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cksum); }
+# shellcheck disable=SC2034  # before is read by check (eval)
+before="$(livesum)"
+sbcur() { cat "$S/opt/kestrel-sandbox/current/REVISION" 2>/dev/null || echo none; }
+
+sbx bash "$SBSH" --preflight
+check "sandbox --preflight changes nothing" '[[ $RC == 0 && ! -e "$SE" && ! -e "$S/opt/kestrel-sandbox" && ! -s "$SCALLS" ]]'
+sbx env KESTREL_ALLOW_SANDBOX_DEPLOY=1 bash "$SBSH" --deploy --sha "$SHA1"
+check "sandbox --deploy before --provision is refused" '[[ $RC == 1 && "$OUT" == *"not provisioned"* ]]'
+sbx bash "$SBSH" --provision
+check "sandbox --provision installs its own units and env files (0600) and starts or enables nothing" \
+  '[[ $RC == 0 && "$(mode "$SE/db.env")" == 0o600 && "$(mode "$SE/sandbox.env")" == 0o600 && -f "$S/etc/systemd/system/kestrel-sandbox-api.service" && "$(grep "^systemctl" "$SCALLS")" == "systemctl daemon-reload" ]]'
+check "sandbox db.env names its own database, role and Redis db 1" \
+  'grep -qE "^DATABASE_URL=postgres://kestrel_sandbox:[0-9a-f]{48}@127.0.0.1:5432/kestrel_sandbox$" "$SE/db.env" && grep -qE "^REDIS_URL=redis://:redispw-[0-9]+@127.0.0.1:6379/1$" "$SE/db.env" && grep -qE "^WEBHOOK_SECRET_KEY=[0-9a-f]{64}$" "$SE/db.env"'
+check "sandbox --provision prints no secret and puts none on a command line" \
+  'sec="$(sed -n "s/.*kestrel_sandbox:\([0-9a-f]*\)@.*/\1/p" "$SE/db.env")"; [[ -n "$sec" ]] && ! grep -qF -e "$sec" -e "$(cat "$S/etc/kestrel/redis.pass")" <<<"$OUT$(cat "$SCALLS")"'
+check "the sandbox Caddy site is staged for sandbox-api.<domain> on port 8081, not imported" \
+  'grep -q "^sandbox-api.example.test {" "$S/etc/caddy/kestrel-sandbox.caddy" && grep -q "reverse_proxy 127.0.0.1:8081" "$S/etc/caddy/kestrel-sandbox.caddy" && ! grep -q sandbox "$S/etc/caddy/Caddyfile"'
+cp "$SE/db.env" "$T/sbdb"; sbx bash "$SBSH" --provision
+check "a second sandbox --provision keeps the env files" '[[ $RC == 0 ]] && cmp -s "$T/sbdb" "$SE/db.env"'
+if command -v bun >/dev/null 2>&1 && [[ -d "$APP/node_modules/zod" ]]; then
+  loads() { # loads <extra KEY=VALUE>...: the provisioned files through the real src/config.ts
+    local line vars=()
+    while IFS= read -r line; do vars+=("$line"); done < <(grep -hE '^[A-Z]' "$SE/db.env" "$SE/sandbox.env")
+    set +e
+    OUT="$(cd "$APP" && env -i PATH="$PATH" HOME="$T" "${vars[@]}" "$@" \
+      bun -e 'const { config } = await import("./src/config.ts"); console.log(config.KESTREL_ENV, config.CHAIN_ID)' 2>&1)"
+    RC=$?
+    set -e
+  }
+  loads ROLE=api
+  check "the provisioned sandbox settings load through src/config.ts" '[[ $RC == 0 && "$OUT" == "sandbox 46630" ]]'
+  loads CHAIN_ID=4663
+  check "and are refused on chain 4663" '[[ $RC != 0 && "$OUT" == *CHAIN_ID* ]]'
+else
+  echo "skip  sandbox settings through src/config.ts (no bun or no node_modules)"
+fi
+
+sbx bash "$SBSH" --deploy --sha "$SHA1"
+check "sandbox --deploy is refused without KESTREL_ALLOW_SANDBOX_DEPLOY=1" '[[ $RC == 1 && $(sbcur) == none ]]'
+sbdep() { sbx env KESTREL_ALLOW_SANDBOX_DEPLOY=1 bash "$SBSH" --deploy --sha "$1"; }
+sbdep "$SHA3"
+check "a release that was never healthy live is refused" '[[ $RC == 1 && $(sbcur) == none && "$OUT" == *"no healthy live release"* ]]'
+sbdep "$SHA1"
+check "sandbox --deploy copies the live release, migrates, then starts and enables its own units" \
+  '[[ $RC == 0 && $(sbcur) == "$SHA1" ]] && grep -q "enable --quiet kestrel-sandbox.target" "$SCALLS"'
+touch "$T/sb-migrate-fail"; : >"$SCALLS"; sbdep "$SHA2"
+check "refused sandbox settings or migrations: back on the previous release, nothing restarted" \
+  '[[ $RC == 1 && $(sbcur) == "$SHA1" ]] && ! grep -q " restart " "$SCALLS"'
+rm "$T/sb-migrate-fail"
+echo live >"$T/sb-env-$SHA2"; sbdep "$SHA2"
+check "an instance that answers as live fails the sandbox health check and goes back" \
+  '[[ $RC == 1 && $(sbcur) == "$SHA1" && "$OUT" == *"environment is"* ]]'
+sbx bash "$SBSH" --enable-caddy
+check "sandbox --enable-caddy adds one import and keeps the live one" \
+  '[[ $RC == 0 && "$(grep -c "^import" "$S/etc/caddy/Caddyfile")" == 2 ]] && grep -qx "import /etc/caddy/kestrel-api.caddy" "$S/etc/caddy/Caddyfile"'
+sbx bash "$SBSH" --off
+check "sandbox --off stops its own units" '[[ $RC == 0 ]] && grep -q "disable --now kestrel-sandbox.target" "$SCALLS"'
+OUT="$(grep '^systemctl' "$SCALLS" | grep -oE 'kestrel[a-z@.-]*' | grep -v '^kestrel-sandbox' || true)"
+check "no sandbox run named a live unit" '[[ -z "$OUT" ]]'
+check "no sandbox run changed a live file" '[[ "$(livesum)" == "$before" ]]'
+OUT="$(grep -hE '^(User|Group|WorkingDirectory|EnvironmentFile|StateDirectory)=' "$HERE"/sandbox/systemd/* | grep -v 'kestrel-sandbox' || true)"
+check "the sandbox units run as their own user from their own files" '[[ -z "$OUT" ]]'
 
 echo
 echo "deploy-local.test.sh: $pass passed, $fail failed"

@@ -587,6 +587,27 @@ r3-auth-01, -04, -08, -09).
 - **JSON only.** The routes that read their body through `jsonBody` (auth, orgs, batches, webhooks) refuse a body sent
   with another content type (415), so a cross-site form post cannot reach them.
 
+## Developer sandbox
+
+- **A separate instance, not a mode.** The sandbox (`KESTREL_ENV=sandbox`) runs the same build with its own database,
+  Redis db, env file, Unix user and units. The order, payment and settlement code has no sandbox branch: the setting is
+  read only by the config checks, the Provider choice, the API key format, `/health`, the OpenAPI document and the
+  sandbox routes (`app/src/lib/environment.ts`).
+- **It refuses to start** (`app/src/config.ts`) unless the chain is 46630, the Provider is the mock and live writes are
+  off, and with any Provider key that is not a sandbox key, a Provider secret, a receipt anchor, an anchorer keystore, a
+  database whose name does not contain `sandbox`, or Redis db 0 (the live queues). So chain 4663 refuses the setting.
+  The live instance is as strict as before: production refuses the mock Provider and sandbox Provider keys.
+- **Keys do not cross.** `kst_test_` keys are refused live and `kst_` keys are refused in the sandbox by format, before
+  any database read, so the answer never depends on whether the key exists. Every route that reads a Bearer key goes
+  through that one check (`authenticateKey`).
+- **Simulated orders** (`app/src/modules/sandbox/`) exist only there: the routes are not mounted live, and each function
+  refuses outside the sandbox. Their two chain steps are written to the audit log as `simulated`, they carry no
+  transaction hash, calls or ledger entry, and only orders made there can be moved. Routes that return calls to sign
+  are refused in the sandbox, because a top-up quote is for real money on another chain.
+- **Shared with the live box:** the machine, the Postgres and Redis servers (the Redis password opens every db) and the
+  Bun binary. The units cannot see `/etc/kestrel`, run as `kestrel-sandbox` and have lower CPU and memory limits. Run
+  it on another machine if that is not enough.
+
 ## Card secrets (Provider)
 
 - **In memory only.** A card's number, expiry and CVV (`izipayCardDetails`, izipay `GET /cards/{id}?live=1`) and
@@ -598,8 +619,9 @@ r3-auth-01, -04, -08, -09).
 - **Provider keys.** The izipay key, signing secret and webhook secret are `#OWNER` lines in `/etc/kestrel/api.env`,
   never defaults and never in git; a sandbox key (`izpk_test_`) is refused in production. Each request signature is
   sent once (a Redis guard), and a webhook is accepted only with a valid HMAC of the raw body.
-- **Cardholder emails.** Only a SHA-256 of each pool address is kept (to pause new cards when an address changes under
-  issued cards); the recipient's own email is never sent to izipay.
+- **Cardholder emails.** izipay gets the recipient's own address with each card order (it sends payment verification
+  codes there). Kestrel stores a hash of it with the order, and the address itself, encrypted, only until the private
+  card link has been sent.
 
 ## Server secrets (ops)
 

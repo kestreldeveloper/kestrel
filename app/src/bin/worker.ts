@@ -20,7 +20,7 @@ const stopHeartbeat = startHeartbeat(config.WORKER_HEARTBEAT_FILE);
 const stopAnchor = await startAnchorLoop();
 await geoipPass();
 const geoipTimer = setInterval(() => void geoipPass(), GEOIP_CHECK_EVERY_MS);
-process.stdout.write(`kestrel worker on chain ${config.CHAIN_ID}\n`);
+process.stdout.write(`kestrel worker (${config.KESTREL_ENV}) on chain ${config.CHAIN_ID}\n`);
 
 let stopping = false;
 async function stop(signal: string) {

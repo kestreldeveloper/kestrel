@@ -27,7 +27,7 @@ sandbox keys at boot.
 
 ## API
 The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public ones.
-- `GET /health`: liveness, chain id and run state.
+- `GET /health`: liveness, environment (`live` or `sandbox`), chain id and run state.
 - `POST /v1/webhooks/provider`: signed card Provider events (HMAC-SHA256 of the raw body in `x-izipay-signature`, or
   `x-provider-signature`).
 - Checkout: `GET /v1/catalog`; `POST /v1/checkout/quote`, `GET /v1/checkout/:id`, `POST /v1/checkout/:id/submitted`;
@@ -48,6 +48,25 @@ The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public 
   the worker anchors on ReceiptAnchor; the SDKs' `verifyReceiptOnChain` / `verify_receipt_on_chain` check it against
   the chain (SECURITY.md, Receipt anchoring).
 - `GET /v1/ledger` (API key with `ledger:read`); `GET /v1/openapi.json`.
+
+### Developer sandbox
+A separate instance of the same build for outside developers, at `https://sandbox-api.get-kestrel.com` once it is
+deployed: Robinhood Chain testnet (46630), the mock Provider, its own database, Redis db, env file and units. It is not
+a mode of the live API. `KESTREL_ENV=sandbox` marks it, and the process refuses to start with that setting on any other
+chain, with a live Provider key or live writes, or on the live database or Redis db (SECURITY.md, Developer sandbox).
+
+- **Keys.** The sandbox has its own organizations and keys. Its keys start with `kst_test_`; live keys keep the
+  `kst_` format. Each API answers 401 to the other kind and says which kind it was sent.
+- **Orders.** `POST /v1/sandbox/orders` (`orders:write`) makes a simulated order under the organization's real policy,
+  budget and approvals. `POST /v1/sandbox/orders/:id/move` with `{"step":"pay"}` issues the card, `"deliver"` delivers
+  it and `"fail"` sends the order to review (before `pay`) or fails the card (after it). `GET /v1/sandbox/orders/:id`
+  reads it. The signed webhooks (`order.paid`, `order.review`, `card.delivered`, `card.failed`) are the real ones.
+- **What cannot work there.** Relay has no route on testnet and testnet USDG cannot be minted, so no real quote can be
+  paid. Checkout quotes, bulk batch payments and wallet top-ups answer 409, a simulated order has no calls to sign, no
+  ledger entry and no on-chain receipt, and nothing is emailed. Test the decode step (`verifyOrder`) with the SDKs'
+  shared vectors.
+- **First key.** There is no sandbox website yet: create the organization, its spending policy and an API key through
+  the API with a wallet signature (`GET /v1/openapi.json`).
 
 ## Order flow (two-step card)
 With a Provider whose face value is a separate top-up (izipay; `faceValue: 'topup'` in the adapter), a card is one
@@ -227,6 +246,18 @@ Broadcast only with the owner's go.
    /usr/local/lib/kestrel/deploy.sh --check
    ```
 8. **Site (`web/`).** Deployed on Vercel from this repository; see [Website](#website).
+
+### Developer sandbox (optional, off by default)
+`app/scripts/server/sandbox/` holds its env example, units, Caddy site and one script. `provision.sh` and `deploy.sh`
+know nothing of it, and it starts nothing until each step is run on the server as root:
+```bash
+cd app/scripts/server/sandbox
+./sandbox.sh --preflight                                              # what it would do
+./sandbox.sh --provision                                              # user, database, env, units (not enabled)
+KESTREL_ALLOW_SANDBOX_DEPLOY=1 ./sandbox.sh --deploy --sha <40-hex>   # a sha that is already healthy live
+./sandbox.sh --enable-caddy                                           # after the A record sandbox-api.<domain>
+./sandbox.sh --off                                                    # stop and disable it; data stays
+```
 
 ## Website
 `web/` is the website at get-kestrel.com: a TanStack Start app (Vite, server-rendered shell, React pages). The design,

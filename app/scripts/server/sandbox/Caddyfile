@@ -1,0 +1,29 @@
+# Kestrel developer sandbox site for Caddy (a template: sandbox.sh replaces __SANDBOX_HOST__ with sandbox-api.<domain>
+# and installs it as /etc/caddy/kestrel-sandbox.caddy, STAGED: not imported, so nothing is served and no certificate is
+# asked for until sandbox.sh --enable-caddy, after the A record exists). A site of its own: the live API site
+# (kestrel-api.caddy) is never edited.
+__SANDBOX_HOST__ {
+	encode zstd gzip
+	# as on the live site: Caddy replaces a client-sent X-Forwarded-For, and CDN address headers are the client's own
+	reverse_proxy 127.0.0.1:8081 {
+		header_up -CF-Connecting-IP
+		header_up -True-Client-IP
+		header_up -CF-IPCountry
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Robots-Tag noindex
+		-Server
+	}
+	request_body {
+		max_size 2MB
+	}
+	log {
+		output file /var/log/caddy/kestrel-sandbox.log {
+			roll_size 10MiB
+			roll_keep 3
+		}
+	}
+}

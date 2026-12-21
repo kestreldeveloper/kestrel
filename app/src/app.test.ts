@@ -11,6 +11,7 @@ test('GET /health answers with the chain id, the mode it runs in and the sanctio
   // production box shows; kestrel-watch alerts on sanctionsAgeHours over 48
   expect(await res.json()).toEqual({
     ok: true,
+    environment: 'live',
     chainId: 4663,
     version: '0.0.0',
     nodeEnv: 'test',
