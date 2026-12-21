@@ -10,6 +10,8 @@ Status: scaffold. Modules land one todo at a time.
 - `app/`: API and worker (Bun, Hono, Drizzle, viem)
 - `contracts/`: KestrelCheckout and ReceiptAnchor (Foundry)
 - `web/`: storefront and org console
+- `sdk/`: TypeScript client with the pre-signing check (not published)
+- `sdk-python/`: Python client with the same check (not published)
 
 ## Requirements
 Bun 1.4.5, Foundry 1.8.4, Postgres (kestrel_test) and Redis on localhost for the app tests.
