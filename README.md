@@ -12,6 +12,7 @@ Status: scaffold. Modules land one todo at a time.
 - `web/`: storefront and org console
 - `sdk/`: TypeScript client with the pre-signing check (not published)
 - `sdk-python/`: Python client with the same check (not published)
+- `.tool-versions`: pinned Bun, Python and Node versions
 
 ## Requirements
 Bun 1.4.5, Foundry 1.8.4, Node 24 (site), Python 3.12 (Python SDK); pinned in `.tool-versions` and `web/.nvmrc`; Postgres (kestrel_test) and Redis on localhost for the app tests.
