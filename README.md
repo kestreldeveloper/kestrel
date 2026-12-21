@@ -66,7 +66,7 @@ git config core.hooksPath .githooks    # or: bash .github/scripts/setup-hooks.sh
   commit's `.github/scripts/ci-local.sh --fail-fast` there, and refuses the push on the first failed job. The logs are
   copied to `.ci-local/logs/<timestamp>-<sha>/`, and their `HEAD` file names the pushed sha. It needs everything the
   local CI needs (Bun, Foundry, Python, semgrep, gitleaks, slither, Postgres `kestrel_test` and Redis on localhost).
-  The private repository's GitHub jobs skip by design, so this hook is the CI on every push. The only supported skip
+  The GitHub jobs skip themselves on a private copy of the repository, so there this hook is the CI on every push. The only supported skip
   is explicit and printed: `KESTREL_SKIP_PREPUSH=1 git push`; a skipped commit still needs a green `ci-local.sh` run
   before any release. (`git push --no-verify` bypasses every hook; do not use it.)
 
@@ -89,7 +89,7 @@ Broadcast only with the owner's go.
 3. **Deploy (`contracts/script/Deploy.s.sol`).** The owner is the owner Safe from the constructor (no transfer step);
    the deployer key only pays gas. Environment (exported in the shell, not written to a file in the repo):
    `ROBINHOOD_RPC_URL` (or `ROBINHOOD_TESTNET_RPC_URL` for 46630), `KESTREL_OWNER_SAFE`, `KESTREL_FEE_SAFE`,
-   `KESTREL_USDG`, `KESTREL_RELAY_DEPOSITORY`, optional `KESTREL_ANCHORER` (zero: owner-only anchoring) and
+   `KESTREL_USDG`, `KESTREL_RELAY_DEPOSITORY`, optional `KESTREL_ANCHORER` (zero: only the owner anchors) and
    `KESTREL_PERMIT2` (default: canonical Permit2). The script refuses any chain but 4663, 46630 and 31337 and checks
    the pinned USDG, depository and Safe facts before anything is sent.
    ```bash
