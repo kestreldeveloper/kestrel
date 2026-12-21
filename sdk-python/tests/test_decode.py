@@ -25,6 +25,7 @@ def _allowed(a: dict) -> Allowed:
         depositories=a["depositories"],
         fee_safe=a["feeSafe"],
         checkout=a.get("checkout"),
+        deposit_id="".join(a["depositId"]) if a.get("depositId") else None,
     )
 
 

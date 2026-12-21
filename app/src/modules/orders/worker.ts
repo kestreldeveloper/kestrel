@@ -43,9 +43,16 @@ export function ordersQueue(): Queue {
   return queue;
 }
 
-/** Queues one advance for the order; a pending one for the same order absorbs the duplicate. */
+/**
+ * Queues one advance for the order; a pending one for the same order absorbs the duplicate. A job that used all its
+ * attempts keeps its id in the failed set and would absorb every later add, so it is removed first (r1b-ops-01).
+ */
 export async function enqueueAdvance(orderId: string): Promise<void> {
-  await ordersQueue().add(JOBS.advance, { orderId }, { jobId: `adv-${orderId}` });
+  const q = ordersQueue();
+  const jobId = `adv-${orderId}`;
+  const prev = await q.getJob(jobId);
+  if (prev && (await prev.isFailed())) await prev.remove();
+  await q.add(JOBS.advance, { orderId }, { jobId });
 }
 
 export async function sweepActive(): Promise<number> {

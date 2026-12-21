@@ -220,7 +220,14 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
     // the server runs the same check the site runs before the prompt
     decodeCheckoutBatch(
       calls,
-      { buyer: req.buyer, usdg: config.USDG_ADDRESS, depositories: config.RELAY_ALLOWED_TARGETS, feeSafe },
+      {
+        buyer: req.buyer,
+        usdg: config.USDG_ADDRESS,
+        depositories: config.RELAY_ALLOWED_TARGETS,
+        feeSafe,
+        // r1b-money-06: the deposit must carry the id the guard bound to this order
+        depositId: checked.depositId,
+      },
       total,
       payWith,
     );

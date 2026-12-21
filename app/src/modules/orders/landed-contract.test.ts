@@ -14,7 +14,7 @@ import {
 import { config } from '../../config';
 import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
-import { auditLog, builtOps } from '../../db/schema';
+import { auditLog } from '../../db/schema';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { checkoutEventsAbi, depositoryEventsAbi, hashOrder, orderIdBytes32 } from '../checkout/contract';
 import { depositoryAbi } from '../checkout/guard';
@@ -22,6 +22,7 @@ import { batchHash, type CheckoutOrder } from '../checkout/service';
 import { mockProvider } from '../provider/mock';
 import { advanceOrder, orderDeps, orderSettings } from './advance';
 import { type ContractLandedExpect, checkContractLanded, type ReceiptView } from './landed';
+import { claimsForOrder } from './payments';
 import { recordBuiltOrder, submitTx } from './repository';
 
 // The contract-path landed rule (security review r1a-receipt-01): every point refuses on its own.
@@ -245,22 +246,24 @@ describe('advance: built, KestrelCheckout path', () => {
   beforeAll(() => runMigrations(config.DATABASE_URL));
   beforeEach(async () => {
     await getDb().execute(
-      sql`TRUNCATE audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
+      sql`TRUNCATE payment_claims, payment_hints, audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
     );
     const keys = await getRedis().keys('kestrel:*');
     if (keys.length) await getRedis().del(...keys);
     chain.clear();
     orderSettings.checkout = () => CHECKOUT;
+    // chain-shaped receipts: each log carries its own transaction hash and position
     orderDeps.receipts = () => ({
       getTransactionReceipt: async ({ hash }) => {
         const r = chain.get(hash);
         if (!r) throw new Error('TransactionReceiptNotFoundError');
-        return r;
+        return { ...r, logs: r.logs.map((l, i) => ({ ...l, transactionHash: hash as Hex, logIndex: i })) };
       },
       getTransaction: async () => {
         throw new Error('not used');
       },
     });
+    orderDeps.logs = () => ({ getBlockNumber: async () => 100n, getLogs: async () => [] });
     orderDeps.alert = async () => false;
     orderDeps.relayStatus = async () => 'pending';
   });
@@ -285,8 +288,6 @@ describe('advance: built, KestrelCheckout path', () => {
     await submitTx(o.orderId, tx);
     return o;
   }
-  const opOf = async (id: string) =>
-    (await getDb().select().from(builtOps).where(eq(builtOps.orderId, id)))[0];
 
   test('a receipt for the stored order lands, and the audit row says path = contract', async () => {
     const o0 = makeOrder();
@@ -310,19 +311,18 @@ describe('advance: built, KestrelCheckout path', () => {
   test('a receipt for a tampered order (other hash) is refused and stays built', async () => {
     const o = await submitted(paidLogs(hash32('someone else')));
     expect(await advanceOrder(o.orderId)).toBe('built');
-    const op = await opOf(o.orderId);
-    expect(op?.txState).toBe('refused');
-    expect(op?.txReason).toBe('order_hash_mismatch');
+    expect(await claimsForOrder(o.orderId)).toEqual([]);
   });
   test('with CHECKOUT_ADDRESS empty the same receipt is judged by the batch rule and refused', async () => {
     orderSettings.checkout = () => '';
     const o = await submitted(paidLogs());
     expect(await advanceOrder(o.orderId)).toBe('built');
-    expect((await opOf(o.orderId))?.txReason).toBe('no_deposit_transfer');
+    expect(await claimsForOrder(o.orderId)).toEqual([]);
   });
   test('with CHECKOUT_ADDRESS set, a plain batch receipt still lands with path = batch', async () => {
     const o = await submitted([
       transferLog(USDG, BUYER, DEPOSITORY, DEPOSIT),
+      depositLog(),
       transferLog(USDG, BUYER, FEE_SAFE, FEE),
     ]);
     expect(await advanceOrder(o.orderId)).toBe('landed');

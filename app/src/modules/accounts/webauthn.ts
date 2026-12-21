@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   type AuthenticationResponseJSON,
   generateAuthenticationOptions,
@@ -25,6 +26,11 @@ export type PasskeyCredential = {
   rpId: string;
   /** Last seen signature counter (0 for authenticators that do not count). */
   counter?: number;
+  /**
+   * The WebAuthn user handle (user.id, base64url of 32 random bytes) this passkey was registered under. Random per
+   * registration: never the label, so two passkeys on one authenticator never replace each other (r1b-access-03).
+   */
+  userHandle?: string;
 };
 
 /** P-256 group order and its half: the validator and our pre-check accept only s <= n/2. */
@@ -90,14 +96,25 @@ export function coseKey(pubX: Hex, pubY: Hex): Uint8Array {
 
 const challengeKey = (kind: string, challenge: string) => `webauthn:${kind}:${challenge}`;
 
-export async function storeChallenge(kind: 'reg' | 'auth', challenge: string, ttlSec: number): Promise<void> {
-  await getRedis().set(challengeKey(kind, challenge), '1', 'EX', ttlSec);
+/** Stores a single-use challenge; `value` rides with it (the registration's user handle). */
+export async function storeChallenge(
+  kind: 'reg' | 'auth',
+  challenge: string,
+  ttlSec: number,
+  value = '1',
+): Promise<void> {
+  await getRedis().set(challengeKey(kind, challenge), value, 'EX', ttlSec);
+}
+
+/** The value stored with the challenge, once; null when unknown, expired or already used. */
+export async function takeChallenge(kind: 'reg' | 'auth', challenge: string): Promise<string | null> {
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(challenge)) return null;
+  return getRedis().getdel(challengeKey(kind, challenge));
 }
 
 /** True once per issued challenge; false when unknown, expired or already used. */
 export async function consumeChallenge(kind: 'reg' | 'auth', challenge: string): Promise<boolean> {
-  if (!/^[A-Za-z0-9_-]{16,128}$/.test(challenge)) return false;
-  return (await getRedis().getdel(challengeKey(kind, challenge))) === '1';
+  return (await takeChallenge(kind, challenge)) !== null;
 }
 
 /** The challenge the authenticator signed, read from clientDataJSON (not trusted until verified). */
@@ -114,22 +131,37 @@ export function challengeOf(resp: { response: { clientDataJSON: string } }): str
 
 // ---------- registration ----------
 
+/**
+ * Options for navigator.credentials.create. `userHandle` is only the name shown to the person (userName and
+ * displayName); user.id is 32 random bytes per registration, kept with the challenge and returned by
+ * verifyNewPasskey. `excludeCredentialIds` (passkeys this person already has) makes the authenticator refuse to
+ * register a second passkey over one it already holds.
+ */
 export async function registrationOptions(input: {
   userHandle: string;
   rpId: string;
   rpName: string;
+  excludeCredentialIds?: string[];
 }): Promise<PublicKeyCredentialCreationOptionsJSON> {
+  const userID = new Uint8Array(randomBytes(32));
   const options = await generateRegistrationOptions({
     rpName: input.rpName,
     rpID: input.rpId,
     userName: input.userHandle,
-    userID: new Uint8Array(new TextEncoder().encode(input.userHandle)),
+    userDisplayName: input.userHandle,
+    userID,
     attestationType: 'none',
     supportedAlgorithmIDs: [ES256],
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+    excludeCredentials: [...new Set(input.excludeCredentialIds ?? [])].map((id) => ({ id })),
     timeout: REGISTRATION_CHALLENGE_TTL_S * 1000,
   });
-  await storeChallenge('reg', options.challenge, REGISTRATION_CHALLENGE_TTL_S);
+  await storeChallenge(
+    'reg',
+    options.challenge,
+    REGISTRATION_CHALLENGE_TTL_S,
+    isoBase64URL.fromBuffer(userID),
+  );
   return options;
 }
 

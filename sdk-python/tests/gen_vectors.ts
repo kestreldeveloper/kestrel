@@ -98,6 +98,14 @@ add('usdg decimals', withCall(2, { to: USDG, data: '0x313ce567', value: 0n }));
 add('usdg approve unknown spender', withCall(0, approve(OTHER, A)));
 add('usdg fee to someone else', withCall(2, transfer(OTHER, F)));
 add('usdg depositNative in a USDG batch', withCall(1, depNative(BUYER, 0n)));
+// r1b-money-06: approvals per spender, deposit id bound to the order
+const DEP2 = '0x4444444444444444444444444444444444444444' as const;
+const two = { ...allowed, depositories: [DEP, DEP2] };
+add('usdg approve to another allowed depository than the deposit', withCall(0, approve(DEP2, A)), { allowed: two });
+add('usdg approve split across depositories', [approve(DEP, A), approve(DEP2, 1n), depErc20(BUYER, USDG, A), transfer(SAFE, F)], { allowed: two });
+add('usdg deposit id is the order', good(), { allowed: { ...allowed, depositId: ID } });
+add('usdg deposit id is another order', good(), { allowed: { ...allowed, depositId: `0x${'cd'.repeat(32)}` } });
+add('eth deposit id is another order', goodEth(), { unit: 'ETH', allowed: { ...allowed, depositId: `0x${'cd'.repeat(32)}` } });
 add('depository junk', withCall(1, { to: DEP, data: '0xdeadbeef', value: 0n }));
 add('deposit for someone else', withCall(1, depErc20(OTHER, USDG, A)));
 add('deposit of another token', withCall(1, depErc20(BUYER, OTHER, A)));
@@ -190,6 +198,9 @@ addC('trailing bytes after the call', [{ ...payCall(), data: `${payCall().data}0
 addC('dirty upper bytes in the payer word', [{ ...payCall(), data: dirty(payCall().data, 2) }]);
 addC('ETH unit', [payCall()], { unit: 'ETH' });
 addC('no checkout configured', [payCall()], { allowed });
+// r1b-money-07: the permit domain is USDG's exactly
+addC('permit domain name is not Global Dollar', [payCall()], { contract: wc(wOrder(), wPermit({}, { domain: { name: 'Global Doller', version: '1', chainId: 4663, verifyingContract: USDG } })) });
+addC('permit domain version is not 1', [payCall()], { contract: wc(wOrder(), wPermit({}, { domain: { name: 'Global Dollar', version: '2', chainId: 4663, verifyingContract: USDG } })) });
 addC('two calls', [payCall(), payCall()]);
 addC('no calls', []);
 addC('unknown contract', [payCall(wOrder(), DL, OTHER)]);
@@ -329,7 +340,8 @@ const out = cases.map((c) => {
     name: c.name,
     unit: c.unit,
     calls: c.calls.map((x) => ({ to: x.to, data: splitData(x.data), value: x.value.toString() })),
-    allowed: c.allowed,
+    // a 32-byte id is written in halves, like every other 32-byte value here (the public guard reads whole values)
+    allowed: c.allowed.depositId ? { ...c.allowed, depositId: half(c.allowed.depositId) } : c.allowed,
     shownTotal: c.shownTotal.toString(),
     ...(c.contract ? { contract: splitContract(c.contract) } : {}),
     ...(c.bulk

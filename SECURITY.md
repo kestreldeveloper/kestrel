@@ -144,3 +144,42 @@ Each is an `invariant_` function in `contracts/test/Invariants.t.sol`, run by an
 | `AnchorInvariantTest` | `invariant_rolesRespected` | Strangers, retired roles and the anchorer never supersede or anchor out of turn. |
 | `AnchorInvariantTest` | `invariant_rootsMatchGhost` | Every anchored hour holds the last root written by a successful anchor or supersede, its history is every replaced root, and it was anchored only after it ended. |
 <!-- invariants:end -->
+
+## Payment attribution (API)
+
+How the API decides that an on-chain payment belongs to an order (`app/src/modules/orders/attribution.ts`,
+`payments.ts`, `advance.ts`).
+
+- **One matcher for every pay path.** USDG atomic batch, USDG deposit and fee sent apart, ETH, KestrelCheckout
+  `payWithPermit` and bulk batches all go through `matchPayment`. An order lands only on the Relay depository's own
+  deposit event (`RelayErc20Deposit` or `RelayNativeDeposit`, from an allow-listed depository) that carries the
+  order's deposit id, names the payer as depositor and moves the exact amount of the right asset, plus the exact fee to
+  the fee Safe: a USDG `Transfer` from the payer (in the deposit's own transaction, or a transaction with no Relay
+  deposit in it), a whole ETH transaction from the payer, or, on the contract path, the checkout's transfer in the same
+  receipt with exactly one `CheckoutReceipt` for the stored order hash. A `Transfer` to the depository alone never
+  counts.
+- **Each log pays once.** Every deposit and fee the matcher uses is written to `payment_claims` (unique on chain id,
+  transaction hash, log index; an ETH fee uses log index -1) in the same database transaction that lands the order. A
+  log another order or batch already holds is skipped; a race that reaches the index is a critical alert and nothing
+  lands. Reconciliation flags any `deposit:` or `fee:` ledger posting without a claim, and any claim without a posting.
+- **Reported hashes are hints, not proof.** `POST /v1/checkout/{id}/submitted` and the batch `submitted` route accept
+  any well-formed hash with 202. At most `PAYMENT_HINTS_MAX` hints are kept per order or batch (the oldest unproven
+  dropped first) and posts past `PAYMENT_HINTS_PER_MIN` are accepted but not stored. A hash already reported for
+  another order is accepted too: hints never decide who a transaction pays, and a stranger's post can neither block nor
+  replace the buyer's. Hints never mined within `PAYMENT_HINT_DEAD_SEC` stop holding the order.
+- **The worker searches on its own.** It reads hints first; when they do not match and the order is older than
+  `PAYMENT_SCAN_GRACE_SEC`, it searches `eth_getLogs` over the last `PAYMENT_SCAN_BLOCKS` blocks for the order's
+  deposit id from the payer (and, for USDG, the fee transfer). The audit row records whether hints or the search found
+  the payment. While the search fails the order is never expired.
+- **No refund or owner exit without proof.** `refundPlan`, `scripts/refund-review.ts` and `recordOwnerRefund` refuse an
+  order with no claimed deposit, one already refunded, and one whose Provider invoice is paid or unreadable; the
+  amount is at most what the claims prove (the fee only with a claimed fee). Marking a late delivery or a Relay refund
+  also needs a claimed deposit.
+- **Owner attach.** A payment the worker could not tie to an order (an ETH fee nobody reported: the order goes to
+  review as `deposit_without_fee`) is attached with
+  `bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <hash>] --reason "<text>"`, which runs the same
+  matcher and claims, and moves review to landed.
+- **Quote binding.** The checkout guard requires the quote's top-level `requestId` and every step's status-check
+  request id to equal the steps' request id, and binds the deposit id (the quote's order id) into the server-side
+  decode, which refuses a deposit carrying any other id, approvals above the deposits into the same depository, and a
+  permit whose EIP-712 domain is not USDG's ("Global Dollar", version "1").

@@ -118,6 +118,9 @@ check "an unfilled owner line refuses (75), nothing switched" '[[ $RC == 75 && $
 printf 'NODE_ENV=development\n' >"$ROOT/etc/kestrel/rehearsal.env"
 sed -i.bak 's/example.test/__DOMAIN__/' "$ROOT/etc/kestrel/api.env"
 dep env KESTREL_ALLOW_REAL_DEPLOY=1 bash "$PIN/deploy.sh" --sha "$A"
+check "r1b-ops-08: rehearsal.env on a 4663 box is refused without --rehearsal (75), nothing switched" \
+  '[[ $RC == 75 && $(cur) == none && "$OUT" == *"rehearsal.env exists on a mainnet"* ]]'
+dep env KESTREL_ALLOW_REAL_DEPLOY=1 bash "$PIN/deploy.sh" --sha "$A" --rehearsal
 check "rehearsal state: first deploy clones the repo and goes live with owner lines left" \
   '[[ $RC == 0 && $(cur) == "$A" && -d "$ROOT/opt/kestrel/repo/.git" && "$OUT" == *REHEARSAL* ]]'
 check "release.env carries the sha; the release is marked healthy" \
@@ -184,8 +187,16 @@ check "the migrate unit reads db.env only (no secrets)" \
 check "the Caddy site proxies to 127.0.0.1:8080 for the __API_HOST__ placeholder" \
   'grep -q "^__API_HOST__ {" "$HERE/Caddyfile" && grep -q "reverse_proxy 127.0.0.1:8080" "$HERE/Caddyfile"'
 
-check "the Caddy wind-down switch closes only new quotes" \
-  'grep -q "path /v1/checkout/quote /v1/topup/quote" "$HERE/Caddyfile" && grep -q "try_files /ORDERS_CLOSED" "$HERE/Caddyfile" && ! grep -q "submitted" <(grep -A3 "@orders_closed {" "$HERE/Caddyfile")'
+check "the Caddy wind-down switch closes every order-creating route (r1b-ops-03) and leaves settlement open" \
+  'grep -q "path /v1/checkout/quote /v1/topup/quote /v1/orgs/\*/checkout/quote /v1/orgs/\*/approvals /v1/orgs/\*/batches /v1/orgs/\*/batches/\*/approval /v1/orgs/\*/batches/\*/pay$" "$HERE/Caddyfile" && grep -q "try_files /ORDERS_CLOSED" "$HERE/Caddyfile" && ! grep -q "submitted" <(grep -A3 "@orders_closed {" "$HERE/Caddyfile")'
+check "the app reads the same flag file as Caddy" \
+  'grep -q "^ORDERS_CLOSED_FILE=/etc/kestrel/ORDERS_CLOSED$" "$HERE/env.example" && grep -q "/etc/kestrel/ORDERS_CLOSED" "$HERE/Caddyfile"'
+
+# ---------------------------------------------------------------- liveness alerts (r1b-ops-07)
+# shellcheck disable=SC2034  # drc is read by check (eval)
+if bash "$HERE/fault-drill.test.sh" >"$T/drill.out" 2>&1; then drc=0; else drc=1; fi
+sed 's/^/  drill: /' "$T/drill.out"
+check "fault drill: each fault gives exactly one message, one reminder an hour, one all-clear" '[[ $drc == 0 ]]'
 
 echo
 echo "deploy-local.test.sh: $pass passed, $fail failed"

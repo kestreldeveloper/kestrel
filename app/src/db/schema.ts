@@ -95,7 +95,7 @@ export const orders = pgTable(
   (t) => [
     uniqueIndex('orders_relay_request_id_uq').on(t.relayRequestId),
     uniqueIndex('orders_provider_invoice_id_uq').on(t.providerInvoiceId),
-    uniqueIndex('orders_tx_hash_uq').on(t.txHash),
+    index('orders_tx_hash_idx').on(t.txHash),
     index('orders_status_idx').on(t.status),
     index('orders_batch_idx').on(t.batchId),
   ],
@@ -137,8 +137,8 @@ export const builtOps = pgTable(
     check('built_ops_pay_path_ck', sql`${t.payPath} in ('batch', 'contract')`),
     uniqueIndex('built_ops_one_open_per_order').on(t.orderId).where(sql`${t.open}`),
     uniqueIndex('built_ops_hash_uq').on(t.hash),
-    uniqueIndex('built_ops_tx_hash_uq').on(t.txHash),
-    uniqueIndex('built_ops_fee_tx_hash_uq').on(t.feeTxHash),
+    index('built_ops_tx_hash_idx').on(t.txHash),
+    index('built_ops_fee_tx_hash_idx').on(t.feeTxHash),
   ],
 );
 
@@ -330,6 +330,8 @@ export const memberCredentials = pgTable(
     rpId: text('rp_id'),
     /** Last seen signature counter (0 for authenticators that do not count). */
     counter: integer('counter').notNull().default(0),
+    /** Passkey: the WebAuthn user handle (base64url of 32 random bytes) it was registered under (r1b-access-03). */
+    userHandle: text('user_handle'),
     /** Wallet: lower case address. */
     walletAddress: text('wallet_address'),
     createdAt: ts('created_at').notNull().defaultNow(),
@@ -592,8 +594,8 @@ export const batches = pgTable(
     index('batches_org_idx').on(t.orgId),
     uniqueIndex('batches_org_csv_uq').on(t.orgId, t.csvHash),
     uniqueIndex('batches_pay_hash_uq').on(t.payHash),
-    uniqueIndex('batches_pay_tx_hash_uq').on(t.payTxHash),
-    uniqueIndex('batches_pay_fee_tx_hash_uq').on(t.payFeeTxHash),
+    index('batches_pay_tx_hash_idx').on(t.payTxHash),
+    index('batches_pay_fee_tx_hash_idx').on(t.payFeeTxHash),
   ],
 );
 
@@ -650,4 +652,67 @@ export const orgOrders = pgTable(
     createdAt: ts('created_at').notNull().defaultNow(),
   },
   (t) => [index('org_orders_org_created_idx').on(t.orgId, t.createdAt)],
+);
+
+/**
+ * Payment attribution (security review r1b-money-01..03): every on-chain log that pays for an order or a bulk batch,
+ * claimed once. A deposit is the Relay depository's RelayErc20Deposit / RelayNativeDeposit log carrying the order's own
+ * deposit id; a fee is the exact USDG Transfer to the fee Safe (log_index of that log), or for ETH the plain fee
+ * transaction itself (log_index -1: a native transfer has no log). Written in the same database transaction as the
+ * landed transition; the unique index makes a second credit of the same log impossible, across every order and batch.
+ */
+export const paymentClaims = pgTable(
+  'payment_claims',
+  {
+    id: bigserial('id', { mode: 'bigint' }).primaryKey(),
+    chainId: integer('chain_id').notNull(),
+    txHash: text('tx_hash').notNull(),
+    logIndex: integer('log_index').notNull(),
+    kind: text('kind', { enum: ['deposit', 'fee'] }).notNull(),
+    /** The order the log pays (a deposit always has one; a bulk batch's one fee transfer has none). */
+    orderId: text('order_id').references(() => orders.id),
+    batchId: text('batch_id'),
+    /** In the pay unit (USDG micros or wei). */
+    amount: units('amount').notNull(),
+    asset: text('asset', { enum: ['USDG', 'ETH'] }).notNull(),
+    /** How the worker found it: a reported hash (hint), its own eth_getLogs search (logs), or the owner (owner). */
+    source: text('source', { enum: ['hint', 'logs', 'owner'] }).notNull(),
+    block: bigint('block', { mode: 'bigint' }).notNull(),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [
+    check('payment_claims_kind_ck', sql`${t.kind} in ('deposit', 'fee')`),
+    check('payment_claims_owner_ck', sql`${t.orderId} is not null or ${t.batchId} is not null`),
+    uniqueIndex('payment_claims_log_uq').on(t.chainId, t.txHash, t.logIndex),
+    index('payment_claims_order_idx').on(t.orderId),
+    index('payment_claims_batch_idx').on(t.batchId),
+  ],
+);
+
+/**
+ * Transaction hashes reported for an order or a batch (POST .../submitted). Hints only: the worker reads them first,
+ * then searches the chain itself; a hint never blocks another one and never decides an outcome. `ours` marks a hint
+ * whose transaction was seen from the payer or carrying the payer's logs (kept when the per-order cap evicts);
+ * `dead` a hint that never showed up or carries nothing for the order.
+ */
+export const paymentHints = pgTable(
+  'payment_hints',
+  {
+    id: bigserial('id', { mode: 'bigint' }).primaryKey(),
+    orderId: text('order_id').references(() => orders.id),
+    batchId: text('batch_id'),
+    txHash: text('tx_hash').notNull(),
+    userOpHash: text('user_op_hash'),
+    state: text('state', { enum: ['new', 'ours', 'dead'] })
+      .notNull()
+      .default('new'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+    checkedAt: ts('checked_at'),
+  },
+  (t) => [
+    check('payment_hints_owner_ck', sql`${t.orderId} is not null or ${t.batchId} is not null`),
+    uniqueIndex('payment_hints_order_tx_uq').on(t.orderId, t.txHash),
+    uniqueIndex('payment_hints_batch_tx_uq').on(t.batchId, t.txHash),
+    index('payment_hints_tx_idx').on(t.txHash),
+  ],
 );

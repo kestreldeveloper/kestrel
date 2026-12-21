@@ -283,3 +283,17 @@ export function checkBatchLanded(
   }
   return { landed: true, blockNumber: receipt.blockNumber };
 }
+
+/** Receipt (required) and transaction (null when unreadable): the matcher needs the transaction only for an ETH fee. */
+export async function readLoose(
+  reader: ReceiptReader,
+  hash: Hex,
+): Promise<{ tx: TxView | null; receipt: ReceiptView } | null> {
+  const receipt = await readReceipt(reader, hash);
+  if (!receipt) return null;
+  try {
+    return { tx: await reader.getTransaction({ hash }), receipt };
+  } catch {
+    return { tx: null, receipt };
+  }
+}

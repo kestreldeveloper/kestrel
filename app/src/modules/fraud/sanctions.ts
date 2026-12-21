@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import exploitFile from '../../../data/sanctions/exploit.json';
 import snapshotFile from '../../../data/sanctions/sdn-evm.json';
+import { config } from '../../config';
 import { sendAlert } from '../../lib/alerts';
+import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { getRedis } from '../../lib/redis';
 
@@ -124,34 +126,80 @@ async function replaceAll(p: { addresses: string[]; sha256: string; date: string
     .exec();
 }
 
-/** Downloads and parses the official list, then swaps the set. Any failure keeps the previous set and alerts. */
+/** Runtime settings (config is frozen; tests override these). */
+export const sanctionsSettings = {
+  maxAgeDays: (): number => config.SANCTIONS_MAX_AGE_DAYS,
+  failClosed: (): boolean => config.SANCTIONS_FAIL_CLOSED ?? config.NODE_ENV === 'production',
+  maxShrinkPct: (): number => config.SANCTIONS_MAX_SHRINK_PCT,
+  /** The worker tries a refresh once the loaded list is this old (and then every tick until one succeeds). */
+  refreshAfterHours: 23,
+  tickMs: 60 * 60_000,
+  now: (): number => Date.now(),
+};
+
+type Meta = { sha256?: string; date?: string; source?: string; count?: string; at?: string };
+const validDate = (d: string | undefined): d is string => !!d && /^\d{4}-\d{2}-\d{2}$/.test(d);
+
+/**
+ * Downloads and parses the official list, then swaps the set. Any failure keeps the previous set and alerts. A list
+ * that is empty, older than the loaded one, or smaller than it by more than SANCTIONS_MAX_SHRINK_PCT is refused: a
+ * truncated download must never unlist addresses.
+ */
 export async function refreshSanctions(): Promise<{ count: number; sha256: string }> {
+  let parsed: SdnParse;
   try {
-    const parsed = await parseSdnStream(await sanctionsDeps.download());
+    parsed = await parseSdnStream(await sanctionsDeps.download());
     if (parsed.addresses.length === 0) throw new Error('the downloaded list holds no addresses');
-    await replaceAll(parsed, 'ofac-sdn');
-    logger.info(
-      { count: parsed.addresses.length, sha256: parsed.sha256, date: parsed.date },
-      'sanctions refreshed',
-    );
-    return { count: parsed.addresses.length, sha256: parsed.sha256 };
   } catch (err) {
     await sendAlert(
       'fraud:sanctions-refresh',
       'warning',
-      'sanctions refresh failed; the previous list stays',
-      {
-        error: err instanceof Error ? err.message : String(err),
-      },
+      'Sanctions list refresh failed; screening keeps the previous list. No action unless this repeats for a day.',
+      { error: err instanceof Error ? err.message : String(err) },
     );
     throw err;
   }
+  const redis = getRedis();
+  const [current, meta] = await Promise.all([redis.scard(SET), redis.hgetall(META) as Promise<Meta>]);
+  const floor = Math.ceil((current * (100 - sanctionsSettings.maxShrinkPct())) / 100);
+  const older = validDate(parsed.date) && validDate(meta.date) && parsed.date < meta.date;
+  if (parsed.addresses.length < floor || older) {
+    const why = older
+      ? `the downloaded list (${parsed.date}) is older than the loaded one (${meta.date})`
+      : `the downloaded list has ${parsed.addresses.length} addresses, the loaded one ${current} (more than ${sanctionsSettings.maxShrinkPct()}% fewer)`;
+    await sendAlert(
+      'fraud:sanctions-shrink',
+      'critical',
+      'Sanctions list refresh REFUSED: the new list looks truncated or older. Screening keeps the previous list. Check the OFAC file by hand before loading it.',
+      { reason: why },
+    );
+    throw new Error(`sanctions refresh refused: ${why}`);
+  }
+  await replaceAll(parsed, 'ofac-sdn');
+  logger.info(
+    { count: parsed.addresses.length, sha256: parsed.sha256, date: parsed.date },
+    'sanctions refreshed',
+  );
+  return { count: parsed.addresses.length, sha256: parsed.sha256 };
 }
 
-/** Seeds the set from the committed snapshot when it is empty (first boot, a flushed Redis). */
+/**
+ * Seeds the set from the committed snapshot when it is empty (first boot, a flushed Redis), and replaces a loaded
+ * list whose date is older than the snapshot's (a redeploy with a newer snapshot must reach a populated Redis).
+ */
 export async function ensureSanctionsLoaded(): Promise<void> {
-  if ((await getRedis().scard(SET)) > 0) return;
+  const redis = getRedis();
   const s = snapshotDeps.snapshot();
+  if ((await redis.scard(SET)) > 0) {
+    const meta = (await redis.hgetall(META)) as Meta;
+    if (!validDate(s.date) || (validDate(meta.date) && meta.date >= s.date)) return;
+    await replaceAll(s, 'snapshot');
+    logger.warn(
+      { count: s.addresses.length, date: s.date, replaced: meta.date ?? 'unknown' },
+      'sanctions set replaced by a newer committed snapshot',
+    );
+    return;
+  }
   await replaceAll(s, 'snapshot');
   logger.warn(
     { count: s.addresses.length, date: s.date },
@@ -163,12 +211,53 @@ export async function isSanctioned(address: string): Promise<boolean> {
   const a = address.toLowerCase();
   if (snapshotDeps.exploit().includes(a)) return true;
   await ensureSanctionsLoaded();
+  if (sanctionsSettings.failClosed()) {
+    const age = await sanctionsAgeHours();
+    if (age === null || age > sanctionsSettings.maxAgeDays() * 24) {
+      logger.error({ ageHours: age }, 'sanctions list is stale: quotes refused (fail closed)');
+      throw new AppError(
+        'NO_CAPACITY',
+        'Card ordering is paused while our screening list updates. Please try again later.',
+      );
+    }
+  }
   return (await getRedis().sismember(SET, a)) === 1;
 }
 
-/** Hours since the last successful refresh (null when only the snapshot is loaded). */
-export async function sanctionsAgeHours(now = Date.now()): Promise<number | null> {
-  const m = await getRedis().hgetall(META);
-  if (m.source !== 'ofac-sdn' || !m.at) return null;
-  return (now - Number(m.at)) / 3_600_000;
+/**
+ * Hours since the loaded list was current: since its last successful download from OFAC, or since the committed
+ * snapshot's date when only the snapshot is loaded. Null when no list is loaded.
+ */
+export async function sanctionsAgeHours(
+  now = sanctionsSettings.now(),
+  redis: Pick<ReturnType<typeof getRedis>, 'hgetall'> = getRedis(),
+): Promise<number | null> {
+  const m = (await redis.hgetall(META)) as Meta;
+  if (m.source === 'ofac-sdn' && m.at) return (now - Number(m.at)) / 3_600_000;
+  if (validDate(m.date)) return (now - Date.parse(`${m.date}T00:00:00Z`)) / 3_600_000;
+  return null;
+}
+
+/** One refresh tick: downloads a new list once the loaded one is refreshAfterHours old. Never throws. */
+export async function sanctionsPass(): Promise<'refreshed' | 'fresh' | 'failed'> {
+  try {
+    const age = await sanctionsAgeHours();
+    if (age !== null && age < sanctionsSettings.refreshAfterHours) return 'fresh';
+    await refreshSanctions();
+    return 'refreshed';
+  } catch (err) {
+    logger.warn({ err: String(err) }, 'sanctions refresh tick failed; the next tick tries again');
+    return 'failed';
+  }
+}
+
+/**
+ * The worker's daily refresh: a tick now and every hour; each tick downloads only when the list is a day old, so a
+ * failed download is retried hourly (and alerts) while a good list is downloaded once a day. Returns a stop function.
+ */
+export function startSanctionsRefresh(): () => void {
+  void sanctionsPass();
+  const t = setInterval(() => void sanctionsPass(), sanctionsSettings.tickMs);
+  t.unref?.();
+  return () => clearInterval(t);
 }

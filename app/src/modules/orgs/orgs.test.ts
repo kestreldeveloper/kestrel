@@ -11,7 +11,7 @@ import { runMigrations } from '../../db/migrate';
 import { apiKeys, orders } from '../../db/schema';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { softAuthenticator } from '../accounts/testkit';
-import { authSettings, SIWE_STATEMENT } from '../auth/service';
+import { authSettings, SIWE_STATEMENT, SIWE_STATEMENTS, type SiwePurpose } from '../auth/service';
 import { depositoryAbi } from '../checkout/guard';
 import { checkoutSettings } from '../checkout/service';
 import { type RelayQuote, RelayQuoteResponse, relayDeps } from '../relay/client';
@@ -108,12 +108,12 @@ async function passkeyMember(orgId: string, ownerToken: string, role: string) {
   return { auth, memberId: acc.body.memberId as string, token: acc.body.session.token as string };
 }
 
-async function siwe(account: ReturnType<typeof privateKeyToAccount>) {
-  const n = await post('/v1/auth/wallet/nonce');
+async function siwe(account: ReturnType<typeof privateKeyToAccount>, purpose: SiwePurpose = 'sign-in') {
+  const n = await post('/v1/auth/wallet/nonce', { purpose });
   const message = createSiweMessage({
     domain: 'localhost:3000',
     address: account.address,
-    statement: SIWE_STATEMENT,
+    statement: SIWE_STATEMENTS[purpose],
     uri: ORIGIN,
     version: '1',
     chainId: config.CHAIN_ID,
@@ -258,7 +258,7 @@ describe('sign-in and organizations', () => {
 
   test('wallet sign-in: domain, chain and nonce are checked; a nonce works once', async () => {
     const account = privateKeyToAccount(generatePrivateKey());
-    const good = await siwe(account);
+    const good = await siwe(account, 'create-org');
     const res = await post('/v1/orgs', { name: 'W', credential: { kind: 'wallet', ...good }, bearer: true });
     expect(res.status).toBe(201);
     expect((await post('/v1/auth/wallet/login', good)).status).toBe(401);

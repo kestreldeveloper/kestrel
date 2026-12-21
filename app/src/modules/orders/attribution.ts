@@ -1,0 +1,307 @@
+import { erc20Abi, type Hex, type Log, pad, parseEventLogs, toEventSelector } from 'viem';
+import { checkoutEventsAbi, depositoryEventsAbi } from '../checkout/contract';
+import { checkContractLanded, type ReceiptView, type TxView } from './landed';
+
+// Payment attribution (security review r1b-money-01..03): ONE matcher for every pay path (USDG atomic batch, USDG
+// deposit and fee sent one by one, ETH deposit plus ETH fee, KestrelCheckout payWithPermit, bulk batch). An order is
+// paid only by on-chain logs that name it: the Relay depository's deposit event carrying the order's own deposit id
+// (depositor = payer, exact amount, USDG or ETH), plus the exact Kestrel fee to the fee Safe from the payer (from the
+// checkout on the contract path). Every log used comes back as a claim (tx hash, log index); the caller writes the
+// claims in the same database transaction as the landed move, under a unique index, so no log pays twice.
+// Transaction hashes a client reports are only places to look: the logs decide.
+
+export type Sent = { hash: Hex; tx: TxView | null; receipt: ReceiptView };
+
+export type ExpectRow = { orderId: string; depositId: string; depository: string; amount: bigint };
+
+export type PaymentExpect = {
+  chainId: number;
+  payer: string;
+  asset: 'USDG' | 'ETH';
+  usdg: string;
+  /** One row for a single order; every row of a bulk batch. */
+  rows: readonly ExpectRow[];
+  /** The Kestrel fee (summed for a batch) and where it goes. */
+  fee: { amount: bigint; to: string };
+  /** KestrelCheckout and the stored order's hash (single USDG orders only, when the checkout is configured). */
+  contract?: { checkout: string; orderHash: string } | null;
+  allowedDepositories: readonly string[];
+};
+
+export type ClaimSpec = {
+  txHash: string;
+  /** -1 for an ETH fee: a plain transfer leaves no log, the transaction itself is the claim. */
+  logIndex: number;
+  kind: 'deposit' | 'fee';
+  /** The row's order; null for a batch's one fee transfer. */
+  orderId: string | null;
+  amount: bigint;
+  block: bigint;
+};
+
+export type MatchResult =
+  | { ok: true; claims: ClaimSpec[]; path: 'batch' | 'contract'; block: bigint; txHashes: string[] }
+  | {
+      ok: false;
+      reason:
+        | 'no_deposit_event'
+        | 'deposit_mismatch'
+        | 'depository_not_allowed'
+        | 'no_fee_transfer'
+        | 'contract_receipt_mismatch';
+      /** Set when every row's deposit was found but the fee was not (a fee hint may still be missing). */
+      depositsFound?: boolean;
+    };
+
+const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+const key = (tx: string, i: number) => `${tx.toLowerCase()}:${i}`;
+
+export const nativeDepositEventAbi = [
+  {
+    type: 'event',
+    name: 'RelayNativeDeposit',
+    inputs: [
+      { name: 'from', type: 'address', indexed: false },
+      { name: 'amount', type: 'uint256', indexed: false },
+      { name: 'id', type: 'bytes32', indexed: false },
+    ],
+  },
+] as const;
+export const ERC20_DEPOSIT_TOPIC = toEventSelector(depositoryEventsAbi[0]);
+export const NATIVE_DEPOSIT_TOPIC = toEventSelector(nativeDepositEventAbi[0]);
+export const TRANSFER_TOPIC = toEventSelector(
+  'event Transfer(address indexed from, address indexed to, uint256 value)',
+);
+
+type DepositEvent = {
+  txHash: string;
+  logIndex: number;
+  depository: string;
+  from: string;
+  token: string | null;
+  amount: bigint;
+  id: string;
+  block: bigint;
+};
+
+/** Every Relay deposit event (USDG or ETH) in the given logs, from allowed depositories only. */
+export function depositEvents(
+  logs: readonly Log<bigint, number, false>[],
+  allowed: readonly string[],
+): DepositEvent[] {
+  const mine = logs.filter((l) => allowed.some((d) => eq(d, l.address)));
+  const out: DepositEvent[] = [];
+  for (const e of parseEventLogs({
+    abi: depositoryEventsAbi,
+    eventName: 'RelayErc20Deposit',
+    logs: mine,
+    strict: true,
+  }))
+    out.push({
+      txHash: e.transactionHash.toLowerCase(),
+      logIndex: e.logIndex,
+      depository: e.address.toLowerCase(),
+      from: e.args.from,
+      token: e.args.token,
+      amount: e.args.amount,
+      id: e.args.id.toLowerCase(),
+      block: e.blockNumber,
+    });
+  for (const e of parseEventLogs({
+    abi: nativeDepositEventAbi,
+    eventName: 'RelayNativeDeposit',
+    logs: mine,
+    strict: true,
+  }))
+    out.push({
+      txHash: e.transactionHash.toLowerCase(),
+      logIndex: e.logIndex,
+      depository: e.address.toLowerCase(),
+      from: e.args.from,
+      token: null,
+      amount: e.args.amount,
+      id: e.args.id.toLowerCase(),
+      block: e.blockNumber,
+    });
+  return out;
+}
+
+/**
+ * Finds the order's (or batch's) payment among the candidate transactions. `taken(tx, logIndex)` says whether a log
+ * is already claimed by some OTHER order or batch: those never count. Pure: no I/O.
+ */
+export function matchPayment(
+  candidates: readonly Sent[],
+  x: PaymentExpect,
+  taken: (txHash: string, logIndex: number) => boolean,
+): MatchResult {
+  if (x.rows.length === 0) return { ok: false, reason: 'no_deposit_event' };
+  if (!x.rows.every((r) => x.allowedDepositories.some((d) => eq(d, r.depository))))
+    return { ok: false, reason: 'depository_not_allowed' };
+  // distinct, successful, on our chain
+  const seen = new Set<string>();
+  const sent = candidates.filter((s) => {
+    const h = s.hash.toLowerCase();
+    if (seen.has(h) || s.receipt.status !== 'success') return false;
+    if (s.tx?.chainId !== undefined && s.tx.chainId !== x.chainId) return false;
+    seen.add(h);
+    return true;
+  });
+  const all = depositEvents(
+    sent.flatMap((s) => s.receipt.logs),
+    x.allowedDepositories,
+  );
+  const used = new Set<string>();
+  const claims: ClaimSpec[] = [];
+  let idSeen = false;
+  for (const row of x.rows) {
+    const withId = all.filter(
+      (e) => e.id === row.depositId.toLowerCase() && eq(e.depository, row.depository),
+    );
+    if (withId.length) idSeen = true;
+    const hit = withId.find(
+      (e) =>
+        !used.has(key(e.txHash, e.logIndex)) &&
+        !taken(e.txHash, e.logIndex) &&
+        eq(e.from, x.payer) &&
+        e.amount === row.amount &&
+        (x.asset === 'ETH' ? e.token === null : e.token !== null && eq(e.token, x.usdg)),
+    );
+    if (!hit) return { ok: false, reason: idSeen ? 'deposit_mismatch' : 'no_deposit_event' };
+    used.add(key(hit.txHash, hit.logIndex));
+    claims.push({
+      txHash: hit.txHash,
+      logIndex: hit.logIndex,
+      kind: 'deposit',
+      orderId: row.orderId,
+      amount: hit.amount,
+      block: hit.block,
+    });
+  }
+  const depositTxs = new Set(claims.map((c) => c.txHash));
+  const blockOf = (h: string) => sent.find((s) => eq(s.hash, h))?.receipt.blockNumber ?? 0n;
+  const done = (path: 'batch' | 'contract'): MatchResult => {
+    let block = 0n;
+    for (const c of claims) if (c.block > block) block = c.block;
+    return { ok: true, claims, path, block, txHashes: [...new Set(claims.map((c) => c.txHash))] };
+  };
+
+  // Contract path: the deposit's own receipt carries a CheckoutReceipt from the configured checkout. Then the r1a
+  // 6-point rule applies on that one receipt, and the fee is the checkout's transfer to the fee Safe in it.
+  const checkout = x.contract?.checkout;
+  if (checkout && x.rows.length === 1 && x.asset === 'USDG') {
+    const dep = claims[0] as ClaimSpec;
+    const s = sent.find((t) => eq(t.hash, dep.txHash)) as Sent;
+    if (s.receipt.logs.some((l) => eq(l.address, checkout))) {
+      const row = x.rows[0] as ExpectRow;
+      const r = checkContractLanded(s.receipt, {
+        checkout,
+        usdg: x.usdg,
+        buyer: x.payer,
+        orderHash: x.contract?.orderHash ?? '',
+        depositId: row.depositId,
+        depository: row.depository,
+        depositAmount: row.amount,
+        feeSafe: x.fee.to,
+        feeAmount: x.fee.amount,
+        allowedDepositories: x.allowedDepositories,
+      });
+      if (!r.landed) return { ok: false, reason: 'contract_receipt_mismatch' };
+      if (x.fee.amount > 0n) {
+        const fee = parseEventLogs({
+          abi: erc20Abi,
+          eventName: 'Transfer',
+          logs: s.receipt.logs.filter((l) => eq(l.address, x.usdg)),
+          strict: true,
+        }).find(
+          (t) =>
+            eq(t.args.from, checkout) &&
+            eq(t.args.to, x.fee.to) &&
+            t.args.value === x.fee.amount &&
+            !taken(t.transactionHash, t.logIndex),
+        );
+        if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true };
+        claims.push({
+          txHash: fee.transactionHash.toLowerCase(),
+          logIndex: fee.logIndex,
+          kind: 'fee',
+          orderId: x.rows.length === 1 ? row.orderId : null,
+          amount: fee.args.value,
+          block: fee.blockNumber,
+        });
+      }
+      // a CheckoutReceipt names the order hash it settles: one receipt, one order
+      const receipts = parseEventLogs({
+        abi: checkoutEventsAbi,
+        eventName: 'CheckoutReceipt',
+        logs: s.receipt.logs.filter((l) => eq(l.address, checkout)),
+        strict: true,
+      });
+      if (receipts.length !== 1) return { ok: false, reason: 'contract_receipt_mismatch' };
+      return done('contract');
+    }
+  }
+
+  if (x.fee.amount === 0n) return done('batch');
+  const feeOrderId = x.rows.length === 1 ? (x.rows[0] as ExpectRow).orderId : null;
+  if (x.asset === 'ETH') {
+    // A plain ETH transfer leaves no log: the fee is a whole transaction from the payer to the fee Safe carrying
+    // exactly the fee and nothing else. Claimed by its hash (log index -1).
+    const fee = sent.find(
+      (s) =>
+        s.tx !== null &&
+        eq(s.tx.from, x.payer) &&
+        !!s.tx.to &&
+        eq(s.tx.to, x.fee.to) &&
+        s.tx.value === x.fee.amount &&
+        s.tx.input === '0x' &&
+        !taken(s.hash, -1),
+    );
+    if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true };
+    claims.push({
+      txHash: fee.hash.toLowerCase(),
+      logIndex: -1,
+      kind: 'fee',
+      orderId: feeOrderId,
+      amount: x.fee.amount,
+      block: fee.receipt.blockNumber,
+    });
+    return done('batch');
+  }
+  // USDG: a Transfer of exactly the fee from the payer to the fee Safe. In a deposit's own transaction first; else a
+  // transaction carrying no Relay deposit at all (the fee sent on its own). A fee inside a transaction that pays some
+  // OTHER deposit belongs to that deposit and never counts here.
+  const allDepositTxs = new Set(all.map((e) => e.txHash));
+  const fees = parseEventLogs({
+    abi: erc20Abi,
+    eventName: 'Transfer',
+    logs: sent.flatMap((s) => s.receipt.logs).filter((l) => eq(l.address, x.usdg)),
+    strict: true,
+  }).filter(
+    (t) =>
+      eq(t.args.from, x.payer) &&
+      eq(t.args.to, x.fee.to) &&
+      t.args.value === x.fee.amount &&
+      !taken(t.transactionHash, t.logIndex),
+  );
+  const fee =
+    fees.find((t) => depositTxs.has(t.transactionHash.toLowerCase())) ??
+    fees.find((t) => !allDepositTxs.has(t.transactionHash.toLowerCase()));
+  if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true };
+  claims.push({
+    txHash: fee.transactionHash.toLowerCase(),
+    logIndex: fee.logIndex,
+    kind: 'fee',
+    orderId: feeOrderId,
+    amount: fee.args.value,
+    block: fee.blockNumber ?? blockOf(fee.transactionHash),
+  });
+  return done('batch');
+}
+
+/** The topics an eth_getLogs search for a USDG fee transfer from `payer` to `feeSafe` uses (both are indexed). */
+export const feeTransferTopics = (payer: string, feeSafe: string): Hex[] => [
+  TRANSFER_TOPIC,
+  pad(payer.toLowerCase() as Hex, { size: 32 }),
+  pad(feeSafe.toLowerCase() as Hex, { size: 32 }),
+];

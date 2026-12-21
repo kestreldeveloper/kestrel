@@ -154,23 +154,7 @@
   },
   "shownTotal": "1000000000000000000000000000000",
   "expect": {
-   "ok": {
-    "lines": [
-     {
-      "kind": "approve",
-      "amount": "52330000"
-     },
-     {
-      "kind": "deposit",
-      "amount": "52330000"
-     },
-     {
-      "kind": "fee",
-      "amount": "750000"
-     }
-    ],
-    "totalOut": "53080000"
-   }
+   "refused": "approval above the deposit"
   }
  },
  {
@@ -669,6 +653,267 @@
   "shownTotal": "1000000000000000000000000000000",
   "expect": {
    "refused": "not a USDG deposit"
+  }
+ },
+ {
+  "name": "usdg approve to another allowed depository than the deposit",
+  "unit": "USDG",
+  "calls": [
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0x095ea7b3",
+     "0000000000000000000000004444444444444444444444444444444444444444",
+     "00000000000000000000000000000000000000000000000000000000031e7e10"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "data": [
+     "0xe8017952",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+     "00000000000000000000000000000000000000000000000000000000031e7e10",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0xa9059cbb",
+     "00000000000000000000000000000000000000000000000000000000000fee05",
+     "00000000000000000000000000000000000000000000000000000000000b71b0"
+    ],
+    "value": "0"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "0x4444444444444444444444444444444444444444"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05"
+  },
+  "shownTotal": "1000000000000000000000000000000",
+  "expect": {
+   "refused": "approval above the deposit"
+  }
+ },
+ {
+  "name": "usdg approve split across depositories",
+  "unit": "USDG",
+  "calls": [
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0x095ea7b3",
+     "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+     "00000000000000000000000000000000000000000000000000000000031e7e10"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0x095ea7b3",
+     "0000000000000000000000004444444444444444444444444444444444444444",
+     "0000000000000000000000000000000000000000000000000000000000000001"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "data": [
+     "0xe8017952",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+     "00000000000000000000000000000000000000000000000000000000031e7e10",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0xa9059cbb",
+     "00000000000000000000000000000000000000000000000000000000000fee05",
+     "00000000000000000000000000000000000000000000000000000000000b71b0"
+    ],
+    "value": "0"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "0x4444444444444444444444444444444444444444"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05"
+  },
+  "shownTotal": "1000000000000000000000000000000",
+  "expect": {
+   "refused": "approval above the deposit"
+  }
+ },
+ {
+  "name": "usdg deposit id is the order",
+  "unit": "USDG",
+  "calls": [
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0x095ea7b3",
+     "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+     "00000000000000000000000000000000000000000000000000000000031e7e10"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "data": [
+     "0xe8017952",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+     "00000000000000000000000000000000000000000000000000000000031e7e10",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0xa9059cbb",
+     "00000000000000000000000000000000000000000000000000000000000fee05",
+     "00000000000000000000000000000000000000000000000000000000000b71b0"
+    ],
+    "value": "0"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05",
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ]
+  },
+  "shownTotal": "1000000000000000000000000000000",
+  "expect": {
+   "ok": {
+    "lines": [
+     {
+      "kind": "approve",
+      "amount": "52330000"
+     },
+     {
+      "kind": "deposit",
+      "amount": "52330000"
+     },
+     {
+      "kind": "fee",
+      "amount": "750000"
+     }
+    ],
+    "totalOut": "53080000"
+   }
+  }
+ },
+ {
+  "name": "usdg deposit id is another order",
+  "unit": "USDG",
+  "calls": [
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0x095ea7b3",
+     "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+     "00000000000000000000000000000000000000000000000000000000031e7e10"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "data": [
+     "0xe8017952",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+     "00000000000000000000000000000000000000000000000000000000031e7e10",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0xa9059cbb",
+     "00000000000000000000000000000000000000000000000000000000000fee05",
+     "00000000000000000000000000000000000000000000000000000000000b71b0"
+    ],
+    "value": "0"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05",
+   "depositId": [
+    "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+   ]
+  },
+  "shownTotal": "1000000000000000000000000000000",
+  "expect": {
+   "refused": "deposit is not for this order"
+  }
+ },
+ {
+  "name": "eth deposit id is another order",
+  "unit": "ETH",
+  "calls": [
+   {
+    "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "data": [
+     "0x49290c1c",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    "value": "10000000000000000"
+   },
+   {
+    "to": "0x00000000000000000000000000000000000fee05",
+    "data": [
+     "0x"
+    ],
+    "value": "100000000000000"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05",
+   "depositId": [
+    "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+   ]
+  },
+  "shownTotal": "1000000000000000000000000000000",
+  "expect": {
+   "refused": "deposit is not for this order"
   }
  },
  {
@@ -2686,6 +2931,198 @@
   },
   "expect": {
    "refused": "no checkout contract is configured"
+  }
+ },
+ {
+  "name": "contract: permit domain name is not Global Dollar",
+  "unit": "USDG",
+  "calls": [
+   {
+    "to": "0x00000000000000000000000000000000c0ffee01",
+    "data": [
+     "0xcf406189",
+     "000000000000000000000000000000000123456789abcdef0123456789abcdef",
+     "abababababababababababababababababababababababababababababababab",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+     "00000000000000000000000000000000000000000000000000000000031e7e10",
+     "00000000000000000000000000000000000000000000000000000000000b71b0",
+     "00000000000000000000000000000000000000000000000000000000000fee05",
+     "000000000000000000000000000000000000000000000000000000006b49d200",
+     "000000000000000000000000000000000000000000000000000000006b49d200",
+     "000000000000000000000000000000000000000000000000000000000000001b",
+     "0000000000000000000000000000000000000000000000000000000000000011",
+     "0000000000000000000000000000000000000000000000000000000000000022"
+    ],
+    "value": "0"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05",
+   "checkout": "0x00000000000000000000000000000000c0ffee01"
+  },
+  "shownTotal": "53080000",
+  "contract": {
+   "order": {
+    "orderId": [
+     "0x00000000000000000000000000000000",
+     "0123456789abcdef0123456789abcdef"
+    ],
+    "relayRequestId": [
+     "0xabababababababababababababababab",
+     "abababababababababababababababab"
+    ],
+    "payer": "0x1111111111111111111111111111111111111111",
+    "depository": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "depositAmount": "52330000",
+    "feeAmount": "750000",
+    "feeSafe": "0x00000000000000000000000000000000000fee05",
+    "deadline": "1800000000"
+   },
+   "permitTypedData": {
+    "domain": {
+     "name": "Global Doller",
+     "version": "1",
+     "chainId": 4663,
+     "verifyingContract": "0x5fc5360d0400a0fd4f2af552add042d716f1d168"
+    },
+    "types": {
+     "Permit": [
+      {
+       "name": "owner",
+       "type": "address"
+      },
+      {
+       "name": "spender",
+       "type": "address"
+      },
+      {
+       "name": "value",
+       "type": "uint256"
+      },
+      {
+       "name": "nonce",
+       "type": "uint256"
+      },
+      {
+       "name": "deadline",
+       "type": "uint256"
+      }
+     ]
+    },
+    "primaryType": "Permit",
+    "message": {
+     "owner": "0x1111111111111111111111111111111111111111",
+     "spender": "0x00000000000000000000000000000000c0ffee01",
+     "value": "53080000",
+     "nonce": "3",
+     "deadline": "1800000000"
+    }
+   }
+  },
+  "expect": {
+   "refused": "permit domain is not USDG"
+  }
+ },
+ {
+  "name": "contract: permit domain version is not 1",
+  "unit": "USDG",
+  "calls": [
+   {
+    "to": "0x00000000000000000000000000000000c0ffee01",
+    "data": [
+     "0xcf406189",
+     "000000000000000000000000000000000123456789abcdef0123456789abcdef",
+     "abababababababababababababababababababababababababababababababab",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+     "00000000000000000000000000000000000000000000000000000000031e7e10",
+     "00000000000000000000000000000000000000000000000000000000000b71b0",
+     "00000000000000000000000000000000000000000000000000000000000fee05",
+     "000000000000000000000000000000000000000000000000000000006b49d200",
+     "000000000000000000000000000000000000000000000000000000006b49d200",
+     "000000000000000000000000000000000000000000000000000000000000001b",
+     "0000000000000000000000000000000000000000000000000000000000000011",
+     "0000000000000000000000000000000000000000000000000000000000000022"
+    ],
+    "value": "0"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05",
+   "checkout": "0x00000000000000000000000000000000c0ffee01"
+  },
+  "shownTotal": "53080000",
+  "contract": {
+   "order": {
+    "orderId": [
+     "0x00000000000000000000000000000000",
+     "0123456789abcdef0123456789abcdef"
+    ],
+    "relayRequestId": [
+     "0xabababababababababababababababab",
+     "abababababababababababababababab"
+    ],
+    "payer": "0x1111111111111111111111111111111111111111",
+    "depository": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "depositAmount": "52330000",
+    "feeAmount": "750000",
+    "feeSafe": "0x00000000000000000000000000000000000fee05",
+    "deadline": "1800000000"
+   },
+   "permitTypedData": {
+    "domain": {
+     "name": "Global Dollar",
+     "version": "2",
+     "chainId": 4663,
+     "verifyingContract": "0x5fc5360d0400a0fd4f2af552add042d716f1d168"
+    },
+    "types": {
+     "Permit": [
+      {
+       "name": "owner",
+       "type": "address"
+      },
+      {
+       "name": "spender",
+       "type": "address"
+      },
+      {
+       "name": "value",
+       "type": "uint256"
+      },
+      {
+       "name": "nonce",
+       "type": "uint256"
+      },
+      {
+       "name": "deadline",
+       "type": "uint256"
+      }
+     ]
+    },
+    "primaryType": "Permit",
+    "message": {
+     "owner": "0x1111111111111111111111111111111111111111",
+     "spender": "0x00000000000000000000000000000000c0ffee01",
+     "value": "53080000",
+     "nonce": "3",
+     "deadline": "1800000000"
+    }
+   }
+  },
+  "expect": {
+   "refused": "permit domain is not USDG"
   }
  },
  {

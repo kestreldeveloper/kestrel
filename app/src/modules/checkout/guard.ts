@@ -68,6 +68,9 @@ export type QuoteExpect = {
 export type CheckedQuote = {
   amountIn: bigint;
   requestId: string;
+  /** The Relay deposit id (protocol.v2.orderId) the depositErc20 / depositNative call carries: the chain key the
+   * worker matches the RelayErc20Deposit / RelayNativeDeposit event by. Distinct from the request id by design. */
+  depositId: string;
   depository: `0x${string}`;
   deposit: { to: `0x${string}`; data: Hex; value: bigint };
   native: boolean;
@@ -97,6 +100,18 @@ export function assertQuoteIsSafe(q: RelayQuote, e: QuoteExpect): CheckedQuote {
   if (!originName || !destName) refuse('chain not supported');
   const requestId = quoteRequestId(q);
   if (!requestId) refuse('no single request id');
+  // r1b-money-04: the request id the worker polls must be the one Relay itself names for status, on every step and at
+  // the top level. (The deposit id is a different value by design; the chain side is keyed on it, not on this one.)
+  const top = (q as { requestId?: unknown }).requestId;
+  if (top !== undefined && (typeof top !== 'string' || !eq(top, requestId as string)))
+    refuse('request id differs from the quote request id');
+  for (const s of q.steps)
+    for (const item of s.items) {
+      const endpoint = item.check?.endpoint;
+      if (endpoint === undefined) continue;
+      const named = new URLSearchParams(endpoint.split('?')[1] ?? '').get('requestId');
+      if (!named || !eq(named, requestId as string)) refuse('status check names another request id');
+    }
   const amountIn = BigInt(q.details.currencyIn.amount);
   if (amountIn <= 0n) refuse('no input');
   if (amountIn > e.maxIn) refuse('input above the cap');
@@ -179,6 +194,7 @@ export function assertQuoteIsSafe(q: RelayQuote, e: QuoteExpect): CheckedQuote {
   return {
     amountIn,
     requestId: requestId as string,
+    depositId: o.orderId.toLowerCase(),
     depository: dep.to.toLowerCase() as `0x${string}`,
     deposit: {
       to: dep.to.toLowerCase() as `0x${string}`,

@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Payments are matched to orders on chain: an order counts as paid only with its own Relay deposit from its own buyer and the exact fee; every on-chain log is claimed once across all orders and batches; reported hashes are hints and the worker finds payments itself; refunds need a proven deposit; owners can attach a real payment to a stuck order.
+- Alerts reach the team even when Redis is down; a one-minute watcher checks the API, worker, database, Redis and the sanctions list; the sanctions list refreshes itself; the close switch covers every order route; each passkey gets its own user handle; sign-in messages state their purpose.
 - CI runs every check it names: ABI export checked against the contracts, admin-only functions and invariants listed in SECURITY.md checked against the code, a deploy record written by the deploy script and verified; stored secrets pin the AES-GCM tag length.
 - Bulk card orders from CSV: up to 200 rows checked against the organization's rules, approved, paid in one wallet batch that is decoded line by line before signing, tracked live, with a downloadable report.
 - Contracts hardened after the first review: an order names its payer and only that wallet can use its ids; hourly receipt roots are written in order with an owner correction that keeps history; the deploy script accepts only real multi-signer Safes and the pinned Relay contract; a verify script checks a live deployment.

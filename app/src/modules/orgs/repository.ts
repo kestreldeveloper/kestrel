@@ -46,6 +46,7 @@ function credentialValues(orgId: string, memberId: string, c: NewCredential) {
     pubY: c.cred.pubY.toLowerCase(),
     rpId: c.cred.rpId,
     counter: c.cred.counter ?? 0,
+    userHandle: c.cred.userHandle ?? null,
   };
 }
 

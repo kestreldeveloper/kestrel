@@ -34,6 +34,9 @@ export type RefundPlan = {
   feeMicros: string;
   relayRequestId: string;
   txHash: string | null;
+  /** The on-chain proof the refund rests on: the claimed deposit (and fee) transactions. */
+  depositTx: string;
+  feeTx: string | null;
   safe: `0x${string}` | null;
   safeTx: SafeTx;
   /** EIP-712 SafeTx hash, only when the Safe and its nonce are known (to compare with what the Safe tool shows). */
@@ -58,15 +61,52 @@ const SAFE_TX_TYPES = {
 export const formatUsdg = (micros: bigint) =>
   `${micros / 1_000_000n}.${(micros % 1_000_000n).toString().padStart(6, '0')}`;
 
+/**
+ * What a refund must rest on (security review r1b-money-03), read by owner.ts refundEvidence: the deposit (and fee) logs
+ * this order claimed on chain, the Provider's invoice state, and whether a refund is already on the ledger.
+ */
+export type RefundEvidence = {
+  depositTx: string | null;
+  feeTx: string | null;
+  /** null when the Provider could not be read. */
+  invoiceState: string | null;
+  refunded: boolean;
+};
+
+export class RefundRefused extends Error {
+  constructor(public readonly why: string) {
+    super(`No refund: ${why}`);
+    this.name = 'RefundRefused';
+  }
+}
+
+/** Throws RefundRefused unless the evidence allows a refund; returns the largest amount it proves (USD micros). */
+export function provenRefund(
+  order: OrderRow,
+  ev: RefundEvidence | undefined,
+): { deposit: bigint; max: bigint } {
+  if (!ev?.depositTx)
+    throw new RefundRefused('no deposit of this order is proven on chain (nothing to give back)');
+  if (ev.refunded) throw new RefundRefused('a refund is already on the ledger');
+  if (ev.invoiceState === null)
+    throw new RefundRefused('the Provider invoice could not be read; it may already be paid');
+  if (ev.invoiceState === 'paid')
+    throw new RefundRefused('the Provider invoice is paid: deliver the card (markDelivered), do not refund');
+  const deposit = order.totalMicros - order.kestrelFeeMicros;
+  return { deposit, max: ev.feeTx ? order.totalMicros : deposit };
+}
+
 export function refundPlan(
   order: OrderRow,
   opts: { usdg: string; chainId: number; safe: string | null; nonce: bigint | null; feeToo?: boolean },
+  evidence?: RefundEvidence,
 ): RefundPlan {
+  const proven = provenRefund(order, evidence);
   const buyer = getAddress(order.payerAddress);
   // Refunds are USDG on Robinhood Chain only (spec section 11): an ETH order is refunded its USD value at the price it
-  // was built with (total_micros), never in ETH.
-  const deposit = order.totalMicros - order.kestrelFeeMicros;
-  const amount = opts.feeToo === false ? deposit : order.totalMicros;
+  // was built with (total_micros), never in ETH. Never more than the chain proves: the fee only with a claimed fee.
+  const deposit = proven.deposit;
+  const amount = opts.feeToo === false ? deposit : proven.max;
   const data = encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [buyer, amount] });
   const safeTx: SafeTx = {
     to: getAddress(opts.usdg),
@@ -116,6 +156,8 @@ export function refundPlan(
     feeMicros: order.kestrelFeeMicros.toString(),
     relayRequestId: order.relayRequestId,
     txHash: order.txHash,
+    depositTx: (evidence as RefundEvidence).depositTx as string,
+    feeTx: (evidence as RefundEvidence).feeTx,
     safe,
     safeTx,
     safeTxHash,

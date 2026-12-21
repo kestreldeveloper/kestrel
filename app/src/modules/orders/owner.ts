@@ -1,10 +1,22 @@
 import { eq } from 'drizzle-orm';
+import type { Hex } from 'viem';
 import { getDb } from '../../db/client';
-import { cards } from '../../db/schema';
+import { builtOps, cards } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import { ProviderError } from '../provider';
-import { orderDeps } from './advance';
-import { getOrder, type OrderRow, recordOwnerDelivered } from './repository';
+import { depositIdOf, orderDeps, orderSettings } from './advance';
+import { matchPayment, type PaymentExpect, type Sent } from './attribution';
+import { readLoose } from './landed';
+import { claimsForOrder, claimsOnTxs, heldByOther, insertClaims } from './payments';
+import type { RefundEvidence } from './refund';
+import {
+  getOpenBuiltOp,
+  getOrder,
+  ledgerRefs,
+  type OrderRow,
+  recordOwnerDelivered,
+  transition,
+} from './repository';
 
 // Owner exit "Provider delivered late" (review -> paid | fulfilled). Reads the Provider first and moves the order only
 // on its answers: the invoice must be paid; a card the Provider shows delivered (or activated) closes the order as
@@ -59,4 +71,137 @@ export async function markDelivered(
     last4,
   });
   return { order: row, invoiceState, cardStatus };
+}
+
+/**
+ * The proof a refund or an owner exit rests on (security review r1b-money-03): the deposit and fee logs this order
+ * claimed on chain, the Provider invoice state (null when unreadable) and whether a refund is already recorded.
+ */
+export async function refundEvidence(orderId: string): Promise<RefundEvidence> {
+  const order = await getOrder(orderId);
+  if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+  const claims = await claimsForOrder(orderId);
+  const deposit = claims.find((c) => c.kind === 'deposit');
+  let fee = claims.find((c) => c.kind === 'fee');
+  if (!fee && order.batchId && deposit) {
+    const { claimsForBatch } = await import('./payments');
+    fee = (await claimsForBatch(order.batchId)).find((c) => c.kind === 'fee');
+  }
+  let invoiceState: string | null = null;
+  try {
+    invoiceState = await orderDeps.provider().invoiceState(order.providerInvoiceId);
+  } catch {
+    invoiceState = null;
+  }
+  const refs = await ledgerRefs(orderId);
+  return {
+    depositTx: deposit?.txHash ?? null,
+    feeTx: fee?.txHash ?? null,
+    invoiceState,
+    refunded: refs.has('refund') || refs.has('relay-refund'),
+  };
+}
+
+/**
+ * Owner exit "attach payment": the buyer really paid but the order never saw it (a hash nobody reported in time, an
+ * order sent to review before the search found it). Reads the given transactions, runs the SAME matcher the worker
+ * runs, claims the logs and moves the order to landed (from review or built); the worker then bridges and issues as
+ * usual. Refused unless the transactions carry this order's own deposit and fee, unclaimed by any other order.
+ */
+export async function attachPayment(
+  orderId: string,
+  a: { txHashes: string[]; reason: string },
+): Promise<OrderRow> {
+  if (!a.reason.trim()) throw new AppError('VALIDATION', 'Give a reason.');
+  const hashes = [...new Set(a.txHashes.map((h) => h.toLowerCase()))];
+  if (!hashes.length || hashes.length > 4 || hashes.some((h) => !/^0x[0-9a-f]{64}$/.test(h)))
+    throw new AppError('VALIDATION', 'Give the payment transaction hash (or the deposit and fee hashes).');
+  const order = await getOrder(orderId);
+  if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+  if (order.batchId) throw new AppError('CONFLICT', 'Attach a bulk payment on its batch, not on one row.');
+  if (order.status !== 'review' && order.status !== 'built')
+    throw new AppError(
+      'CONFLICT',
+      `Order is ${order.status}: only a built or review order can get a payment attached.`,
+    );
+  if ((await claimsForOrder(orderId)).some((c) => c.kind === 'deposit'))
+    throw new AppError('CONFLICT', 'This order already has a landed payment on record.');
+  const refs = await ledgerRefs(orderId);
+  if (refs.size) throw new AppError('CONFLICT', 'This order already has ledger postings. Nothing changed.');
+  const { getDb } = await import('../../db/client');
+  const [op] = await getDb().select().from(builtOps).where(eq(builtOps.orderId, orderId));
+  const open = (await getOpenBuiltOp(orderId)) ?? op;
+  if (!open) throw new AppError('CONFLICT', 'No payment was built for this order.');
+  const depositId = depositIdOf(open);
+  if (!depositId) throw new AppError('CONFLICT', 'The stored payment has no readable deposit id.');
+  const reader = orderDeps.receipts();
+  const sent: Sent[] = [];
+  for (const h of hashes) {
+    const s = await readLoose(reader, h as Hex);
+    if (!s)
+      throw new AppError(
+        'CONFLICT',
+        `Transaction ${h} is not on chain (or the RPC cannot see it). Nothing changed.`,
+      );
+    sent.push({ hash: h as Hex, tx: s.tx, receipt: s.receipt });
+  }
+  const x: PaymentExpect = {
+    chainId: orderSettings.chainId(),
+    payer: order.payerAddress,
+    asset: order.payWith,
+    usdg: orderSettings.usdg(),
+    rows: [{ orderId, depositId, depository: open.depository, amount: open.amountIn }],
+    fee: { amount: open.feeAmount, to: open.feeRecipient },
+    allowedDepositories: orderSettings.allowedDepositories(),
+  };
+  const held = await claimsOnTxs(x.chainId, hashes);
+  const m = matchPayment(sent, x, (tx, i) => heldByOther(held.get(`${tx.toLowerCase()}:${i}`), { orderId }));
+  if (!m.ok)
+    throw new AppError(
+      'CONFLICT',
+      `These transactions do not pay this order (${m.reason}). Nothing changed.`,
+    );
+  const depositTx = m.claims.find((c) => c.kind === 'deposit')?.txHash as string;
+  const feeTx = m.claims.find((c) => c.kind === 'fee')?.txHash ?? null;
+  const { postLedger } = await import('./repository');
+  return transition(orderId, order.status, 'landed', {
+    actor: 'owner',
+    reason: a.reason,
+    patch: { txHash: depositTx },
+    proof: { attachedPayment: true },
+    detail: { exit: 'attach_payment', txHashes: m.txHashes, block: m.block.toString(), source: 'owner' },
+    also: async (tx) => {
+      await insertClaims(tx, m.claims, { chainId: x.chainId, asset: order.payWith, source: 'owner' });
+      await tx
+        .update(builtOps)
+        .set({
+          txHash: depositTx,
+          feeTxHash: feeTx === depositTx ? null : feeTx,
+          txState: 'landed',
+          payPath: m.path,
+        })
+        .where(eq(builtOps.id, open.id));
+      await postLedger(tx, {
+        ref: `deposit:${orderId}`,
+        orderId,
+        orgId: order.orgId,
+        debitAccount: 'relay_in_flight',
+        creditAccount: 'buyer',
+        usdMicros: order.totalMicros - order.kestrelFeeMicros,
+        assetAmt: order.amountIn,
+        asset: order.payWith,
+      });
+      if (open.feeAmount > 0n)
+        await postLedger(tx, {
+          ref: `fee:${orderId}`,
+          orderId,
+          orgId: order.orgId,
+          debitAccount: 'fee_safe',
+          creditAccount: 'buyer',
+          usdMicros: order.kestrelFeeMicros,
+          assetAmt: open.feeAmount,
+          asset: order.payWith,
+        });
+    },
+  });
 }

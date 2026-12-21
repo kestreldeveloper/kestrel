@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { and, asc, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, lt, sql } from 'drizzle-orm';
 import { decodeFunctionData, encodeFunctionData, erc20Abi, type Hex } from 'viem';
 import { config } from '../../config';
 import { getDb } from '../../db/client';
@@ -19,6 +19,7 @@ import { assertQuoteIsSafe, depositoryAbi, QuoteRefused } from '../checkout/guar
 import { batchHash, checkoutSettings, kestrelFee } from '../checkout/service';
 import { cardCountryAllowed } from '../fraud/geofence';
 import { isSanctioned } from '../fraud/sanctions';
+import { addHints, hintBudget, liveHints } from '../orders/payments';
 import { insertBatchOrder } from '../orders/repository';
 import { batchSubjectHash, createApprovalRequest, liveStatus } from '../orgs/approvals';
 import { BUYER_ROLES } from '../orgs/gate';
@@ -716,71 +717,45 @@ const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
  * batch sent call by call may send two (deposit, then fee). The same hash again is a no-op; another one is refused
  * unless the first reverted or failed the landed check. Every row's landed check is queued by the caller.
  */
+/**
+ * Records the transaction hash(es) a client reports for a batch payment. They are hints only (security review
+ * r1b-money-02): stored, bounded and rate limited, never exclusive; the worker reads them first and then searches the
+ * chain for every row's deposit id itself, so a wrong or junk hash cannot hold or change the batch's outcome.
+ */
 export async function submitBatchPayment(
   orgId: string,
   batchId: string,
   txHashes: string[],
-): Promise<{ batchId: string; txHashes: string[]; duplicate: boolean; orderIds: string[] }> {
+): Promise<{ batchId: string; txHashes: string[]; duplicate: boolean; stored: boolean; orderIds: string[] }> {
   const hashes = txHashes.map((h) => {
     if (!TX_HASH.test(h)) throw new AppError('VALIDATION', 'Bad transaction hash.');
     return h.toLowerCase();
   });
   if (hashes.length === 0 || hashes.length > 2 || new Set(hashes).size !== hashes.length)
     throw new AppError('VALIDATION', 'Send the one transaction hash that paid the batch.');
-  try {
-    return await getDb().transaction(async (tx) => {
-      const [b] = await tx
-        .select()
-        .from(batches)
-        .where(and(eq(batches.id, batchId), eq(batches.orgId, orgId)))
-        .for('update');
-      if (!b || !BATCH_ID.test(batchId)) throw new AppError('NOT_FOUND', 'Batch not found.');
-      if (!b.payHash)
-        throw new AppError('CONFLICT', 'This batch has no payment yet. Build the payment first.');
-      if (hashes.length === 2 && b.rows !== 1)
-        throw new AppError(
-          'VALIDATION',
-          'A batch of several cards is paid by one transaction. Send its hash.',
-        );
-      const ids = (await tx.select({ id: orders.id }).from(orders).where(eq(orders.batchId, b.id))).map(
-        (o) => o.id,
-      );
-      const stored = [b.payTxHash, b.payFeeTxHash].filter((h): h is string => !!h);
-      if (stored.length === hashes.length && hashes.every((h) => stored.includes(h)))
-        return { batchId: b.id, txHashes: stored, duplicate: true, orderIds: ids };
-      const ops = await tx
-        .select()
-        .from(builtOps)
-        .where(and(inArray(builtOps.orderId, ids), eq(builtOps.open, true)));
-      if (b.payTxHash && ops.some((o) => o.txState !== 'reverted' && o.txState !== 'refused'))
-        throw new AppError('CONFLICT', 'We are checking this payment. Do not pay again.');
-      const built = await tx
-        .select({ id: orders.id })
-        .from(orders)
-        .where(and(eq(orders.batchId, b.id), eq(orders.status, 'built')));
-      if (built.length === 0) throw new AppError('CONFLICT', 'This batch is not waiting for a payment.');
-      const [first, second] = hashes as [string, string | undefined];
-      await tx
-        .update(batches)
-        .set({
-          payTxHash: first,
-          payFeeTxHash: second ?? null,
-          paySubmittedAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(eq(batches.id, b.id));
-      await tx
-        .update(builtOps)
-        .set({ txState: 'submitted', txReason: null, submittedAt: new Date() })
-        .where(and(inArray(builtOps.orderId, ids), eq(builtOps.open, true)));
-      return { batchId: b.id, txHashes: hashes, duplicate: false, orderIds: ids };
-    });
-  } catch (e) {
-    const err = e as { code?: string; cause?: { code?: string } };
-    if (err?.code === '23505' || err?.cause?.code === '23505')
-      throw new AppError('CONFLICT', 'This transaction belongs to another payment.');
-    throw e;
-  }
+  const [b] = await getDb()
+    .select()
+    .from(batches)
+    .where(and(eq(batches.id, batchId), eq(batches.orgId, orgId)));
+  if (!b || !BATCH_ID.test(batchId)) throw new AppError('NOT_FOUND', 'Batch not found.');
+  if (!b.payHash) throw new AppError('CONFLICT', 'This batch has no payment yet. Build the payment first.');
+  const ids = (await getDb().select({ id: orders.id }).from(orders).where(eq(orders.batchId, b.id))).map(
+    (o) => o.id,
+  );
+  const before = new Set((await liveHints({ batchId: b.id })).map((h) => h.txHash));
+  const duplicate = hashes.every((h) => before.has(h));
+  const waiting = await getDb()
+    .select({ id: orders.id })
+    .from(orders)
+    .where(and(eq(orders.batchId, b.id), eq(orders.status, 'built')));
+  if (duplicate || waiting.length === 0 || !(await hintBudget(`batch:${b.id}`)))
+    return { batchId: b.id, txHashes: hashes, duplicate, stored: false, orderIds: ids };
+  await addHints({ batchId: b.id }, hashes);
+  await getDb()
+    .update(batches)
+    .set({ paySubmittedAt: b.paySubmittedAt ?? new Date(), updatedAt: new Date() })
+    .where(eq(batches.id, b.id));
+  return { batchId: b.id, txHashes: hashes, duplicate: false, stored: true, orderIds: ids };
 }
 
 export async function listBatches(orgId: string, opts: { limit: number; before: Date | null }) {

@@ -250,8 +250,12 @@ export function batchRoutes(app: Hono<Env>): void {
       c.req.param('batchId'),
       b.feeTxHash ? [b.txHash, b.feeTxHash] : [b.txHash],
     );
-    for (const id of out.orderIds) await enqueueAdvance(id).catch(() => undefined);
-    return c.json({ batchId: out.batchId, txHashes: out.txHashes, duplicate: out.duplicate });
+    if (out.stored) for (const id of out.orderIds) await enqueueAdvance(id).catch(() => undefined);
+    // a hint (security review r1b-money-02): accepted, never exclusive; the worker finds the payment itself
+    return c.json(
+      { batchId: out.batchId, txHashes: out.txHashes, duplicate: out.duplicate, stored: out.stored },
+      202,
+    );
   });
 
   app.route('/', r);

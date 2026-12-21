@@ -1,0 +1,1 @@
+ALTER TABLE "member_credentials" ADD COLUMN "user_handle" text;

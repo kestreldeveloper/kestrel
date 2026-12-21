@@ -554,13 +554,23 @@ function batchPaths() {
     },
     '/v1/orgs/{id}/batches/{batchId}/submitted': {
       post: {
-        summary: 'Report the transaction that paid the batch; every row is then checked on chain',
+        summary:
+          'Report the transaction that paid the batch (a hint): every row is found and checked on chain by its own ' +
+          'deposit id, whether or not the hint is right. Any well-formed hint is accepted and never blocks another.',
         parameters: [orgId, batchId],
         requestBody: body(['txHash'], {
           txHash: hex32,
           feeTxHash: { ...hex32, description: 'Only for a 1-row batch sent call by call' },
         }),
-        responses: { '200': ok('Recorded'), '400': error, '404': error, '409': error, ...orgAuth },
+        responses: {
+          '202': ok(
+            'Accepted as a hint (`stored` false: not waiting for a payment, or over the per-minute budget)',
+          ),
+          '400': error,
+          '404': error,
+          '409': error,
+          ...orgAuth,
+        },
       },
     },
   };
@@ -823,7 +833,9 @@ export function openApiDocument() {
       '/v1/checkout/{id}/submitted': {
         post: {
           summary:
-            'Report the payment transaction(s): one hash for USDG, two for ETH. The server checks them on chain.',
+            'Report the payment transaction(s) as hints: one hash for a batch, or the deposit and fee hashes. The ' +
+            "server finds the order's own payment on chain by its deposit id; a hint only says where to look first. " +
+            'Any well-formed hint is accepted (202), never blocks a later one, and cannot change the outcome.',
           parameters: [{ name: 'id', in: 'path', required: true, schema: str }],
           requestBody: {
             required: true,
@@ -841,9 +853,12 @@ export function openApiDocument() {
             },
           },
           responses: {
-            '202': { description: 'Recorded; the landed check is queued' },
+            '202': {
+              description:
+                'Accepted; `stored` is false when nothing was kept (the order is not waiting, or over the budget)',
+            },
             '404': { description: 'No such order' },
-            '409': { description: 'Not waiting for a payment, or the hash belongs to another order' },
+            '409': { description: 'The order is one row of a bulk batch (report on the batch)' },
           },
         },
       },

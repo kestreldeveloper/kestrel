@@ -21,15 +21,15 @@ export { getTopupStatus, pollTopups } from './topups';
 export { closeOrdersQueue, enqueueAdvance, startOrderWorker } from './worker';
 
 /**
- * What POST /v1/checkout/:id/submitted calls: records the buyer's tx hash(es) (one for USDG, two for ETH) and queues
- * the landed check.
+ * What POST /v1/checkout/:id/submitted calls: stores the reported tx hash(es) as hints (security review r1b-money-02)
+ * and queues a look. Any well-formed post is accepted; it never blocks a later one and never decides the outcome.
  */
 export async function onSubmitted(
   orderId: string,
   txHashes: string | string[],
   opts: { userOpHash?: string } = {},
-): Promise<{ orderId: string; txHashes: string[]; duplicate: boolean }> {
+): Promise<{ orderId: string; txHashes: string[]; duplicate: boolean; stored: boolean }> {
   const result = await submitTx(orderId, txHashes, opts);
-  await enqueueAdvance(orderId);
+  if (result.stored) await enqueueAdvance(orderId);
   return result;
 }

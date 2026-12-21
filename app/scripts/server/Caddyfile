@@ -9,12 +9,14 @@ __API_HOST__ {
 	# The API trusts X-Forwarded-For only from this proxy (TRUST_PROXY=true). With no trusted_proxies Caddy REPLACES a
 	# client-sent X-Forwarded-For with the address it saw, so never touch that header here. DNS only, no CDN in front:
 	# a CDN client-address header is the client's own, so drop them.
-	# Wind-down switch (docs: runbook shutdown): while /etc/kestrel/ORDERS_CLOSED exists, NEW quotes are refused here
-	# (checked per request, no reload). Everything else stays open: order status, the submitted-payment call, the
-	# Provider webhook, so open orders still settle.
+	# Wind-down switch (docs: runbook shutdown): while /etc/kestrel/ORDERS_CLOSED exists, every route that creates an
+	# order, a quote, a batch or a payment is refused here (checked per request, no reload). This is the second layer:
+	# the app refuses the same routes itself (src/lib/windDown.ts, ORDER_CREATING_ROUTES; a test keeps both lists in
+	# step). Everything else stays open: order status, the submitted-payment calls, the Provider webhook, so open
+	# orders still settle.
 	@orders_closed {
 		method POST
-		path /v1/checkout/quote /v1/topup/quote
+		path /v1/checkout/quote /v1/topup/quote /v1/orgs/*/checkout/quote /v1/orgs/*/approvals /v1/orgs/*/batches /v1/orgs/*/batches/*/approval /v1/orgs/*/batches/*/pay
 		file {
 			root /etc/kestrel
 			try_files /ORDERS_CLOSED

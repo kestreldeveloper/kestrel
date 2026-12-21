@@ -19,6 +19,10 @@ export const checkoutPayAbi = parseAbi([
 
 /** Robinhood Chain mainnet: a permit for any other chain is refused. */
 export const PERMIT_CHAIN_ID = 4663;
+/** USDG's EIP-712 domain on 4663 (name() and DOMAIN_SEPARATOR() checked on chain): any other name or version is a
+ * permit for some other token and is refused. */
+export const PERMIT_DOMAIN_NAME = 'Global Dollar';
+export const PERMIT_DOMAIN_VERSION = '1';
 /** EIP-2612 Permit, exactly as USDG (and OpenZeppelin) define it. */
 export const PERMIT_TYPES = {
   Permit: [
@@ -74,6 +78,8 @@ export type Allowed = {
   feeSafe: string;
   /** KestrelCheckout (wallet path, todo 04); empty until deployed. Contract mode refuses without it. */
   checkout?: string;
+  /** The Relay deposit id the order was quoted with; when given, every deposit call must carry exactly it. */
+  depositId?: string;
 };
 export type DecodedBatch = {
   /** `permit`: the signature (contract mode) that lets the checkout take this much, once. */
@@ -185,6 +191,8 @@ function decodeContract(
         sameFields(p.types.EIP712Domain, EIP712_DOMAIN_TYPE)));
   if (!typesOk) refuse('the signature asked for is not a USDG permit');
   if (p.domain.chainId !== PERMIT_CHAIN_ID) refuse('permit for another chain');
+  if (p.domain.name !== PERMIT_DOMAIN_NAME || p.domain.version !== PERMIT_DOMAIN_VERSION)
+    refuse('permit domain is not USDG');
   if (!eq(p.domain.verifyingContract, allowed.usdg)) refuse('permit for another token');
   const m = p.message;
   if (!eq(m.owner, allowed.buyer)) refuse('permit owner is not the buyer');
@@ -223,7 +231,11 @@ export function decodeCheckoutBatch(
   if (calls.length === 0 || calls.length > 4) refuse('unexpected number of calls');
   const isDepository = (a: string) => allowed.depositories.some((x) => eq(x, a));
   const lines: DecodedBatch['lines'] = [];
-  let approved = 0n;
+  const approvedTo = new Map<string, bigint>();
+  const depositedTo = new Map<string, bigint>();
+  const add = (m: Map<string, bigint>, k: string, v: bigint) =>
+    m.set(k.toLowerCase(), (m.get(k.toLowerCase()) ?? 0n) + v);
+  const idOk = (id: string) => !allowed.depositId || eq(id, allowed.depositId);
   let deposited = 0n;
   let fee = 0n;
   for (const call of calls) {
@@ -242,8 +254,9 @@ export function decodeCheckoutBatch(
         return refuse('unknown depository call');
       }
       if (d.functionName !== 'depositNative') refuse('not an ETH deposit');
-      const [depositor] = d.args as readonly [string, string];
+      const [depositor, nativeId] = d.args as readonly [string, string];
       if (!eq(depositor, allowed.buyer)) refuse('deposit for someone else');
+      if (!idOk(nativeId)) refuse('deposit is not for this order');
       if (call.value === 0n) refuse('ETH deposit without ETH');
       deposited += call.value;
       lines.push({ kind: 'deposit', amount: call.value });
@@ -261,7 +274,7 @@ export function decodeCheckoutBatch(
         const [spender, amount] = d.args as readonly [string, bigint];
         if (!isDepository(spender) && !(allowed.checkout && eq(allowed.checkout, spender)))
           refuse('approval for an unknown spender');
-        approved += amount;
+        add(approvedTo, spender, amount);
         lines.push({ kind: 'approve', amount });
       } else if (d.functionName === 'transfer') {
         const [to, amount] = d.args as readonly [string, bigint];
@@ -278,15 +291,19 @@ export function decodeCheckoutBatch(
         return refuse('unknown depository call');
       }
       if (d.functionName !== 'depositErc20') return refuse('not a USDG deposit');
-      const [depositor, token, amount] = d.args as readonly [string, string, bigint, string];
+      const [depositor, token, amount, id] = d.args as readonly [string, string, bigint, string];
       if (!eq(depositor, allowed.buyer)) refuse('deposit for someone else');
       if (!eq(token, allowed.usdg)) refuse('deposit of another token');
+      if (!idOk(id)) refuse('deposit is not for this order');
       deposited += amount;
+      add(depositedTo, call.to, amount);
       lines.push({ kind: 'deposit', amount });
     } else refuse('call to an unknown contract');
   }
   if (deposited === 0n) refuse('no deposit');
-  if (approved > deposited) refuse('approval above the deposit');
+  // per spender (r1b-money-06): an approval may only cover deposits into that same depository
+  for (const [k, amount] of approvedTo)
+    if (amount > (depositedTo.get(k) ?? 0n)) refuse('approval above the deposit');
   const totalOut = deposited + fee;
   if (totalOut > shownTotal) refuse('more than the total shown');
   return { lines, totalOut };

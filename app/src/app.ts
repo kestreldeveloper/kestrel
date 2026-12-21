@@ -3,10 +3,13 @@ import { cors } from 'hono/cors';
 import { config } from './config';
 import { type Env, jsonError, notFound, requestId } from './lib/http';
 import { idempotency } from './lib/idempotency';
+import { getFastRedis } from './lib/redis';
+import { ordersClosed, windDown } from './lib/windDown';
 import { apiDocs } from './modules/api/openapi';
 import { authRoutes } from './modules/auth/routes';
 import { batchRoutes } from './modules/batches/routes';
 import { checkoutRoutes } from './modules/checkout/routes';
+import { sanctionsAgeHours } from './modules/fraud/sanctions';
 import { apiKeyAuthorizer } from './modules/orgs/apikeys';
 import { orgRoutes } from './modules/orgs/routes';
 import { providerWebhooks } from './modules/provider/webhooks';
@@ -16,12 +19,33 @@ import { webhookRoutes } from './modules/webhooks/routes';
 /** Browser origins the site may call /v1 from (injectable for tests). */
 export const corsSettings = { origins: (): readonly string[] => config.WEB_ORIGINS };
 
+/** /health reads the sanctions list age with a short bound, so a Redis outage never stalls the health check. */
+export const healthSettings = {
+  sanctionsAgeHours: async (): Promise<number | null> => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const age = await Promise.race([
+        sanctionsAgeHours(Date.now(), getFastRedis()),
+        new Promise<null>((resolve) => {
+          t = setTimeout(() => resolve(null), 300);
+        }),
+      ]);
+      return age === null ? null : Math.round(age * 10) / 10;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(t);
+    }
+  },
+};
+
 /** The HTTP app. Modules mount their routes here as they land (plans/00 todos 2 to 9). */
 export function createApp() {
   const app = new Hono<Env>();
   app.use('*', requestId);
   app.onError(jsonError);
   app.notFound(notFound);
+  app.use('*', windDown()); // r1b-ops-03: the wind-down switch, before every route
   // The site calls /v1 from its own origin; webhooks and health are not for browsers. No credentials are ever sent.
   const siteCors = cors({
     origin: (o) => (corsSettings.origins().includes(o) ? o : null),
@@ -33,7 +57,19 @@ export function createApp() {
     if (c.req.path.startsWith('/v1/webhooks/')) await next();
     else return siteCors(c, next);
   });
-  app.get('/health', (c) => c.json({ ok: true, chainId: config.CHAIN_ID, version: config.APP_VERSION }));
+  // ok means this process answers; the rest is read by kestrel-watch and the run sheet (never secrets)
+  app.get('/health', async (c) =>
+    c.json({
+      ok: true,
+      chainId: config.CHAIN_ID,
+      version: config.APP_VERSION,
+      nodeEnv: config.NODE_ENV,
+      providerMode: config.PROVIDER_MODE,
+      providerLiveWrites: config.PROVIDER_LIVE_WRITES,
+      ordersClosed: ordersClosed(),
+      sanctionsAgeHours: await healthSettings.sanctionsAgeHours(),
+    }),
+  );
   // a retried POST replays the first answer instead of running twice
   for (const path of ['/v1/checkout/quote', '/v1/topup/quote', '/v1/checkout/:id/submitted'])
     app.use(path, idempotency());

@@ -18,14 +18,22 @@
  *
  * Check whether Relay refunded the deposit (Relay status refund + the exact USDG transfer back from a Relay address):
  *   bun scripts/refund-review.ts --match-relay <id>
+ *
+ * The buyer really paid but the order never saw it (owner only; the same on-chain matcher the worker runs):
+ *   bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <fee hash>] --reason "<text>"
+ *     the transactions must carry this order's own Relay deposit (its deposit id, from the buyer, exact amount) and
+ *     its exact fee, unclaimed by any other order; the order then moves to landed and gets its card as usual.
+ *
+ * A refund is offered only for an order whose deposit is claimed on chain and whose Provider invoice is not paid
+ * (security review r1b-money-03), and never for more than the chain proves (the fee only with a claimed fee).
  */
 import { parseAbi } from 'viem';
 import { config } from '../src/config';
 import { closeDb } from '../src/db/client';
 import { closeRedis } from '../src/lib/redis';
 import { publicClient } from '../src/lib/viem';
-import { markDelivered } from '../src/modules/orders/owner';
-import { formatUsdg, refundPlan } from '../src/modules/orders/refund';
+import { attachPayment, markDelivered, refundEvidence } from '../src/modules/orders/owner';
+import { formatUsdg, type RefundPlan, RefundRefused, refundPlan } from '../src/modules/orders/refund';
 import { settleRelayRefund } from '../src/modules/orders/relay-refund';
 import { getOrder, listByStatus, recordOwnerRefund } from '../src/modules/orders/repository';
 
@@ -83,6 +91,23 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  const attachId = arg('--attach-payment');
+  if (attachId) {
+    const txs = process.argv.flatMap((a, i) =>
+      a === '--tx' && process.argv[i + 1] ? [process.argv[i + 1] as string] : [],
+    );
+    const reason = arg('--reason');
+    if (!txs.length || !reason) {
+      process.stderr.write(
+        '--attach-payment needs --tx <hash> (and --tx <fee hash> if sent apart) --reason "<text>"\n',
+      );
+      return 2;
+    }
+    const row = await attachPayment(attachId, { txHashes: txs, reason });
+    process.stdout.write(`attached: ${attachId} is ${row.status}; the worker bridges and issues as usual\n`);
+    return 0;
+  }
+
   const relayId = arg('--match-relay');
   if (relayId) {
     const r = await settleRelayRefund(relayId);
@@ -103,22 +128,39 @@ async function main(): Promise<number> {
   }
   const safe = config.FEE_SAFE_ADDRESS || null;
   const nonce = safe ? await safeNonce(safe) : null;
-  const plans = reviewRows.map((r, i) =>
-    refundPlan(r, {
-      usdg: config.USDG_ADDRESS,
-      chainId: config.CHAIN_ID,
-      safe,
-      // each later refund in the same run takes the next Safe nonce
-      nonce: nonce === null ? null : nonce + BigInt(i),
-      feeToo: !flag('--deposit-only'),
-    }),
-  );
+  const plans: RefundPlan[] = [];
+  const refused: { orderId: string; supportId: string | null; why: string }[] = [];
+  for (const r of reviewRows) {
+    try {
+      plans.push(
+        refundPlan(
+          r,
+          {
+            usdg: config.USDG_ADDRESS,
+            chainId: config.CHAIN_ID,
+            safe,
+            // each later refund in the same run takes the next Safe nonce
+            nonce: nonce === null ? null : nonce + BigInt(plans.length),
+            feeToo: !flag('--deposit-only'),
+          },
+          await refundEvidence(r.id),
+        ),
+      );
+    } catch (e) {
+      if (!(e instanceof RefundRefused)) throw e;
+      refused.push({ orderId: r.id, supportId: r.supportId, why: e.why });
+    }
+  }
   if (flag('--json')) {
-    process.stdout.write(`${JSON.stringify(plans, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ plans, refused }, null, 2)}\n`);
     return 0;
   }
+  for (const x of refused)
+    process.stdout.write(
+      `order        ${x.orderId}  (support ${x.supportId ?? '-'})\nno refund    ${x.why}\n\n`,
+    );
   if (plans.length === 0) {
-    process.stdout.write('No orders in review.\n');
+    process.stdout.write(refused.length ? 'No refund to offer.\n' : 'No orders in review.\n');
     return 0;
   }
   process.stdout.write(
@@ -133,7 +175,7 @@ async function main(): Promise<number> {
         `refund       ${p.amountUsdg} USDG (${p.amountMicros} micros) to ${p.buyer} on chain ${p.chainId}`,
         `             deposit ${p.depositMicros} + Kestrel fee ${p.feeMicros} micros (paid with ${p.paidWith}, amount in ${p.paidAmountIn})`,
         `relay req    ${p.relayRequestId}`,
-        `paid in tx   ${p.txHash ?? '-'}`,
+        `deposit tx   ${p.depositTx} (claimed on chain)${p.feeTx ? `; fee tx ${p.feeTx}` : '; no fee claimed'}`,
         `Safe         ${p.safe ?? '(FEE_SAFE_ADDRESS not set)'}`,
         '  unsigned SafeTx:',
         ...Object.entries(p.safeTx).map(([k, v]) => `    ${k.padEnd(15)}${v ?? '(read the Safe nonce)'}`),

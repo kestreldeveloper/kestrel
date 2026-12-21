@@ -95,11 +95,14 @@ describe('decodeCheckoutBatch (site copy)', () => {
     );
   });
 
-  it('allows an approval to KestrelCheckout only when it is configured', () => {
+  it('refuses an approval to KestrelCheckout in a plain batch: no deposit goes through it (r1b-money-06)', () => {
     const calls = good();
     calls[0] = approve(stranger, 50_040_000n);
-    expect(decodeCheckoutBatch(calls, { ...allowed, checkout: stranger }, 10n ** 12n).totalOut).toBe(
-      51_540_000n,
+    expect(refusal(() => decodeCheckoutBatch(calls, { ...allowed, checkout: stranger }, 10n ** 12n))).toBe(
+      'approval above the deposit',
+    );
+    expect(refusal(() => decodeCheckoutBatch(calls, allowed, 10n ** 12n))).toBe(
+      'approval for an unknown spender',
     );
   });
 

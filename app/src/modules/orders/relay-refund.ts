@@ -3,8 +3,8 @@ import { config } from '../../config';
 import { logger } from '../../lib/logger';
 import { relayDeps } from '../relay/client';
 import { orderDeps, orderSettings } from './advance';
+import { claimsForOrder } from './payments';
 import {
-  getOpenBuiltOp,
   getOrder,
   listByStatus,
   type OrderRow,
@@ -124,10 +124,10 @@ export async function matchRelayRefund(order: OrderRow): Promise<RelayRefundChec
   if (detail.refundFailReason) return no('refund_failed');
   if (detail.status !== 'refund') return no('not_refund');
   if (detail.originChainId !== null && detail.originChainId !== RELAY_CHAIN) return no('wrong_origin_chain');
-  const op = await getOpenBuiltOp(order.id);
-  const ours = [order.txHash, op?.txHash, op?.feeTxHash]
-    .filter((h): h is string => !!h)
-    .map((h) => h.toLowerCase());
+  // Linked by the order's CLAIMED deposit (r1b-money-01): a reported hash proves nothing, a claimed log does.
+  const ours = [
+    ...new Set((await claimsForOrder(order.id)).filter((c) => c.kind === 'deposit').map((c) => c.txHash)),
+  ];
   if (!ours.some((h) => detail.inTxHashes.includes(h))) return no('deposit_not_linked');
   const solvers = await relayRefundDeps.solvers(RELAY_CHAIN);
   if (!solvers) return no('senders_unreadable');

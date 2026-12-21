@@ -6,6 +6,7 @@
 #   KESTREL_ALLOW_REAL_DEPLOY=1 deploy.sh --sha <40-hex>   deploy that commit (it must be on origin/main)
 #   KESTREL_ALLOW_REAL_DEPLOY=1 deploy.sh --rollback       go back to the previous healthy release
 #   deploy.sh --check                                      health-check the running release, change nothing
+#   --rehearsal (with --sha or --rollback)                 required while /etc/kestrel/rehearsal.env exists on chain 4663
 #
 # A deploy:
 #   1. takes the deploy lock (one deploy at a time on this box);
@@ -38,7 +39,7 @@ set -euo pipefail
 umask 022
 
 EX_NOT_SWITCHED=75
-usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { printf 'deploy: %s\n' "$*" >&2; exit 1; }
 log() { printf '[deploy %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
@@ -177,10 +178,11 @@ restart_and_check() { # restart_and_check <sha>: api then worker, each checked b
 }
 
 # ---- arguments
-MODE=""; SHA_IN=""
+MODE=""; SHA_IN=""; REHEARSAL_OK=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) MODE=check; shift ;;
+    --rehearsal) REHEARSAL_OK=1; shift ;;
     --rollback) MODE=rollback; shift ;;
     --sha) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; MODE=deploy; SHA_IN="$2"; shift 2 ;;
     -h | --help) usage; exit 0 ;;
@@ -239,6 +241,11 @@ fi
 REHEARSAL=0; [[ -f "$ETC/rehearsal.env" ]] && REHEARSAL=1
 CHAIN="$(envval CHAIN_ID)"; CHAIN="${CHAIN:-4663}"
 [[ "$ALLOWED_CHAINS" == *" $CHAIN "* ]] || die "CHAIN_ID $CHAIN is not one of$ALLOWED_CHAINS"
+# r1b-ops-08: rehearsal.env (NODE_ENV=development: mock Provider allowed, country gate open) left on a mainnet box
+# would take real money for mock cards. On chain 4663 it is refused unless the operator says --rehearsal.
+if [[ "$REHEARSAL" == 1 && "$CHAIN" == 4663 && "$REHEARSAL_OK" != 1 ]]; then
+  die "$ETC/rehearsal.env exists on a mainnet (4663) box: remove it before the launch deploy, or pass --rehearsal for a rehearsal run"
+fi
 left="$(grep -hoE '^#OWNER [A-Z0-9_]+=' "$ETC/api.env" "$ETC/worker.env" | sed 's/^#OWNER //; s/=$//' | tr '\n' ' ' || true)"
 ph="$(grep -l '__DOMAIN__' "$ETC/api.env" "$ETC/worker.env" 2>/dev/null | tr '\n' ' ' || true)"
 if [[ -n "$left" || -n "$ph" ]]; then

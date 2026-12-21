@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
-import { and, eq, gt, isNull, lt, or } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, lt, or } from 'drizzle-orm';
 import { type Address, getAddress, type Hex, isAddress, verifyMessage } from 'viem';
 import { parseSiweMessage } from 'viem/siwe';
 import { config } from '../../config';
@@ -17,6 +18,7 @@ import {
   type RegistrationResponseJSON,
   registrationOptions,
   storeChallenge,
+  takeChallenge,
   verifyAssertion,
   verifyRegistration,
 } from '../accounts/webauthn';
@@ -38,7 +40,25 @@ export const authSettings = {
 
 export const SESSION_COOKIE = 'kestrel_session';
 export const CHALLENGE_TTL_S = 300;
-export const SIWE_STATEMENT = 'Sign in to Kestrel.';
+/**
+ * One statement per purpose, so a wallet signature made for one action cannot be spent on another (r1b-access-07).
+ * The nonce is issued for a purpose too, and each route checks the purpose it expects.
+ */
+export const SIWE_STATEMENTS = {
+  'sign-in': 'Sign in to Kestrel.',
+  'create-org': 'Create an organization on Kestrel.',
+  'accept-invite': 'Accept an invite to an organization on Kestrel.',
+} as const;
+export type SiwePurpose = keyof typeof SIWE_STATEMENTS;
+export const SIWE_PURPOSES = Object.keys(SIWE_STATEMENTS) as SiwePurpose[];
+export const SIWE_STATEMENT = SIWE_STATEMENTS['sign-in'];
+/** The purpose the current request expects (set per route by `withSiwePurpose`; sign-in when unset). */
+const siwePurpose = new AsyncLocalStorage<SiwePurpose>();
+export function withSiwePurpose<T>(purpose: SiwePurpose, fn: () => T): T {
+  return siwePurpose.run(purpose, fn);
+}
+/** A member may add another passkey only within this many minutes of signing in. */
+export const ADD_PASSKEY_WITHIN_MIN = 15;
 /** Sign-in endpoints: 10 a minute per IP /64. */
 export const AUTH_LIMIT = { points: 10, windowSec: 60 } as const;
 
@@ -53,19 +73,91 @@ function passkeyConfig(): { rpId: string; origins: string[] } {
 
 // ---------- passkeys ----------
 
-/** Options for navigator.credentials.create (a new passkey). The challenge is single use, 300 s. */
-export async function passkeyRegistrationOptions(label: string) {
+/**
+ * Options for navigator.credentials.create (a new passkey). The challenge is single use, 300 s. The label is only
+ * the name shown; the WebAuthn user handle is random per registration. `exclude` lists passkeys the person already
+ * has (the client's known ids plus, when signed in, every passkey of their memberships).
+ */
+export async function passkeyRegistrationOptions(label: string, exclude: string[] = []) {
   const { rpId } = passkeyConfig();
-  return registrationOptions({ userHandle: label.slice(0, 64) || 'Kestrel member', rpId, rpName: 'Kestrel' });
+  return registrationOptions({
+    userHandle: label.slice(0, 64) || 'Kestrel member',
+    rpId,
+    rpName: 'Kestrel',
+    excludeCredentialIds: exclude,
+  });
 }
 
 /** Checks a new passkey against a challenge we issued (consumed first, so a response is accepted once). */
 export async function verifyNewPasskey(resp: RegistrationResponseJSON): Promise<PasskeyCredential> {
   const { rpId, origins } = passkeyConfig();
   const challenge = challengeOf(resp);
-  if (!(await consumeChallenge('reg', challenge)))
+  const handle = await takeChallenge('reg', challenge);
+  if (handle === null)
     throw new AppError('VALIDATION', 'This passkey request expired or was already used. Start again.');
-  return verifyRegistration(resp, { challenge, origin: origins, rpId });
+  const cred = await verifyRegistration(resp, { challenge, origin: origins, rpId });
+  return handle === '1' ? cred : { ...cred, userHandle: handle };
+}
+
+/** Passkey credential ids already held by the principal's memberships (for excludeCredentials). */
+export async function knownPasskeyIds(p: Principal, db: DbOrTx = getDb()): Promise<string[]> {
+  const members = (await membershipsOf(p, db)).map((m) => m.memberId);
+  if (members.length === 0) return p.kind === 'passkey' ? [p.id] : [];
+  const rows = await db
+    .select({ id: memberCredentials.credentialId })
+    .from(memberCredentials)
+    .where(and(eq(memberCredentials.kind, 'passkey'), inArray(memberCredentials.memberId, members)));
+  return [
+    ...new Set([...(p.kind === 'passkey' ? [p.id] : []), ...rows.map((r) => r.id ?? '').filter(Boolean)]),
+  ];
+}
+
+/**
+ * A second (backup) passkey for a signed-in member: the new passkey joins every active membership of the principal,
+ * so losing one authenticator never locks the person out. The session must be fresh (signed in within
+ * ADD_PASSKEY_WITHIN_MIN minutes), so a stolen old session cannot plant a passkey.
+ */
+export async function addPasskey(
+  p: Principal,
+  sessionCreatedAt: Date,
+  resp: RegistrationResponseJSON,
+  now = new Date(),
+): Promise<{ credentialId: string; memberships: number }> {
+  if (now.getTime() - sessionCreatedAt.getTime() > ADD_PASSKEY_WITHIN_MIN * 60_000)
+    throw new AppError('REAUTH_REQUIRED', 'Sign in again, then add the passkey within 15 minutes.');
+  const memberships = await membershipsOf(p);
+  if (memberships.length === 0)
+    throw new AppError('FORBIDDEN', 'You are not a member of any organization yet.');
+  const cred = await verifyNewPasskey(resp);
+  // a passkey id already known (another org) must carry the same key, as when an org is created with it
+  const [known] = await getDb()
+    .select({ pubX: memberCredentials.pubX, pubY: memberCredentials.pubY })
+    .from(memberCredentials)
+    .where(eq(memberCredentials.credentialId, cred.credentialId))
+    .limit(1);
+  if (known && (known.pubX !== cred.pubX.toLowerCase() || known.pubY !== cred.pubY.toLowerCase()))
+    throw new AppError('CONFLICT', 'This passkey id is already registered with another key.');
+  await getDb()
+    .insert(memberCredentials)
+    .values(
+      memberships.map((m) => ({
+        orgId: m.orgId,
+        memberId: m.memberId,
+        kind: 'passkey' as const,
+        credentialId: cred.credentialId,
+        pubX: cred.pubX.toLowerCase(),
+        pubY: cred.pubY.toLowerCase(),
+        rpId: cred.rpId,
+        counter: cred.counter ?? 0,
+        userHandle: cred.userHandle ?? null,
+      })),
+    )
+    .onConflictDoNothing();
+  logger.info(
+    { credential: cred.credentialId.slice(0, 8), memberships: memberships.length },
+    'passkey added',
+  );
+  return { credentialId: cred.credentialId, memberships: memberships.length };
 }
 
 /** Options for navigator.credentials.get. With a credential id the browser offers only that passkey. */
@@ -158,11 +250,12 @@ export async function loginWithPasskey(assertion: AuthenticationResponseJSON): P
 const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 const nonceKey = (n: string) => `auth:siwe:${n}`;
 
-export async function createSiweNonce(): Promise<string> {
+/** A single-use nonce for one purpose (the message must carry that purpose's statement and reach its route). */
+export async function createSiweNonce(purpose: SiwePurpose = 'sign-in'): Promise<string> {
   let out = '';
   while (out.length < 24)
     for (const b of randomBytes(48)) if (b < 248 && out.length < 24) out += ALNUM[b % 62];
-  await getRedis().set(nonceKey(out), '1', 'EX', CHALLENGE_TTL_S);
+  await getRedis().set(nonceKey(out), purpose, 'EX', CHALLENGE_TTL_S);
   return out;
 }
 
@@ -178,8 +271,15 @@ function refuse(check: string): never {
   throw new AppError('UNAUTHENTICATED', 'We could not verify your wallet signature. Please try again.');
 }
 
-/** Checks a sign-in message: our domain and origin, our chain, our statement, fresh, a nonce we issued, signed. */
-export async function verifySiwe(message: string, signature: Hex): Promise<Address> {
+/**
+ * Checks a sign-in message: our domain and origin, our chain, the statement of the purpose this route expects, fresh,
+ * a nonce we issued for that purpose, signed.
+ */
+export async function verifySiwe(
+  message: string,
+  signature: Hex,
+  purpose: SiwePurpose = siwePurpose.getStore() ?? 'sign-in',
+): Promise<Address> {
   const origins = authSettings.origins();
   if (origins.length === 0) throw new AppError('NO_CAPACITY', 'Wallet sign-in is not set up yet.');
   let p: ReturnType<typeof parseSiweMessage>;
@@ -199,13 +299,16 @@ export async function verifySiwe(message: string, signature: Hex): Promise<Addre
   }
   if (p.chainId !== authSettings.chainId()) refuse('chain');
   if (p.version !== '1') refuse('version');
-  if (p.statement !== SIWE_STATEMENT) refuse('statement');
+  if (p.statement !== SIWE_STATEMENTS[purpose]) refuse('statement');
   const now = siweDeps.now().getTime();
   const issued = p.issuedAt.getTime();
   if (issued > now + 60_000 || issued < now - 600_000) refuse('issued_at');
   if (p.expirationTime && p.expirationTime.getTime() <= now) refuse('expiration');
   if (p.notBefore && p.notBefore.getTime() > now) refuse('not_before');
-  if (!/^[A-Za-z0-9]{16,}$/.test(p.nonce) || (await getRedis().del(nonceKey(p.nonce))) !== 1) refuse('nonce');
+  if (!/^[A-Za-z0-9]{16,}$/.test(p.nonce)) refuse('nonce');
+  const issuedFor = await getRedis().getdel(nonceKey(p.nonce));
+  // '1': a nonce issued before purposes existed (at most 300 s old at deploy) counts as sign-in
+  if (issuedFor === null || (issuedFor === '1' ? 'sign-in' : issuedFor) !== purpose) refuse('nonce');
   let ok = false;
   try {
     ok = await siweDeps.verify(p.address, message, signature);
@@ -243,6 +346,16 @@ export async function createSession(
       expiresAt,
     });
   return { token, expiresAt };
+}
+
+/** When the session was created (null when there is none): adding a passkey needs a fresh one. */
+export async function sessionCreatedAt(token: string | null, now = new Date()): Promise<Date | null> {
+  if (!token || !SESSION_TOKEN.test(token)) return null;
+  const [row] = await getDb()
+    .select({ createdAt: authSessions.createdAt })
+    .from(authSessions)
+    .where(and(eq(authSessions.tokenHash, sha256Hex(token)), gt(authSessions.expiresAt, now)));
+  return row?.createdAt ?? null;
 }
 
 export async function loadSession(token: string | null, now = new Date()): Promise<Principal | null> {

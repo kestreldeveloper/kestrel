@@ -3,6 +3,12 @@ Description=Kestrel worker (Bun, src/bin/worker.ts, ROLE=worker: order jobs, Pro
 After=network-online.target postgresql.service redis-server.service
 Wants=network-online.target
 PartOf=kestrel.target
+# r1b-ops-07: when restarts keep failing (10 starts in 10 minutes) systemd marks the unit failed and starts the alert
+# unit, which posts without Redis, Postgres or the app (kestrel-watch.sh unit-failed). Without a start limit
+# RestartSec=5 would retry forever and OnFailure would never fire.
+StartLimitIntervalSec=600
+StartLimitBurst=10
+OnFailure=kestrel-alert@%n.service
 # deploy.sh enables it only for a release that has the worker entry point
 ConditionPathExists=/opt/kestrel/current/app/src/bin/worker.ts
 
@@ -18,6 +24,9 @@ EnvironmentFile=-/etc/kestrel/rehearsal.env
 EnvironmentFile=/opt/kestrel/current/release.env
 Environment=ROLE=worker TZ=UTC HOME=/tmp BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
 ExecStart=/opt/kestrel/bin/bun src/bin/worker.ts
+# the heartbeat file kestrel-watch reads (WORKER_HEARTBEAT_FILE, rewritten every 30 s)
+StateDirectory=kestrel-worker
+StateDirectoryMode=0755
 # always: a worker that stops for any reason comes back; deploy.sh --check fails while it is not active
 Restart=always
 RestartSec=5

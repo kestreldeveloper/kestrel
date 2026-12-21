@@ -11,17 +11,29 @@ import { hashOrder, orderIdBytes32 } from '../checkout/contract';
 import { depositoryAbi } from '../checkout/guard';
 import { type CardProvider, getProvider, ProviderError } from '../provider';
 import { type RelayRequestState, relayRequestStatus } from '../relay/client';
+import { type LogReader, poolLogReader, recentLogs } from '../relay/logs';
 import {
-  checkBatchLanded,
-  checkContractLanded,
-  checkLanded,
-  checkNativeLanded,
-  type LandedResult,
-  type ReceiptReader,
-  readReceipt,
-  readSent,
-  touchesCheckout,
-} from './landed';
+  depositEvents,
+  ERC20_DEPOSIT_TOPIC,
+  type ExpectRow,
+  feeTransferTopics,
+  type MatchResult,
+  matchPayment,
+  NATIVE_DEPOSIT_TOPIC,
+  type PaymentExpect,
+  type Sent,
+} from './attribution';
+import { type ReceiptReader, readLoose } from './landed';
+import {
+  ClaimConflict,
+  claimsOnTxs,
+  heldByOther,
+  hintSettings,
+  insertClaims,
+  liveHints,
+  setHintState,
+  type Target,
+} from './payments';
 import { matchRelayRefund } from './relay-refund';
 import {
   type BuiltOpRow,
@@ -35,7 +47,6 @@ import {
   recordRelayRefund,
   releaseIssueAttempt,
   StaleOrder,
-  setTxState,
   transition,
 } from './repository';
 
@@ -52,6 +63,9 @@ export const orderSettings = {
   chainId: () => config.CHAIN_ID,
   /** A landed route or an unpaid invoice older than this goes to review (spec: 30 minutes). */
   stuckSec: 1800,
+  /** Payment search (r1b-money-02): window in blocks and the wait after the order is built. */
+  scanBlocks: () => config.PAYMENT_SCAN_BLOCKS,
+  scanGraceSec: () => config.PAYMENT_SCAN_GRACE_SEC,
   /** Provider issue calls per order with the same idem key: the first and one retry. */
   maxIssueAttempts: 2,
   sweepEveryMs: 10_000,
@@ -63,20 +77,26 @@ export const orderSettings = {
 export const orderDeps: {
   provider: () => CardProvider;
   receipts: () => ReceiptReader;
+  /** eth_getLogs for the payment search. */
+  logs: () => LogReader;
   relayStatus: (requestId: string) => Promise<RelayRequestState>;
   now: () => number;
   alert: typeof sendAlert;
 } = {
   provider: () => getProvider(),
   receipts: () => publicClient,
+  logs: () => poolLogReader,
   relayStatus: relayRequestStatus,
   now: () => Date.now(),
   alert: sendAlert,
 };
+// hints are stamped with the worker's clock, so their age and the order's age are measured alike
+hintSettings.now = () => orderDeps.now();
 
 export type ReviewReason =
   | 'landed_after_expiry'
   | 'paid_without_landed_payment'
+  | 'deposit_without_fee'
   | 'submitted_tx_missing_after_expiry'
   | 'relay_refund'
   | 'relay_failure'
@@ -130,10 +150,6 @@ function contractOrderHash(order: OrderRow, op: BuiltOpRow): { orderHash: Hex; d
 
 const ageSec = (since: Date | null) => (since ? (orderDeps.now() - since.getTime()) / 1000 : 0);
 
-/** Records how the payment landed (built_ops.pay_path), inside the landed transition. */
-const setPayPath = (tx: DbOrTx, opId: bigint, path: 'batch' | 'contract') =>
-  tx.update(builtOps).set({ payPath: path }).where(eq(builtOps.id, opId));
-
 /** Ledger rows when a payment lands: the deposit into Relay and the Kestrel fee, both from the buyer. */
 async function postLanded(tx: DbOrTx, order: OrderRow, op: BuiltOpRow): Promise<void> {
   await postLedger(tx, {
@@ -159,243 +175,299 @@ async function postLanded(tx: DbOrTx, order: OrderRow, op: BuiltOpRow): Promise<
     });
 }
 
-/** The row's Relay deposit id, read from its stored depositErc20 call; null if unreadable. */
-function depositIdOf(op: BuiltOpRow): string | null {
-  const deposit = (op.calls as { data: Hex }[])[0];
-  if (!deposit) return null;
+/** The order's Relay deposit id: the id its stored depositErc20 / depositNative call carries (null if unreadable). */
+export function depositIdOf(op: Pick<BuiltOpRow, 'calls'>): string | null {
+  for (const c of op.calls as { data: Hex }[]) {
+    try {
+      const d = decodeFunctionData({ abi: depositoryAbi, data: c.data });
+      if (d.functionName === 'depositErc20')
+        return (d.args as readonly [string, string, bigint, Hex])[3].toLowerCase();
+      if (d.functionName === 'depositNative') return (d.args as readonly [string, Hex])[1].toLowerCase();
+    } catch {
+      // not a depository call: keep looking
+    }
+  }
+  return null;
+}
+
+type Found = {
+  match: MatchResult | null;
+  /** Transaction hashes that came from hints (the rest came from the worker's own search). */
+  fromHints: Set<string>;
+  /** Live hints whose transaction is not on chain yet. */
+  pendingHints: number;
+  scanError: boolean;
+};
+
+/**
+ * Looks for the payment: reported hints first, then (past the grace time) the worker's own eth_getLogs search for the
+ * deposit ids over a small recent window. Hints never decide anything: they only add places to look.
+ */
+async function findPayment(
+  target: Target,
+  x: PaymentExpect,
+  o: { createdAt: Date; legacy: (string | null)[] },
+): Promise<Found> {
+  const reader = orderDeps.receipts();
+  const hints = await liveHints(target);
+  const hashes = [...new Set([...hints.map((h) => h.txHash), ...o.legacy.filter((h): h is string => !!h)])]
+    .map((h) => h.toLowerCase())
+    .slice(0, 10);
+  const read = await Promise.all(hashes.map((h) => readLoose(reader, h as Hex)));
+  const sent: Sent[] = [];
+  const dead: string[] = [];
+  const ours: string[] = [];
+  let pendingHints = 0;
+  const ids = new Set(x.rows.map((r) => r.depositId.toLowerCase()));
+  hashes.forEach((h, i) => {
+    const s = read[i];
+    const hint = hints.find((r) => r.txHash === h);
+    if (!s) {
+      if (hint && ageSec(hint.createdAt) > hintSettings.deadSec()) dead.push(h);
+      else pendingHints += 1;
+      return;
+    }
+    sent.push({ hash: h as Hex, tx: s.tx, receipt: s.receipt });
+    const mine =
+      (!!s.tx && eqAddr(s.tx.from, x.payer)) ||
+      depositEvents(s.receipt.logs, x.allowedDepositories).some((e) => ids.has(e.id));
+    if (hint && mine && hint.state !== 'ours') ours.push(h);
+  });
+  await setHintState(target, dead, 'dead');
+  await setHintState(target, ours, 'ours');
+  const fromHints = new Set(sent.map((s) => s.hash.toLowerCase()));
+
+  const judge = async (): Promise<MatchResult> => {
+    const held = await claimsOnTxs(
+      x.chainId,
+      sent.map((s) => s.hash),
+    );
+    const me = { orderId: target.orderId ?? null, batchId: target.batchId ?? null };
+    return matchPayment(sent, x, (tx, i) => heldByOther(held.get(`${tx.toLowerCase()}:${i}`), me));
+  };
+  let match = sent.length ? await judge() : null;
+  let scanError = false;
+  if (!match?.ok && ageSec(o.createdAt) >= orderSettings.scanGraceSec()) {
+    try {
+      const logs = orderDeps.logs();
+      const now = orderDeps.now();
+      const found = new Set<string>();
+      const deposits = await recentLogs(
+        logs,
+        { address: [...x.allowedDepositories], topics: [[ERC20_DEPOSIT_TOPIC, NATIVE_DEPOSIT_TOPIC]] },
+        orderSettings.scanBlocks(),
+        now,
+      );
+      for (const e of depositEvents(deposits, x.allowedDepositories))
+        if (ids.has(e.id) && eqAddr(e.from, x.payer)) found.add(e.txHash);
+      // a USDG fee sent on its own (the wallet ran the calls one by one): Transfer(payer -> fee Safe) is indexed
+      if (x.asset === 'USDG' && x.fee.amount > 0n && found.size) {
+        const fees = await recentLogs(
+          logs,
+          { address: x.usdg, topics: feeTransferTopics(x.payer, x.fee.to) },
+          orderSettings.scanBlocks(),
+          now,
+        );
+        for (const l of fees.slice(-20)) found.add(l.transactionHash.toLowerCase());
+      }
+      const fresh = [...found].filter((h) => !fromHints.has(h)).slice(0, 20);
+      const more = await Promise.all(fresh.map((h) => readLoose(reader, h as Hex)));
+      fresh.forEach((h, i) => {
+        const s = more[i];
+        if (s) sent.push({ hash: h as Hex, tx: s.tx, receipt: s.receipt });
+      });
+      if (fresh.length) match = await judge();
+    } catch (e) {
+      scanError = true;
+      logger.warn({ err: (e as Error).message, target }, 'payment search failed; will retry');
+    }
+  }
+  return { match, fromHints, pendingHints, scanError };
+}
+
+const eqAddr = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/**
+ * Lands the order on a match: claims, ledger and the display hashes, all in the landed transaction. A claim already
+ * held by another order or batch rolls it back (alert; the order stays built).
+ */
+async function land(
+  order: OrderRow,
+  op: BuiltOpRow,
+  m: Extract<MatchResult, { ok: true }>,
+  found: Found,
+  batchId: string | null,
+): Promise<OrderRow | null> {
+  const source = m.txHashes.every((h) => found.fromHints.has(h)) ? 'hint' : 'logs';
+  const mine = m.claims.filter((c) => c.orderId === order.id || (c.kind === 'fee' && c.orderId === null));
+  const depositTx = mine.find((c) => c.kind === 'deposit')?.txHash ?? (m.txHashes[0] as string);
+  const feeTx = mine.find((c) => c.kind === 'fee')?.txHash ?? null;
   try {
-    const d = decodeFunctionData({ abi: depositoryAbi, data: deposit.data });
-    if (d.functionName !== 'depositErc20') return null;
-    return (d.args as readonly [string, string, bigint, Hex])[3].toLowerCase();
-  } catch {
+    const landed = await transition(order.id, 'built', 'landed', {
+      actor: 'worker',
+      patch: { txHash: depositTx },
+      detail: {
+        txHash: depositTx,
+        feeTxHash: feeTx,
+        block: m.block.toString(),
+        path: batchId ? 'batch' : m.path,
+        source,
+        ...(batchId ? { batchId } : {}),
+      },
+      also: async (tx) => {
+        await insertClaims(tx, m.claims, {
+          chainId: orderSettings.chainId(),
+          asset: order.payWith,
+          source,
+          batchId,
+        });
+        await tx
+          .update(builtOps)
+          .set({
+            payPath: batchId ? 'batch' : m.path,
+            txHash: depositTx,
+            feeTxHash: feeTx === depositTx ? null : feeTx,
+            txState: 'landed',
+            txReason: null,
+          })
+          .where(eq(builtOps.id, op.id));
+        await postLanded(tx, order, op);
+      },
+    });
+    if (orderDeps.now() >= order.invoiceExpiresAt.getTime()) return toReview(landed, 'landed_after_expiry');
+    return landed;
+  } catch (e) {
+    if (!(e instanceof ClaimConflict)) throw e;
+    await orderDeps.alert(
+      `order-claim-conflict:${order.id}`,
+      'critical',
+      'A payment log is already claimed.',
+      {
+        orderId: order.id,
+        txHash: e.txHash,
+        logIndex: e.logIndex,
+      },
+    );
     return null;
   }
 }
 
 /**
- * built, one row of a bulk batch: the batch's ONE transaction pays every row, so the landed check runs on the whole
- * batch (every row's deposit by id, the summed fee) and each row lands on its own once that passes.
+ * Nothing matched (yet). Before the invoice expiry: keep looking. After it: wait a short tail while a reported hash is
+ * still unmined or the search failed, then decide by the invoice: paid -> review (someone paid it, not through a
+ * landed payment of ours: "do not pay again"); otherwise expired. Junk hints never send an order to review.
+ */
+async function noPayment(order: OrderRow, found: Found): Promise<OrderRow | null> {
+  if (orderDeps.now() < order.invoiceExpiresAt.getTime()) return null;
+  const pastTail = ageSec(order.invoiceExpiresAt) > orderSettings.stuckSec;
+  // never give up on an order while the chain cannot be searched: a payment may be sitting there unseen
+  if (found.scanError) return null;
+  if (!pastTail && found.pendingHints > 0) return null;
+  // our own deposit is on chain but its fee is not (an ETH fee is a plain transfer no log search can find): wait out
+  // the tail for the buyer to report it, then hand it to the owner (attach-payment), never expire it
+  const depositSeen = !!found.match && !found.match.ok && found.match.depositsFound === true;
+  if (depositSeen) {
+    if (!pastTail) return null;
+    return toReview(order, 'deposit_without_fee', { reason: found.match?.ok ? null : found.match?.reason });
+  }
+  let state: Awaited<ReturnType<CardProvider['invoiceState']>> | null = null;
+  try {
+    state = await orderDeps.provider().invoiceState(order.providerInvoiceId);
+  } catch {
+    state = null;
+  }
+  if (state === null && !pastTail) return null;
+  if (state === 'paid') {
+    if (!pastTail) return null;
+    return toReview(order, 'paid_without_landed_payment', {
+      reason: found.match && !found.match.ok ? found.match.reason : 'nothing_found',
+    });
+  }
+  return transition(order.id, 'built', 'expired', { actor: 'worker', detail: { invoiceState: state } });
+}
+
+/**
+ * built, one row of a bulk batch: the batch's ONE payment covers every row, so the matcher runs on the whole batch
+ * (every row's deposit by id, the summed fee) and each row lands on its own once that passes, sharing the claims.
  */
 async function stepBuiltBatch(order: OrderRow, op: BuiltOpRow): Promise<OrderRow | null> {
+  const batchId = order.batchId as string;
   const [batch] = await getDb()
     .select({ payTxHash: batches.payTxHash, payFeeTxHash: batches.payFeeTxHash, payFee: batches.payFee })
     .from(batches)
-    .where(eq(batches.id, order.batchId as string));
+    .where(eq(batches.id, batchId));
   if (!batch) return null;
-  const expired = orderDeps.now() >= order.invoiceExpiresAt.getTime();
-  if (batch.payTxHash && (op.txState === 'submitted' || op.txState === 'none')) {
-    let receipt = await readReceipt(orderDeps.receipts(), batch.payTxHash as Hex);
-    // a 1-row batch paid call by call: the deposit and the fee are two transactions, checked together
-    if (receipt && batch.payFeeTxHash) {
-      const feeReceipt = await readReceipt(orderDeps.receipts(), batch.payFeeTxHash as Hex);
-      receipt =
-        feeReceipt && feeReceipt.status === 'success'
-          ? { ...receipt, logs: [...receipt.logs, ...feeReceipt.logs] }
-          : feeReceipt
-            ? { ...receipt, status: 'reverted' }
-            : null;
-    }
-    let result: LandedResult | null = null;
-    if (receipt) {
-      const rows: { depositId: string; depository: string; amount: bigint }[] = [];
-      let fee = 0n;
-      const siblings = await listBatchOrders(order.batchId as string);
-      // every row's op, open or not: a sibling may already have landed and moved on, its deposit is in the same receipt
-      const ops = await getDb()
-        .select()
-        .from(builtOps)
-        .where(
-          inArray(
-            builtOps.orderId,
-            siblings.map((o) => o.id),
-          ),
-        );
-      for (const o of siblings) {
-        const rowOp = o.id === order.id ? op : ops.find((x) => x.orderId === o.id);
-        const id = rowOp ? depositIdOf(rowOp) : null;
-        if (!rowOp || !id) {
-          result = { landed: false, reason: 'deposit_mismatch' };
-          break;
-        }
-        rows.push({ depositId: id, depository: rowOp.depository, amount: rowOp.amountIn });
-        fee += rowOp.feeAmount;
-      }
-      if (!result && batch.payFee !== null && fee !== batch.payFee)
-        result = { landed: false, reason: 'fee_amount_mismatch' };
-      result ??= checkBatchLanded(receipt, {
-        usdg: orderSettings.usdg(),
-        buyer: order.payerAddress,
-        rows,
-        feeSafe: op.feeRecipient,
-        fee,
-        allowedDepositories: orderSettings.allowedDepositories(),
-      });
-    }
-    if (!result) {
-      if (expired && ageSec(order.invoiceExpiresAt) > orderSettings.stuckSec)
-        return toReview(order, 'submitted_tx_missing_after_expiry', { txHash: batch.payTxHash });
-      return null;
-    }
-    if (!result.landed) {
-      await setTxState(op.id, result.reason === 'reverted' ? 'reverted' : 'refused', result.reason);
-      if (result.reason !== 'reverted')
-        await orderDeps.alert(
-          `order-refused-tx:${order.id}`,
-          'warning',
-          'Submitted batch payment failed the landed check.',
-          { orderId: order.id, batchId: order.batchId, reason: result.reason, path: 'batch' },
-        );
-      return getOrder(order.id);
-    }
-    await setTxState(op.id, 'landed', null);
-    const landed = await transition(order.id, 'built', 'landed', {
-      actor: 'worker',
-      detail: {
-        txHash: batch.payTxHash,
-        block: result.blockNumber.toString(),
-        path: 'batch',
-        batchId: order.batchId,
-      },
-      also: async (tx) => {
-        await setPayPath(tx, op.id, 'batch');
-        await postLanded(tx, order, op);
-      },
-    });
-    if (expired) return toReview(landed, 'landed_after_expiry');
-    return landed;
+  const siblings = await listBatchOrders(batchId);
+  const ops = await getDb()
+    .select()
+    .from(builtOps)
+    .where(
+      inArray(
+        builtOps.orderId,
+        siblings.map((o) => o.id),
+      ),
+    );
+  const rows: ExpectRow[] = [];
+  let fee = 0n;
+  for (const o of siblings) {
+    // every row's op, open or not: a sibling may already have landed and moved on
+    const rowOp = o.id === order.id ? op : ops.find((x) => x.orderId === o.id);
+    const id = rowOp ? depositIdOf(rowOp) : null;
+    if (!rowOp || !id)
+      return noPayment(order, { match: null, fromHints: new Set(), pendingHints: 0, scanError: false });
+    rows.push({ orderId: o.id, depositId: id, depository: rowOp.depository, amount: rowOp.amountIn });
+    fee += rowOp.feeAmount;
   }
-  if (expired || op.txState === 'reverted' || op.txState === 'refused') {
-    let state: Awaited<ReturnType<CardProvider['invoiceState']>> | null = null;
-    try {
-      state = await orderDeps.provider().invoiceState(order.providerInvoiceId);
-    } catch {
-      state = null;
-    }
-    if (state === 'paid') return toReview(order, 'paid_without_landed_payment');
-    if (expired || state === 'expired')
-      return transition(order.id, 'built', 'expired', { actor: 'worker', detail: { invoiceState: state } });
-  }
-  return null;
+  if (batch.payFee !== null && fee !== batch.payFee)
+    return noPayment(order, { match: null, fromHints: new Set(), pendingHints: 0, scanError: false });
+  const x: PaymentExpect = {
+    chainId: orderSettings.chainId(),
+    payer: order.payerAddress,
+    asset: 'USDG',
+    usdg: orderSettings.usdg(),
+    rows,
+    fee: { amount: fee, to: op.feeRecipient },
+    allowedDepositories: orderSettings.allowedDepositories(),
+  };
+  const found = await findPayment({ batchId }, x, {
+    createdAt: order.createdAt,
+    legacy: [batch.payTxHash, batch.payFeeTxHash],
+  });
+  if (found.match?.ok) return land(order, op, found.match, found, batchId);
+  return noPayment(order, found);
 }
 
-/** built: landed check on the submitted tx, else expiry. */
+/** built: find the order's own payment on chain (hints first, then the worker's own search), else expiry. */
 async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
   const op = await getOpenBuiltOp(order.id);
   if (!op) return null;
   if (order.batchId) return stepBuiltBatch(order, op);
-  const expired = orderDeps.now() >= order.invoiceExpiresAt.getTime();
-
-  if (op.txHash && (op.txState === 'submitted' || op.txState === 'none')) {
-    let result: LandedResult | null;
-    let path: 'batch' | 'contract' = 'batch';
-    if (order.payWith === 'ETH') {
-      const hashes = [op.txHash, op.feeTxHash].filter((h): h is string => !!h) as Hex[];
-      const sent = await Promise.all(hashes.map((h) => readSent(orderDeps.receipts(), h)));
-      const calls = op.calls as { to: string; data: Hex; value: string }[];
-      const [deposit, fee] = calls;
-      if (sent.some((x) => x === null) || !deposit || !fee) result = null;
-      else
-        result = checkNativeLanded(sent as NonNullable<(typeof sent)[number]>[], {
-          buyer: order.payerAddress,
-          chainId: orderSettings.chainId(),
-          deposit: { to: deposit.to, value: BigInt(deposit.value), data: deposit.data },
-          fee: { to: fee.to, value: BigInt(fee.value), data: fee.data },
-          allowedDepositories: orderSettings.allowedDepositories(),
-        });
-    } else {
-      // One hash for an atomic batch; two (deposit, fee) when the wallet sent the calls one by one. The logs of both
-      // receipts are checked together; a hash can serve only one order (unique index), so no transfer counts twice.
-      const hashes = [op.txHash, op.feeTxHash].filter((h): h is string => !!h) as Hex[];
-      const receipts = await Promise.all(hashes.map((h) => readReceipt(orderDeps.receipts(), h)));
-      const receipt = receipts.some((r) => r === null)
-        ? null
-        : {
-            status: receipts.every((r) => r?.status === 'success')
-              ? ('success' as const)
-              : ('reverted' as const),
-            logs: receipts.flatMap((r) => r?.logs ?? []),
-            blockNumber: receipts.reduce((m, r) => (r && r.blockNumber > m ? r.blockNumber : m), 0n),
-          };
-      const checkout = orderSettings.checkout();
-      if (receipt && hashes.length === 1 && touchesCheckout(receipt.logs, checkout)) {
-        // KestrelCheckout path (payWithPermit): judged by the r1a 6-point receipt rule, never by the batch rule
-        path = 'contract';
-        const rebuilt = contractOrderHash(order, op);
-        result = rebuilt
-          ? checkContractLanded(receipt, {
-              checkout,
-              usdg: orderSettings.usdg(),
-              buyer: order.payerAddress,
-              orderHash: rebuilt.orderHash,
-              depositId: rebuilt.depositId,
-              depository: op.depository,
-              depositAmount: op.amountIn,
-              feeSafe: op.feeRecipient,
-              feeAmount: op.feeAmount,
-              allowedDepositories: orderSettings.allowedDepositories(),
-            })
-          : { landed: false, reason: 'order_hash_mismatch' };
-      } else
-        result = receipt
-          ? checkLanded(receipt, {
-              usdg: orderSettings.usdg(),
-              buyer: order.payerAddress,
-              depository: op.depository,
-              amountIn: op.amountIn,
-              feeRecipient: op.feeRecipient,
-              feeAmount: op.feeAmount,
-              allowedDepositories: orderSettings.allowedDepositories(),
-            })
-          : null;
-    }
-    if (!result) {
-      // Unknown yet. Past the invoice expiry plus the grace time, a person must look ("do not pay again").
-      if (expired && ageSec(order.invoiceExpiresAt) > orderSettings.stuckSec)
-        return toReview(order, 'submitted_tx_missing_after_expiry', { txHash: op.txHash });
-      return null;
-    }
-    if (!result.landed) {
-      await setTxState(op.id, result.reason === 'reverted' ? 'reverted' : 'refused', result.reason);
-      if (result.reason !== 'reverted')
-        await orderDeps.alert(
-          `order-refused-tx:${order.id}`,
-          'warning',
-          'Submitted payment failed the landed check.',
-          {
-            orderId: order.id,
-            reason: result.reason,
-            path,
-          },
-        );
-      return getOrder(order.id);
-    }
-    await setTxState(op.id, 'landed', null);
-    const landed = await transition(order.id, 'built', 'landed', {
-      actor: 'worker',
-      // which way it was paid (batch or KestrelCheckout), also kept in built_ops.pay_path
-      detail: { txHash: op.txHash, feeTxHash: op.feeTxHash, block: result.blockNumber.toString(), path },
-      also: async (tx) => {
-        await setPayPath(tx, op.id, path);
-        await postLanded(tx, order, op);
-      },
-    });
-    if (expired) return toReview(landed, 'landed_after_expiry');
-    return landed;
-  }
-
-  // Nothing pending on chain. A paid invoice with no landed payment of ours is never "expired".
-  if (expired || op.txState === 'reverted' || op.txState === 'refused') {
-    let state: Awaited<ReturnType<CardProvider['invoiceState']>> | null = null;
-    try {
-      state = await orderDeps.provider().invoiceState(order.providerInvoiceId);
-    } catch {
-      state = null;
-    }
-    if (state === 'paid') return toReview(order, 'paid_without_landed_payment');
-    if (expired || state === 'expired')
-      return transition(order.id, 'built', 'expired', { actor: 'worker', detail: { invoiceState: state } });
-  }
-  return null;
+  const depositId = depositIdOf(op);
+  const empty: Found = { match: null, fromHints: new Set(), pendingHints: 0, scanError: false };
+  if (!depositId) return noPayment(order, empty);
+  const checkout = orderSettings.checkout();
+  const rebuilt = order.payWith === 'USDG' && checkout ? contractOrderHash(order, op) : null;
+  const x: PaymentExpect = {
+    chainId: orderSettings.chainId(),
+    payer: order.payerAddress,
+    asset: order.payWith,
+    usdg: orderSettings.usdg(),
+    rows: [{ orderId: order.id, depositId, depository: op.depository, amount: op.amountIn }],
+    fee: { amount: op.feeAmount, to: op.feeRecipient },
+    contract: rebuilt ? { checkout, orderHash: rebuilt.orderHash } : null,
+    allowedDepositories: orderSettings.allowedDepositories(),
+  };
+  const found = await findPayment({ orderId: order.id }, x, {
+    createdAt: order.createdAt,
+    legacy: [op.txHash, op.feeTxHash],
+  });
+  if (found.match?.ok) return land(order, op, found.match, found, null);
+  if (found.match && !found.match.ok && found.match.reason !== 'no_deposit_event')
+    logger.info(
+      { orderId: order.id, reason: found.match.reason },
+      'reported payment does not match the order',
+    );
+  return noPayment(order, found);
 }
 
 /** landed: Relay request status. */

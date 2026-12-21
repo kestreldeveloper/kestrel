@@ -45,6 +45,9 @@ _CHECKOUT: dict[str, tuple[str, int]] = {
 
 #: Robinhood Chain mainnet: a permit for any other chain is refused.
 PERMIT_CHAIN_ID = 4663
+#: USDG's EIP-712 domain on 4663: any other name or version is a permit for some other token and is refused.
+PERMIT_DOMAIN_NAME = "Global Dollar"
+PERMIT_DOMAIN_VERSION = "1"
 PERMIT_TYPES: dict[str, list[dict[str, str]]] = {
     "Permit": [
         {"name": "owner", "type": "address"},
@@ -77,6 +80,8 @@ class Allowed:
     fee_safe: str
     #: KestrelCheckout (wallet path); empty until deployed.
     checkout: str | None = None
+    #: The Relay deposit id the order was quoted with; when given, every deposit call must carry exactly it.
+    deposit_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +293,8 @@ def _decode_contract(
     # the TypeScript check compares with ===: a number 4663, never a string or a bool
     if type(p.chain_id) is not int or p.chain_id != PERMIT_CHAIN_ID:
         raise DecodeRefused("permit for another chain")
+    if p.domain_name != PERMIT_DOMAIN_NAME or p.domain_version != PERMIT_DOMAIN_VERSION:
+        raise DecodeRefused("permit domain is not USDG")
     if not _eq(p.verifying_contract, allowed.usdg):
         raise DecodeRefused("permit for another token")
     if not _eq(p.owner, allowed.buyer):
@@ -331,7 +338,12 @@ def decode_checkout_batch(
         return any(_eq(x, a) for x in allowed.depositories)
 
     lines: list[Line] = []
-    approved = 0
+    approved_to: dict[str, int] = {}
+    deposited_to: dict[str, int] = {}
+
+    def id_ok(word: bytes) -> bool:
+        return not allowed.deposit_id or _eq(_bytes32(word), allowed.deposit_id)
+
     deposited = 0
     fee = 0
     for call in calls:
@@ -352,6 +364,8 @@ def decode_checkout_batch(
                 raise refuse("not an ETH deposit")
             if not _eq(_address(words[0]), allowed.buyer):
                 raise refuse("deposit for someone else")
+            if not id_ok(words[1]):
+                raise refuse("deposit is not for this order")
             if call.value == 0:
                 raise refuse("ETH deposit without ETH")
             deposited += call.value
@@ -368,7 +382,7 @@ def decode_checkout_batch(
                 spender, amount = _address(words[0]), _uint(words[1])
                 if not is_depository(spender) and not (allowed.checkout and _eq(allowed.checkout, spender)):
                     raise refuse("approval for an unknown spender")
-                approved += amount
+                approved_to[spender.lower()] = approved_to.get(spender.lower(), 0) + amount
                 lines.append(Line("approve", amount))
             elif name == "transfer":
                 to, amount = _address(words[0]), _uint(words[1])
@@ -390,14 +404,19 @@ def decode_checkout_batch(
                 raise refuse("deposit for someone else")
             if not _eq(token, allowed.usdg):
                 raise refuse("deposit of another token")
+            if not id_ok(words[3]):
+                raise refuse("deposit is not for this order")
             deposited += amount
+            deposited_to[call.to.lower()] = deposited_to.get(call.to.lower(), 0) + amount
             lines.append(Line("deposit", amount))
         else:
             raise refuse("call to an unknown contract")
     if deposited == 0:
         raise refuse("no deposit")
-    if approved > deposited:
-        raise refuse("approval above the deposit")
+    # per spender: an approval may only cover deposits into that same depository
+    for k, amount in approved_to.items():
+        if amount > deposited_to.get(k, 0):
+            raise refuse("approval above the deposit")
     total_out = deposited + fee
     if total_out > shown_total:
         raise refuse("more than the total shown")

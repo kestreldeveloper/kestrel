@@ -15,7 +15,7 @@ import { createApp } from '../../app';
 import { config } from '../../config';
 import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
-import { batchRows, builtOps, cards, orders } from '../../db/schema';
+import { batchRows, builtOps, cards, orders, paymentClaims } from '../../db/schema';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { decodeBulkBatch } from '../../shared/decode';
 import { softAuthenticator } from '../accounts/testkit';
@@ -48,7 +48,16 @@ function quoteFor(p: { buyer: string; recipient: string; outUnits: bigint; amoun
   const v2 = q.protocol.v2;
   const rid = `0x${randomBytes(32).toString('hex')}`;
   v2.orderId = rid;
-  for (const s of q.steps) s.requestId = rid;
+  // a real quote names one request id everywhere: top level, each step and each step's status check (r1b-money-04)
+  // biome-ignore lint/suspicious/noExplicitAny: fixture surgery
+  (q as any).requestId = rid;
+  for (const s of q.steps) {
+    s.requestId = rid;
+    for (const it of s.items) {
+      const check = (it as { check?: { endpoint: string } }).check;
+      if (check) check.endpoint = `/intents/status?requestId=${rid}`;
+    }
+  }
   q.details.recipient = p.recipient;
   q.details.currencyIn.amount = p.amountIn.toString();
   q.details.currencyOut.amount = p.outUnits.toString();
@@ -177,7 +186,7 @@ beforeEach(async () => {
   await getDb().execute(
     sql`TRUNCATE approvals, approval_requests, api_keys, auth_sessions, batch_rows, batches, webhook_deliveries,
         webhook_endpoints, org_orders, member_credentials, org_policies, org_members, orgs, audit_log, refunds,
-        receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
+        payment_claims, payment_hints, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
   );
   const redis = getRedis();
   const keys = [
@@ -218,12 +227,14 @@ beforeEach(async () => {
     getTransactionReceipt: async ({ hash }) => {
       const r = receipts.get(hash);
       if (!r) throw new Error('TransactionReceiptNotFoundError');
-      return r;
+      // chain-shaped: each log carries its own transaction hash and position
+      return { ...r, logs: r.logs.map((l, i) => ({ ...l, transactionHash: hash as Hex, logIndex: i })) };
     },
     getTransaction: async () => {
       throw new Error('TransactionNotFoundError');
     },
   });
+  orderDeps.logs = () => ({ getBlockNumber: async () => 100n, getLogs: async () => [] });
   orderDeps.relayStatus = async () => 'success';
   orderDeps.alert = async () => false;
 });
@@ -366,6 +377,16 @@ describe('bulk batches', () => {
       duplicate: true,
     });
     for (const r of rows) expect(await advanceOrder(r.orderId)).toBe('bridged');
+    // one claim per deposit log (each row its own) and one batch fee claim: no log credited twice
+    const claims = await getDb().select().from(paymentClaims).where(eq(paymentClaims.chainId, 4663));
+    expect(
+      claims
+        .filter((c) => c.kind === 'deposit')
+        .map((c) => c.orderId)
+        .sort(),
+    ).toEqual(rows.map((r) => r.orderId).sort());
+    expect(claims.filter((c) => c.kind === 'fee')).toMatchObject([{ batchId, orderId: null, amount: fee }]);
+    expect(new Set(claims.map((c) => `${c.txHash}:${c.logIndex}`)).size).toBe(claims.length);
     const ops = await getDb().select().from(builtOps);
     expect(ops.every((x) => x.payPath === 'batch')).toBe(true);
     for (const r of rows) {

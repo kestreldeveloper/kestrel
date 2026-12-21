@@ -7,6 +7,8 @@ import { AppError } from '../../lib/errors';
 
 const Currency = z.object({ amount: z.string().regex(/^\d+$/) }).passthrough();
 const Item = z.object({
+  /** Where Relay says to poll this step's status (`/intents/status?requestId=...`); the guard binds it. */
+  check: z.object({ endpoint: z.string() }).passthrough().optional(),
   data: z
     .object({
       to: z.string().regex(/^0x[0-9a-fA-F]{40}$/),

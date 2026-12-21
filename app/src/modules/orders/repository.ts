@@ -15,6 +15,8 @@ import {
 import { AppError } from '../../lib/errors';
 import type { CheckoutOrder } from '../checkout/service';
 import { emitCardStatus, emitOrderTransition } from '../webhooks/events';
+import { addHints, claimsForOrder, hintBudget, liveHints } from './payments';
+import { provenRefund, type RefundEvidence, RefundRefused } from './refund';
 import { type Actor, assertTransition, TERMINAL, type TransitionProof } from './states';
 
 export type OrderRow = typeof orders.$inferSelect;
@@ -392,17 +394,18 @@ export async function transition(
 }
 
 /**
- * Records the buyer's transaction hashes for a built order: what POST /v1/checkout/:id/submitted calls.
- * USDG orders send ONE hash (the batch or user operation bundle). ETH orders send TWO (deposit and fee: a
- * wallet_sendCalls batch without atomic support, or two separate transactions), in any order.
- * The same hashes again are a no-op; different ones are refused unless the previous ones reverted or were refused.
+ * Records transaction hashes reported for a built order: what POST /v1/checkout/:id/submitted calls. They are hints
+ * only (security review r1b-money-02): bounded per order, rate limited, never exclusive. The worker reads them first
+ * and searches the chain for the order's deposit id itself, so a wrong or junk hash posted by anyone cannot hold the
+ * order, block a later hash, or change what the order is credited with. One or two hashes per post (a batch, or the
+ * deposit and the fee sent one by one); `stored` is false when nothing was kept (not waiting, or over the budget).
  */
 export async function submitTx(
   orderId: string,
   txHashes: string | string[],
   opts: { userOpHash?: string } = {},
   db: DbOrTx = getDb(),
-): Promise<{ orderId: string; txHashes: string[]; duplicate: boolean }> {
+): Promise<{ orderId: string; txHashes: string[]; duplicate: boolean; stored: boolean }> {
   const hashes = (Array.isArray(txHashes) ? txHashes : [txHashes]).map((h) => {
     if (typeof h !== 'string' || !TX_HASH.test(h)) throw new AppError('VALIDATION', 'Bad transaction hash.');
     return lower(h);
@@ -414,60 +417,20 @@ export async function submitTx(
     );
   if (opts.userOpHash !== undefined && !TX_HASH.test(opts.userOpHash))
     throw new AppError('VALIDATION', 'Bad user operation hash.');
-  try {
-    return await db.transaction(async (tx) => {
-      const [order] = await tx.select().from(orders).where(eq(orders.id, orderId)).for('update');
-      if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
-      if (order.batchId)
-        throw new AppError(
-          'CONFLICT',
-          'This card is one row of a bulk batch. Report the payment on the batch, not on the card.',
-        );
-      // ETH: deposit and fee are always two transactions. USDG: one (atomic batch) or two (deposit, fee).
-      if (order.payWith === 'ETH' && hashes.length !== 2)
-        throw new AppError('VALIDATION', 'An ETH payment has two transactions.');
-      const [op] = await tx
-        .select()
-        .from(builtOps)
-        .where(and(eq(builtOps.orderId, orderId), eq(builtOps.open, true)));
-      const stored = [op?.txHash, op?.feeTxHash].filter((h): h is string => !!h);
-      if (stored.length === hashes.length && hashes.every((h) => stored.includes(h)))
-        return { orderId, txHashes: stored, duplicate: true };
-      if (order.status !== 'built' || !op)
-        throw new AppError('CONFLICT', 'This order is not waiting for a payment.');
-      if (op.txHash && op.txState !== 'reverted' && op.txState !== 'refused')
-        throw new AppError('CONFLICT', 'We are checking this payment. Do not pay again.');
-      const [first, second] = hashes as [string, string | undefined];
-      await tx
-        .update(builtOps)
-        .set({
-          txHash: first,
-          feeTxHash: second ?? null,
-          txState: 'submitted',
-          txReason: null,
-          submittedAt: new Date(),
-        })
-        .where(eq(builtOps.id, op.id));
-      await tx
-        .update(orders)
-        .set({
-          txHash: first,
-          userOpHash: opts.userOpHash ? lower(opts.userOpHash) : null,
-          updatedAt: new Date(),
-        })
-        .where(eq(orders.id, orderId));
-      await audit(tx, {
-        orderId,
-        actor: 'api',
-        action: 'submitted',
-        detail: { txHashes: hashes, replaced: stored },
-      });
-      return { orderId, txHashes: hashes, duplicate: false };
-    });
-  } catch (e) {
-    if (isUniqueViolation(e)) throw new AppError('CONFLICT', 'This transaction belongs to another order.');
-    throw e;
-  }
+  const order = await getOrder(orderId, db);
+  if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+  if (order.batchId)
+    throw new AppError(
+      'CONFLICT',
+      'This card is one row of a bulk batch. Report the payment on the batch, not on the card.',
+    );
+  const before = new Set((await liveHints({ orderId }, db)).map((h) => h.txHash));
+  const duplicate = hashes.every((h) => before.has(h));
+  if (duplicate || order.status !== 'built' || !(await hintBudget(`order:${orderId}`)))
+    return { orderId, txHashes: hashes, duplicate, stored: false };
+  await addHints({ orderId }, hashes, opts, db);
+  await audit(db, { orderId, actor: 'api', action: 'submitted', detail: { txHashes: hashes } });
+  return { orderId, txHashes: hashes, duplicate: false, stored: true };
 }
 
 export async function setTxState(
@@ -650,22 +613,35 @@ export async function markEventProcessed(eventId: string, db: DbOrTx = getDb()):
 
 /**
  * Owner script only: records a USDG refund the owner already sent (by tx hash) and closes the review. Writes nothing
- * on chain; the amount (USD micros = USDG micros) must equal the full amount paid or the deposit only.
+ * on chain. Refused (security review r1b-money-03) unless this order's deposit is claimed on chain and the Provider
+ * invoice is not paid; the amount (USD micros = USDG micros) must be the deposit only, or the full amount paid when the
+ * fee is claimed too. `evidence` is read here when not given (owner.ts refundEvidence).
  */
 export async function recordOwnerRefund(
   orderId: string,
-  r: { txHash: string; amount: bigint; reason: string },
+  r: { txHash: string; amount: bigint; reason: string; evidence?: RefundEvidence },
   db: DbOrTx = getDb(),
 ): Promise<OrderRow> {
   if (!TX_HASH.test(r.txHash)) throw new AppError('VALIDATION', 'Bad refund transaction hash.');
   const order = await getOrder(orderId, db);
   if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
   if (order.status !== 'review') throw new AppError('CONFLICT', `Order is ${order.status}, not review.`);
+  const evidence = r.evidence ?? (await (await import('./owner')).refundEvidence(orderId));
+  let proven: { deposit: bigint; max: bigint };
+  try {
+    proven = provenRefund(order, evidence);
+  } catch (e) {
+    if (e instanceof RefundRefused) throw new AppError('CONFLICT', `${e.message}. Nothing changed.`);
+    throw e;
+  }
   // Refunds are paid in USDG on Robinhood Chain (spec section 11), so they are compared in USD micros.
-  const full = order.totalMicros;
-  const depositOnly = order.totalMicros - order.kestrelFeeMicros;
-  if (r.amount !== full && r.amount !== depositOnly)
-    throw new AppError('VALIDATION', 'Refund amount must equal the full amount paid or the deposit only.');
+  if (r.amount !== proven.max && r.amount !== proven.deposit)
+    throw new AppError(
+      'VALIDATION',
+      proven.max === proven.deposit
+        ? 'Refund amount must equal the deposit (no fee is proven on chain for this order).'
+        : 'Refund amount must equal the full amount paid or the deposit only.',
+    );
   return transition(
     orderId,
     'review',
@@ -737,6 +713,8 @@ export async function recordRelayRefund(m: RelayRefundMatch, db: DbOrTx = getDb(
   const refs = await ledgerRefs(m.orderId, db);
   if (!refs.has('deposit'))
     throw new AppError('CONFLICT', 'No landed deposit is on the ledger for this order.');
+  if (!(await claimsForOrder(m.orderId, db)).some((c) => c.kind === 'deposit'))
+    throw new AppError('CONFLICT', 'No deposit of this order is claimed on chain.');
   try {
     return await transition(
       m.orderId,
@@ -816,6 +794,11 @@ export async function recordOwnerDelivered(
     throw new AppError(
       'CONFLICT',
       'No landed payment of ours is on record for this order. Do not mark it delivered.',
+    );
+  if (!(await claimsForOrder(orderId, db)).some((c) => c.kind === 'deposit'))
+    throw new AppError(
+      'CONFLICT',
+      'No deposit of this order is claimed on chain. If the buyer paid, attach the payment first (--attach-payment).',
     );
   if (refs.has('refund') || refs.has('relay-refund'))
     throw new AppError('CONFLICT', 'A refund is already on the ledger for this order.');

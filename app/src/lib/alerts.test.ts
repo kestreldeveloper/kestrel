@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test';
-import { alertSettings, sendAlert } from './alerts';
+import { alertSettings, resetLocalAlertMarkers, sendAlert } from './alerts';
 import { closeRedis, getRedis } from './redis';
 
 const saved = { ...alertSettings };
@@ -23,7 +23,9 @@ test('posts once per key per window', async () => {
   expect(await sendAlert(k, 'critical', 'root mismatch', { epoch: '5' })).toBe(false);
   expect(sent).toHaveLength(1);
   expect(JSON.parse(sent[0]?.body as string).text).toContain('root mismatch');
+  // the window ends: the Redis marker expires and this process's own marker is an hour old
   await getRedis().del(`alert:${k}`);
+  resetLocalAlertMarkers();
   expect(await sendAlert(k, 'critical', 'root mismatch')).toBe(true);
 });
 

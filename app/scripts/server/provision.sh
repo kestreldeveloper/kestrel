@@ -19,7 +19,8 @@
 #   packages   postgresql, redis-server, caddy, ufw, unattended-upgrades, git, curl, python3, logrotate, cron, acl
 #   security   ufw (deny incoming except SSH, 80, 443), unattended security upgrades, a non-root sudo user
 #              (--ops-user, default kestrel-ops) with root's SSH keys, SSH password login off (only when root has keys)
-#   services   Redis bound to 127.0.0.1 with protected mode; Postgres listening on localhost only (checked)
+#   services   Redis bound to 127.0.0.1 with protected mode and a password (/etc/kestrel/redis.pass, in REDIS_URL);
+#              Postgres listening on localhost only (checked); kestrel-watch.timer (liveness alerts every minute)
 #   app        users kestrel (builds, migrations), kestrel-api, kestrel-worker (nologin); /opt/kestrel; Bun (pinned,
 #              sha256 checked); database and role "kestrel" (password made here, written only to /etc/kestrel/db.env);
 #              /etc/kestrel/{api,worker}.env from env.example; the country database (DB-IP Lite, pinned, sha256
@@ -244,18 +245,29 @@ else
   say "WARNING: root has no SSH keys: password login left as it is (copy a key first: ssh-copy-id root@<server>)"
 fi
 
-# ---- Redis on localhost only, protected mode
+# ---- Redis on localhost only, protected mode, with a password (r1b-ops-09: any local process could otherwise read
+# sessions and queue jobs). The password is made here once, kept root 0600 in $ETC/redis.pass, never printed, and goes
+# into REDIS_URL in db.env.
 rconf=/etc/redis/redis.conf
+install -d -m 0755 -o root -g root "$ETC"
+[[ -s "$ETC/redis.pass" ]] || ( umask 077; openssl rand -hex 24 >"$ETC/redis.pass" )
+chown root:root "$ETC/redis.pass"; chmod 0600 "$ETC/redis.pass"
+rpw="$(cat "$ETC/redis.pass")"
 if [[ -f "$rconf" ]]; then
   before="$(md5sum "$rconf")"
   sed -i -E 's/^#?[[:space:]]*bind[[:space:]].*/bind 127.0.0.1 -::1/; s/^#?[[:space:]]*protected-mode[[:space:]].*/protected-mode yes/' "$rconf"
   grep -qE '^bind 127\.0\.0\.1' "$rconf" || printf 'bind 127.0.0.1 -::1\n' >>"$rconf"
   grep -qE '^protected-mode yes' "$rconf" || printf 'protected-mode yes\n' >>"$rconf"
+  if ! grep -qxF "requirepass $rpw" "$rconf"; then
+    sed -i -E '/^[[:space:]]*requirepass[[:space:]]/d' "$rconf"
+    printf 'requirepass %s\n' "$rpw" >>"$rconf"
+  fi
+  chown redis:redis "$rconf" 2>/dev/null || true; chmod 0640 "$rconf"
   [[ "$before" == "$(md5sum "$rconf")" ]] || systemctl restart redis-server
 fi
 systemctl enable --now redis-server >/dev/null 2>&1 || true
-redis-cli -h 127.0.0.1 ping >/dev/null || die "Redis does not answer on 127.0.0.1:6379"
-say "redis: bound to 127.0.0.1, protected mode"
+[[ "$(REDISCLI_AUTH="$rpw" redis-cli -h 127.0.0.1 ping 2>/dev/null)" == PONG ]] || die "Redis does not answer on 127.0.0.1:6379 with its password"
+say "redis: bound to 127.0.0.1, protected mode, password in $ETC/redis.pass (root 0600)"
 
 # ---- Postgres on localhost only
 systemctl enable --now postgresql >/dev/null 2>&1 || true
@@ -266,10 +278,10 @@ say "postgres: listens on $la only"
 
 # ---- users
 id kestrel >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/kestrel-build --shell /usr/sbin/nologin kestrel
-for u in kestrel-api kestrel-worker; do
+for u in kestrel-api kestrel-worker kestrel-watch; do
   id "$u" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$u"
 done
-say "users: kestrel (builds, migrations, git), kestrel-api, kestrel-worker"
+say "users: kestrel (builds, migrations, git), kestrel-api, kestrel-worker, kestrel-watch (liveness alerts)"
 
 # ---- dirs
 install -d -m 0755 -o root -g root "$BASE" "$BASE/releases" "$BASE/bin" "$ETC" "$PIN"
@@ -301,10 +313,17 @@ if [[ ! -f "$ETC/db.env" ]]; then
   else
     printf "CREATE ROLE %s WITH LOGIN PASSWORD '%s';\n" "$DB_USER" "$pw" | runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 >/dev/null
   fi
-  ( umask 077; printf '# made by provision.sh; root 0600\nDATABASE_URL=postgres://%s:%s@127.0.0.1:5432/%s\nREDIS_URL=redis://127.0.0.1:6379/0\n' \
-      "$DB_USER" "$pw" "$DB_NAME" >"$ETC/db.env" )
+  ( umask 077; printf '# made by provision.sh; root 0600\nDATABASE_URL=postgres://%s:%s@127.0.0.1:5432/%s\nREDIS_URL=redis://:%s@127.0.0.1:6379/0\n' \
+      "$DB_USER" "$pw" "$DB_NAME" "$rpw" >"$ETC/db.env" )
   unset pw
 fi
+# a db.env from before the Redis password: put the password into its REDIS_URL (the line is rewritten, nothing printed)
+if ! grep -qxF "REDIS_URL=redis://:$rpw@127.0.0.1:6379/0" "$ETC/db.env"; then
+  sed -i -E "s#^REDIS_URL=.*#REDIS_URL=redis://:$rpw@127.0.0.1:6379/0#" "$ETC/db.env"
+  grep -q '^REDIS_URL=' "$ETC/db.env" || printf 'REDIS_URL=redis://:%s@127.0.0.1:6379/0\n' "$rpw" >>"$ETC/db.env"
+  say "db.env: REDIS_URL now carries the Redis password (restart kestrel.target to pick it up)"
+fi
+unset rpw
 if [[ "$(runuser -u postgres -- psql -Atc "select 1 from pg_database where datname='$DB_NAME'")" != 1 ]]; then
   runuser -u postgres -- createdb -O "$DB_USER" "$DB_NAME"
 fi
@@ -324,7 +343,7 @@ install_geoip || true
 
 # ---- the pinned kit: deploy.sh and --units-only run from here, never from a release tree (the build user owns those)
 if [[ "$HERE" != "$PIN" ]]; then
-  for f in provision.sh deploy.sh backup.sh env.example Caddyfile; do install -m 0755 -o root -g root "$HERE/$f" "$PIN/$f"; done
+  for f in provision.sh deploy.sh backup.sh kestrel-watch.sh env.example Caddyfile; do install -m 0755 -o root -g root "$HERE/$f" "$PIN/$f"; done
   install -d -m 0755 -o root -g root "$PIN/systemd"
   for u in "$HERE"/systemd/*; do install -m 0644 -o root -g root "$u" "$PIN/systemd/$(basename "$u")"; done
   chmod 0644 "$PIN/env.example" "$PIN/Caddyfile"
@@ -333,6 +352,11 @@ say "pinned kit in $PIN (deploy: $PIN/deploy.sh)"
 
 # ---- units (installed, not enabled: deploy.sh enables them after the first good release)
 install_units
+
+# ---- liveness alerts (r1b-ops-07): every minute, independent of Redis, Postgres and the app; posts to
+# ALERT_WEBHOOK_URL from api.env. Safe before the first release: an API that is not there yet alerts once.
+systemctl enable --now kestrel-watch.timer >/dev/null 2>&1 || die "could not enable kestrel-watch.timer"
+say "watch: kestrel-watch.timer every minute (API, worker heartbeat, Postgres, Redis, sanctions age); OnFailure alerts for api and worker"
 
 # ---- logs
 install -d -m 0755 /etc/systemd/journald.conf.d

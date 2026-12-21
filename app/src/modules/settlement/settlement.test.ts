@@ -5,7 +5,16 @@ import { Hono } from 'hono';
 import { config } from '../../config';
 import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
-import { builtOps, cards, ledgerEntries, type OrderStatus, orders, receipts, refunds } from '../../db/schema';
+import {
+  builtOps,
+  cards,
+  ledgerEntries,
+  type OrderStatus,
+  orders,
+  paymentClaims,
+  receipts,
+  refunds,
+} from '../../db/schema';
 import { type Env, jsonError, notFound } from '../../lib/http';
 import { closeRedis, createRedis, getRedis } from '../../lib/redis';
 import { openApiDocument } from '../api/openapi';
@@ -44,6 +53,8 @@ async function order(
     postings?: ('deposit' | 'fee' | 'bridge')[];
     invoice?: InvoiceState;
     landedAgoSec?: number;
+    /** On-chain claims to seed; defaults to one per deposit/fee posting (what a real landing writes). */
+    claims?: ('deposit' | 'fee')[];
   } = {},
 ): Promise<string> {
   seq++;
@@ -116,6 +127,19 @@ async function order(
       asset: 'USDG',
     });
   }
+  const claimKinds = o.claims ?? want.filter((p): p is 'deposit' | 'fee' => p !== 'bridge');
+  for (const [i, kind] of claimKinds.entries())
+    await db.insert(paymentClaims).values({
+      chainId: 4663,
+      txHash: `0x${hex(seq + 2_000_000)}`,
+      logIndex: i,
+      kind,
+      orderId: id,
+      amount: kind === 'deposit' ? DEP : FEE,
+      asset: 'USDG',
+      source: 'hint',
+      block: 10n,
+    });
   await db.execute(
     sql`UPDATE ledger_entries SET ts = ${at.toISOString()}::timestamptz WHERE order_id = ${id}`,
   );
@@ -140,7 +164,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await getDb().execute(
-    sql`TRUNCATE audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
+    sql`TRUNCATE payment_claims, payment_hints, audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
   );
   const keys = await getRedis().keys('kestrel:*');
   if (keys.length) await getRedis().del(...keys);
@@ -197,6 +221,7 @@ describe('daily reconciliation', () => {
     expect(r.ok).toBe(true);
     expect(r.counts.orders).toBe(5);
     expect(r.counts.receipts).toBe(1);
+    expect(r.counts.claims).toBe(6);
     expect(r.counts.ordersWithoutReceipt).toBe(2);
     expect(r.accounts.relay_in_flight).toBe(DEP.toString()); // the landed order only
     expect(r.accounts.provider_invoice).toBe((2n * DEP).toString());
@@ -206,6 +231,23 @@ describe('daily reconciliation', () => {
     expect(r.notes.some((n) => n.includes('cannot list'))).toBe(true);
   });
 
+  test('r1b-money-08: a deposit or fee posting with no on-chain claim is a mismatch; a claim with no posting too', async () => {
+    const a = await order('landed', { claims: ['deposit'] });
+    const b = await order('landed', { postings: [], claims: ['deposit', 'fee'] });
+    const r = await runReconcile();
+    expect(r.ok).toBe(false);
+    expect(r.mismatches).toContainEqual({
+      kind: 'ledger_posting_without_claim',
+      orderId: a,
+      detail: { posting: 'fee' },
+    });
+    expect(r.mismatches).toContainEqual({
+      kind: 'claim_without_posting',
+      orderId: b,
+      detail: { claim: 'deposit' },
+    });
+    expect(r.counts.claims).toBe(3);
+  });
   test('mismatches are listed and raise one critical alert', async () => {
     const missingBridge = await order('fulfilled', { postings: ['deposit', 'fee'] });
     const expiredButPaid = await order('expired', { invoice: 'paid' });

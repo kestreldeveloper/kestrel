@@ -35,7 +35,8 @@ import type { RelayRequestState } from '../relay/client';
 import { advanceOrder, orderDeps, orderSettings } from './advance';
 import { drainProviderEvents, EVENTS_LIST } from './events';
 import { checkLanded, checkNativeLanded, type ReceiptView, type TxView } from './landed';
-import { markDelivered } from './owner';
+import { markDelivered, refundEvidence } from './owner';
+import { claimsForOrder, liveHints } from './payments';
 import { refundPlan } from './refund';
 import {
   type RelayStatusDetail,
@@ -63,7 +64,10 @@ const BUYER = '0x1111111111111111111111111111111111111111' as const;
 const OTHER = '0x2222222222222222222222222222222222222222' as const;
 const usd = (n: number) => BigInt(n) * 1_000_000n;
 const hash32 = (seed: string) => keccak256(toHex(seed));
-const depositoryAbi = parseAbi(['function depositNative(address depositor, bytes32 id)']);
+const depositoryAbi = parseAbi([
+  'function depositNative(address depositor, bytes32 id)',
+  'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)',
+]);
 
 // ---------- fixtures ----------
 
@@ -107,7 +111,15 @@ async function makeOrder(o: { payWith?: 'USDG' | 'ETH' } = {}): Promise<Fixture>
         data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [DEPOSITORY, amountIn] }),
         value: 0n,
       },
-      { to: DEPOSITORY, data: `0xdeadbeef${requestId.slice(2)}` as Hex, value: 0n },
+      {
+        to: DEPOSITORY,
+        data: encodeFunctionData({
+          abi: depositoryAbi,
+          functionName: 'depositErc20',
+          args: [BUYER, USDG, amountIn, requestId],
+        }),
+        value: 0n,
+      },
       {
         to: USDG,
         data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [FEE_SAFE, fee] }),
@@ -166,8 +178,36 @@ function transferLog(token: string, from: string, to: string, value: bigint): Lo
   };
 }
 
+const depositEventsAbi = parseAbi([
+  'event RelayErc20Deposit(address from, address token, uint256 amount, bytes32 id)',
+  'event RelayNativeDeposit(address from, uint256 amount, bytes32 id)',
+]);
+/** The Relay depository's deposit event (no field is indexed): what attribution keys an order's payment on. */
+function depositLog(
+  amount: bigint,
+  id: Hex,
+  o: { from?: string; native?: boolean; depository?: string } = {},
+): Log<bigint, number, false> {
+  return {
+    ...transferLog(o.depository ?? DEPOSITORY, BUYER, BUYER, 0n),
+    topics: encodeEventTopics({
+      abi: depositEventsAbi,
+      eventName: o.native ? 'RelayNativeDeposit' : 'RelayErc20Deposit',
+    }) as [Hex, ...Hex[]],
+    data: o.native
+      ? encodeAbiParameters(
+          [{ type: 'address' }, { type: 'uint256' }, { type: 'bytes32' }],
+          [(o.from ?? BUYER) as Hex, amount, id],
+        )
+      : encodeAbiParameters(
+          [{ type: 'address' }, { type: 'address' }, { type: 'uint256' }, { type: 'bytes32' }],
+          [(o.from ?? BUYER) as Hex, USDG, amount, id],
+        ),
+  };
+}
 const goodLogs = (f: Fixture) => [
   transferLog(USDG, BUYER, DEPOSITORY, f.amountIn),
+  depositLog(f.amountIn, f.order.relayRequestId as Hex),
   transferLog(USDG, BUYER, FEE_SAFE, f.fee),
 ];
 const ok = (logs: Log<bigint, number, false>[] = []): ReceiptView => ({
@@ -195,7 +235,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await getDb().execute(
-    sql`TRUNCATE audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
+    sql`TRUNCATE payment_claims, payment_hints, audit_log, refunds, receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
   );
   const redis = getRedis();
   const keys = [
@@ -211,16 +251,46 @@ beforeEach(async () => {
   alerts.length = 0;
   issueCalls.length = 0;
   issueImpl = (invoiceId, idemKey) => mockProvider.issue(invoiceId, idemKey);
+  // chain-shaped: every log carries the hash and position of the transaction it is in
+  const stamped = (hash: string, r: ReceiptView): ReceiptView => ({
+    ...r,
+    logs: r.logs.map((l, i) => ({
+      ...l,
+      transactionHash: hash as Hex,
+      logIndex: i,
+      blockNumber: r.blockNumber,
+    })),
+  });
   orderDeps.receipts = () => ({
     getTransactionReceipt: async ({ hash }) => {
       const r = chainReceipts.get(hash);
       if (!r) throw new Error('TransactionReceiptNotFoundError');
-      return r;
+      return stamped(hash, r);
     },
     getTransaction: async ({ hash }) => {
       const t = chainTxs.get(hash);
       if (!t) throw new Error('TransactionNotFoundError');
       return t;
+    },
+  });
+  orderDeps.logs = () => ({
+    getBlockNumber: async () => 100n,
+    getLogs: async (q) => {
+      const addrs = (Array.isArray(q.address) ? q.address : [q.address]).map((a) => a.toLowerCase());
+      const t0 = q.topics[0];
+      const want = (Array.isArray(t0) ? t0 : [t0]).filter(Boolean).map((t) => (t as string).toLowerCase());
+      return [...chainReceipts.entries()].flatMap(([h, r]) =>
+        r.status !== 'success'
+          ? []
+          : stamped(h, r).logs.filter(
+              (l) =>
+                addrs.includes(l.address.toLowerCase()) &&
+                (!want.length || want.includes((l.topics[0] ?? '').toLowerCase())) &&
+                q.topics
+                  .slice(1)
+                  .every((t, i) => !t || (t as string).toLowerCase() === l.topics[i + 1]?.toLowerCase()),
+            ),
+      );
     },
   });
   orderDeps.relayStatus = async () => relayState;
@@ -268,6 +338,22 @@ async function toBridged(f: Fixture): Promise<void> {
   expect(await advanceOrder(f.order.orderId)).toBe('bridged');
 }
 
+/** Mines the order's own payment (deposit event + fee) and lets the worker land it, so its claims exist. */
+async function payOnChain(f: Fixture): Promise<void> {
+  if (f.order.payWith === 'ETH') {
+    await recordBuiltOrder(f.order);
+    const [dep, fee] = f.order.calls as [CheckoutOrder['calls'][number], CheckoutOrder['calls'][number]];
+    const h1 = hash32(`tx-${f.order.orderId}`);
+    const h2 = hash32(`fee-${f.order.orderId}`);
+    chainReceipts.set(h1, ok([depositLog(f.amountIn, f.order.relayRequestId as Hex, { native: true })]));
+    chainReceipts.set(h2, ok());
+    chainTxs.set(h1, { to: dep.to, value: BigInt(dep.value), input: dep.data, from: BUYER, chainId: 4663 });
+    chainTxs.set(h2, { to: fee.to, value: BigInt(fee.value), input: fee.data, from: BUYER, chainId: 4663 });
+    await submitTx(f.order.orderId, [h1, h2]);
+  } else await builtAndSubmitted(f, ok(goodLogs(f)));
+  expect(await advanceOrder(f.order.orderId)).toBe('landed');
+}
+
 async function forceStatus(id: string, path: OrderStatus[]): Promise<void> {
   for (let i = 1; i < path.length; i++)
     await transition(id, path[i - 1] as OrderStatus, path[i] as OrderStatus, { actor: 'worker' });
@@ -282,7 +368,10 @@ describe('state machine', () => {
       for (const to of all) {
         const legal = TRANSITIONS[from].includes(to);
         const actor = from === 'review' ? 'owner' : 'worker';
-        const proof = { relayRefund: RELAY_REFUND_ONLY.has(`${from}>${to}`) };
+        const proof = {
+          relayRefund: RELAY_REFUND_ONLY.has(`${from}>${to}`),
+          attachedPayment: `${from}>${to}` === 'review>landed',
+        };
         if (legal) expect(() => assertTransition(from, to, actor, proof)).not.toThrow();
         else expect(() => assertTransition(from, to, actor, proof)).toThrow(IllegalTransition);
       }
@@ -434,36 +523,53 @@ describe('recordBuiltOrder', () => {
 });
 
 describe('submitTx (POST /v1/checkout/:id/submitted)', () => {
-  test('validates, is idempotent, refuses a second hash while one is pending', async () => {
+  test('validates, is idempotent, and never refuses a later hash (hints, r1b-money-02)', async () => {
     const f = await makeOrder();
     await recordBuiltOrder(f.order);
     await expect(submitTx(f.order.orderId, '0x1234')).rejects.toThrow(AppError);
     const tx = hash32('a');
-    expect((await submitTx(f.order.orderId, tx)).duplicate).toBe(false);
-    expect((await submitTx(f.order.orderId, tx)).duplicate).toBe(true);
-    await expect(submitTx(f.order.orderId, hash32('b'))).rejects.toThrow('Do not pay again');
+    expect(await submitTx(f.order.orderId, tx)).toMatchObject({ duplicate: false, stored: true });
+    expect(await submitTx(f.order.orderId, tx)).toMatchObject({ duplicate: true, stored: false });
+    // a second, different hash is just another place to look
+    expect(await submitTx(f.order.orderId, hash32('b'))).toMatchObject({ duplicate: false, stored: true });
   });
-  test('USDG takes one hash (batch) or two (deposit, fee); ETH takes two (in any order, idempotent)', async () => {
+  test('one or two hashes per post, any asset; at most PAYMENT_HINTS_MAX kept, the oldest dropped', async () => {
     const f = await makeOrder();
     await recordBuiltOrder(f.order);
     await expect(submitTx(f.order.orderId, [hash32('1'), hash32('2'), hash32('3')])).rejects.toThrow(
       AppError,
     );
+    await expect(submitTx(f.order.orderId, [hash32('1'), hash32('1')])).rejects.toThrow(AppError);
     expect((await submitTx(f.order.orderId, [hash32('1'), hash32('2')])).duplicate).toBe(false);
     const e = await makeOrder({ payWith: 'ETH' });
     await recordBuiltOrder(e.order);
-    await expect(submitTx(e.order.orderId, hash32('e1'))).rejects.toThrow('two transactions');
-    await expect(submitTx(e.order.orderId, [hash32('e1'), hash32('e1')])).rejects.toThrow(AppError);
-    expect((await submitTx(e.order.orderId, [hash32('e1'), hash32('e2')])).duplicate).toBe(false);
+    expect((await submitTx(e.order.orderId, hash32('e1'))).stored).toBe(true);
+    expect((await submitTx(e.order.orderId, [hash32('e1'), hash32('e2')])).stored).toBe(true);
     expect((await submitTx(e.order.orderId, [hash32('e2'), hash32('e1')])).duplicate).toBe(true);
+    for (let i = 0; i < 8; i++) await submitTx(f.order.orderId, hash32(`junk${i}`));
+    const kept = await liveHints({ orderId: f.order.orderId });
+    expect(kept.length).toBe(config.PAYMENT_HINTS_MAX);
+    expect(kept.map((h) => h.txHash)).toContain(hash32('junk7'));
   });
-  test('a hash already used by another order is refused', async () => {
+  test('the same hash may be reported for two orders: claims, not hints, decide who it pays', async () => {
     const f1 = await makeOrder();
     const f2 = await makeOrder();
     await recordBuiltOrder(f1.order);
     await recordBuiltOrder(f2.order);
-    await submitTx(f1.order.orderId, hash32('same'));
-    await expect(submitTx(f2.order.orderId, hash32('same'))).rejects.toThrow('another order');
+    expect((await submitTx(f1.order.orderId, hash32('same'))).stored).toBe(true);
+    expect((await submitTx(f2.order.orderId, hash32('same'))).stored).toBe(true);
+  });
+  test('posts past the per-minute budget are accepted but not stored; an order not waiting stores nothing', async () => {
+    const f = await makeOrder();
+    await recordBuiltOrder(f.order);
+    const results = [];
+    for (let i = 0; i < config.PAYMENT_HINTS_PER_MIN + 3; i++)
+      results.push(await submitTx(f.order.orderId, hash32(`flood${i}`)));
+    expect(results.filter((r) => r.stored).length).toBe(config.PAYMENT_HINTS_PER_MIN);
+    const g = await makeOrder();
+    await recordBuiltOrder(g.order);
+    await forceStatus(g.order.orderId, ['built', 'expired']);
+    expect((await submitTx(g.order.orderId, hash32('late'))).stored).toBe(false);
   });
   test('unknown order is NOT_FOUND', async () => {
     await expect(submitTx(`ord_${'0'.repeat(32)}`, hash32('x'))).rejects.toThrow('not found');
@@ -608,13 +714,13 @@ describe('advance: built', () => {
     expect(op?.open).toBe(false);
     expect(op?.txState).toBe('landed');
   });
-  test('ETH: two exact txs land the order; ledger keeps wei beside USD', async () => {
+  test('ETH: the native deposit event plus the exact fee transaction land the order; ledger keeps wei', async () => {
     const e = await makeOrder({ payWith: 'ETH' });
     await recordBuiltOrder(e.order);
     const [dep, fee] = e.order.calls as [CheckoutOrder['calls'][number], CheckoutOrder['calls'][number]];
     const h1 = hash32('eth-dep');
     const h2 = hash32('eth-fee');
-    chainReceipts.set(h1, ok());
+    chainReceipts.set(h1, ok([depositLog(e.amountIn, e.order.relayRequestId as Hex, { native: true })]));
     chainReceipts.set(h2, ok());
     chainTxs.set(h1, { to: dep.to, value: BigInt(dep.value), input: dep.data, from: BUYER, chainId: 4663 });
     await submitTx(e.order.orderId, [h2, h1]);
@@ -629,42 +735,50 @@ describe('advance: built', () => {
     expect(deposit?.asset).toBe('ETH');
     expect(deposit?.assetAmt).toBe(e.amountIn);
     expect(deposit?.debit).toBe(52_330_000n);
+    const claims = await claimsForOrder(e.order.orderId);
+    expect(claims.map((c) => [c.kind, c.txHash, c.logIndex]).sort()).toEqual([
+      ['deposit', h1, 0],
+      ['fee', h2, -1],
+    ]);
   });
-  test('ETH: a fee tx with the wrong value is refused and the order stays built', async () => {
+  test('ETH: a fee tx with the wrong value does not land; the order stays built', async () => {
     const e = await makeOrder({ payWith: 'ETH' });
     await recordBuiltOrder(e.order);
     const [dep, fee] = e.order.calls as [CheckoutOrder['calls'][number], CheckoutOrder['calls'][number]];
     const h1 = hash32('d');
     const h2 = hash32('f');
-    chainReceipts.set(h1, ok());
+    chainReceipts.set(h1, ok([depositLog(e.amountIn, e.order.relayRequestId as Hex, { native: true })]));
     chainReceipts.set(h2, ok());
     chainTxs.set(h1, { to: dep.to, value: BigInt(dep.value), input: dep.data, from: BUYER, chainId: 4663 });
     chainTxs.set(h2, { to: fee.to, value: 1n, input: '0x', from: BUYER, chainId: 4663 });
     await submitTx(e.order.orderId, [h1, h2]);
     expect(await advanceOrder(e.order.orderId)).toBe('built');
-    const [op] = await getDb().select().from(builtOps).where(eq(builtOps.orderId, e.order.orderId));
-    expect(op?.txState).toBe('refused');
-    expect(op?.txReason).toBe('fee_tx_mismatch');
+    expect(await claimsForOrder(e.order.orderId)).toEqual([]);
   });
-  test('USDG sent one by one: deposit and fee receipts are checked together and land', async () => {
+  test('USDG sent one by one: the deposit and the lone fee transfer land together', async () => {
     const f = await makeOrder();
     await recordBuiltOrder(f.order);
-    const [dep, fee] = goodLogs(f) as [Log<bigint, number, false>, Log<bigint, number, false>];
-    chainReceipts.set(hash32('dep'), ok([dep]));
-    chainReceipts.set(hash32('fee'), ok([fee]));
+    const [toDep, depEvent, fee] = goodLogs(f) as Log<bigint, number, false>[];
+    chainReceipts.set(
+      hash32('dep'),
+      ok([toDep as Log<bigint, number, false>, depEvent as Log<bigint, number, false>]),
+    );
+    chainReceipts.set(hash32('fee'), ok([fee as Log<bigint, number, false>]));
     await submitTx(f.order.orderId, [hash32('dep'), hash32('fee')]);
     expect(await advanceOrder(f.order.orderId)).toBe('landed');
   });
   test('USDG sent one by one: only the deposit, or a reverted fee tx, does not land', async () => {
     const f = await makeOrder();
     await recordBuiltOrder(f.order);
-    const [dep] = goodLogs(f) as [Log<bigint, number, false>];
-    chainReceipts.set(hash32('dep2'), ok([dep]));
+    const [toDep, depEvent] = goodLogs(f) as Log<bigint, number, false>[];
+    chainReceipts.set(
+      hash32('dep2'),
+      ok([toDep as Log<bigint, number, false>, depEvent as Log<bigint, number, false>]),
+    );
     chainReceipts.set(hash32('fee2'), { status: 'reverted', logs: [], blockNumber: 11n });
     await submitTx(f.order.orderId, [hash32('dep2'), hash32('fee2')]);
     expect(await advanceOrder(f.order.orderId)).toBe('built');
-    const [op] = await getDb().select().from(builtOps).where(eq(builtOps.orderId, f.order.orderId));
-    expect(op?.txState).toBe('reverted');
+    expect(await claimsForOrder(f.order.orderId)).toEqual([]);
   });
   test('no receipt yet: stays built', async () => {
     const f = await makeOrder();
@@ -676,34 +790,47 @@ describe('advance: built', () => {
       'wrong amount',
       (f: Fixture) => [
         transferLog(USDG, BUYER, DEPOSITORY, f.amountIn - 1n),
-        goodLogs(f)[1] as Log<bigint, number, false>,
+        depositLog(f.amountIn - 1n, f.order.relayRequestId as Hex),
+        transferLog(USDG, BUYER, FEE_SAFE, f.fee),
       ],
     ],
     [
-      'wrong recipient',
+      'another order id',
       (f: Fixture) => [
-        transferLog(USDG, BUYER, OTHER, f.amountIn),
-        goodLogs(f)[1] as Log<bigint, number, false>,
+        transferLog(USDG, BUYER, DEPOSITORY, f.amountIn),
+        depositLog(f.amountIn, hash32('someone else')),
+        transferLog(USDG, BUYER, FEE_SAFE, f.fee),
       ],
     ],
-    ['missing fee', (f: Fixture) => [goodLogs(f)[0] as Log<bigint, number, false>]],
+    [
+      'another depositor',
+      (f: Fixture) => [
+        transferLog(USDG, OTHER, DEPOSITORY, f.amountIn),
+        depositLog(f.amountIn, f.order.relayRequestId as Hex, { from: OTHER }),
+        transferLog(USDG, BUYER, FEE_SAFE, f.fee),
+      ],
+    ],
+    [
+      'a Transfer to the depository but no deposit event',
+      (f: Fixture) => [
+        transferLog(USDG, BUYER, DEPOSITORY, f.amountIn),
+        transferLog(USDG, BUYER, FEE_SAFE, f.fee),
+      ],
+    ],
+    ['missing fee', (f: Fixture) => (goodLogs(f) as Log<bigint, number, false>[]).slice(0, 2)],
   ] as const) {
-    test(`${name}: refused, stays built, warning alert, buyer may submit again`, async () => {
+    test(`${name}: does not land, stays built, the buyer may report again`, async () => {
       const f = await makeOrder();
-      await builtAndSubmitted(f, ok(logs(f)));
+      await builtAndSubmitted(f, ok(logs(f) as Log<bigint, number, false>[]));
       expect(await advanceOrder(f.order.orderId)).toBe('built');
-      const [op] = await getDb().select().from(builtOps).where(eq(builtOps.orderId, f.order.orderId));
-      expect(op?.txState).toBe('refused');
-      expect(alerts.some((a) => a.level === 'warning')).toBe(true);
-      expect((await submitTx(f.order.orderId, hash32('retry'))).duplicate).toBe(false);
+      expect(await claimsForOrder(f.order.orderId)).toEqual([]);
+      expect((await submitTx(f.order.orderId, hash32('retry'))).stored).toBe(true);
     });
   }
-  test('reverted: stays built, then expires at invoice expiry', async () => {
+  test('reverted: stays built, then expires at invoice expiry (past the tail)', async () => {
     const f = await makeOrder();
     await builtAndSubmitted(f, { status: 'reverted', logs: [], blockNumber: 1n });
     expect(await advanceOrder(f.order.orderId)).toBe('built');
-    const [op] = await getDb().select().from(builtOps).where(eq(builtOps.orderId, f.order.orderId));
-    expect(op?.txState).toBe('reverted');
     now = () => f.order.invoiceExpiresAt + 1;
     expect(await advanceOrder(f.order.orderId)).toBe('expired');
   });
@@ -714,11 +841,13 @@ describe('advance: built', () => {
     now = () => f.order.invoiceExpiresAt + 1;
     expect(await advanceOrder(f.order.orderId)).toBe('expired');
   });
-  test('invoice paid with no landed payment of ours: review, not expired', async () => {
+  test('invoice paid with no landed payment of ours: review past the tail, not expired', async () => {
     const f = await makeOrder();
     await recordBuiltOrder(f.order);
     await mockControl.markPaid(f.order.invoiceId);
     now = () => f.order.invoiceExpiresAt + 1;
+    expect(await advanceOrder(f.order.orderId)).toBe('built');
+    now = () => f.order.invoiceExpiresAt + (orderSettings.stuckSec + 1) * 1000;
     expect(await advanceOrder(f.order.orderId)).toBe('review');
     expect((await getOrder(f.order.orderId))?.reviewReason).toBe('paid_without_landed_payment');
   });
@@ -733,13 +862,37 @@ describe('advance: built', () => {
     expect(row?.supportId).toMatch(/^sup_/);
     expect(alerts).toContainEqual({ key: `order-review:${f.order.orderId}`, level: 'critical' });
   });
-  test('submitted tx never found long after expiry: review (do not pay again)', async () => {
+  test('a reported hash never mined is dead after PAYMENT_HINT_DEAD_SEC: the order expires (junk never holds it)', async () => {
     const f = await makeOrder();
     await builtAndSubmitted(f);
+    expect(await advanceOrder(f.order.orderId)).toBe('built'); // fresh hint: still waiting on it
+    now = () => f.order.invoiceExpiresAt + 1;
+    expect(await advanceOrder(f.order.orderId)).toBe('expired');
+  });
+  test('a fresh hint at expiry holds the order through the tail, then it expires', async () => {
+    const f = await makeOrder();
+    await recordBuiltOrder(f.order);
+    now = () => f.order.invoiceExpiresAt - 1000;
+    await submitTx(f.order.orderId, hash32('late-hint'));
     now = () => f.order.invoiceExpiresAt + 1;
     expect(await advanceOrder(f.order.orderId)).toBe('built');
     now = () => f.order.invoiceExpiresAt + (orderSettings.stuckSec + 1) * 1000;
-    expect(await advanceOrder(f.order.orderId)).toBe('review');
+    expect(await advanceOrder(f.order.orderId)).toBe('expired');
+  });
+  test('nobody reported the payment: past the grace time the worker finds it by its deposit id', async () => {
+    const f = await makeOrder();
+    await recordBuiltOrder(f.order);
+    chainReceipts.set(hash32('unreported'), ok(goodLogs(f)));
+    expect(await advanceOrder(f.order.orderId)).toBe('built'); // inside the grace time: hints only
+    now = () => Date.now() + (config.PAYMENT_SCAN_GRACE_SEC + 1) * 1000;
+    expect(await advanceOrder(f.order.orderId)).toBe('landed');
+    const [audit] = await getDb()
+      .select()
+      .from(auditLog)
+      .where(eq(auditLog.orderId, f.order.orderId))
+      .orderBy(sql`${auditLog.id} desc`)
+      .limit(1);
+    expect((audit?.detail as { source?: string } | undefined)?.source).toBe('logs');
   });
 });
 
@@ -1049,8 +1202,7 @@ describe('worker', () => {
 describe('owner refund', () => {
   async function inReview(payWith: 'USDG' | 'ETH' = 'USDG'): Promise<Fixture> {
     const f = await makeOrder({ payWith });
-    await recordBuiltOrder(f.order);
-    await forceStatus(f.order.orderId, ['built', 'landed']);
+    await payOnChain(f);
     relayState = 'failure';
     expect(await advanceOrder(f.order.orderId)).toBe('review');
     return f;
@@ -1059,7 +1211,8 @@ describe('owner refund', () => {
     const f = await inReview();
     const row = await getOrder(f.order.orderId);
     if (!row) throw new Error('missing');
-    const plan = refundPlan(row, { usdg: USDG, chainId: 4663, safe: FEE_SAFE, nonce: 3n });
+    const ev = await refundEvidence(row.id);
+    const plan = refundPlan(row, { usdg: USDG, chainId: 4663, safe: FEE_SAFE, nonce: 3n }, ev);
     expect(BigInt(plan.amountMicros)).toBe(f.amountIn + f.fee);
     expect(plan.buyer.toLowerCase()).toBe(BUYER);
     expect(plan.safeTx.to.toLowerCase()).toBe(USDG.toLowerCase());
@@ -1067,10 +1220,13 @@ describe('owner refund', () => {
     expect(decoded.functionName).toBe('transfer');
     expect(decoded.args).toEqual([plan.buyer, f.amountIn + f.fee]);
     expect(plan.safeTxHash).toMatch(/^0x[0-9a-f]{64}$/);
-    expect(refundPlan(row, { usdg: USDG, chainId: 4663, safe: FEE_SAFE, nonce: null }).safeTxHash).toBeNull();
+    expect(
+      refundPlan(row, { usdg: USDG, chainId: 4663, safe: FEE_SAFE, nonce: null }, ev).safeTxHash,
+    ).toBeNull();
     expect(
       BigInt(
-        refundPlan(row, { usdg: USDG, chainId: 4663, safe: null, nonce: null, feeToo: false }).amountMicros,
+        refundPlan(row, { usdg: USDG, chainId: 4663, safe: null, nonce: null, feeToo: false }, ev)
+          .amountMicros,
       ),
     ).toBe(f.amountIn);
   });
@@ -1078,7 +1234,11 @@ describe('owner refund', () => {
     const f = await inReview('ETH');
     const row = await getOrder(f.order.orderId);
     if (!row) throw new Error('missing');
-    const plan = refundPlan(row, { usdg: USDG, chainId: 4663, safe: FEE_SAFE, nonce: 0n });
+    const plan = refundPlan(
+      row,
+      { usdg: USDG, chainId: 4663, safe: FEE_SAFE, nonce: 0n },
+      await refundEvidence(row.id),
+    );
     expect(plan.amountMicros).toBe(f.order.totalMicros);
     expect(plan.paidWith).toBe('ETH');
     expect(plan.safeTx.to.toLowerCase()).toBe(USDG.toLowerCase());

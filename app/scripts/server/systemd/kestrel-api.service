@@ -3,6 +3,12 @@ Description=Kestrel API (Bun, src/bin/server.ts, ROLE=api, 127.0.0.1:8080 behind
 After=network-online.target postgresql.service redis-server.service
 Wants=network-online.target
 PartOf=kestrel.target
+# r1b-ops-07: when restarts keep failing (10 starts in 10 minutes) systemd marks the unit failed and starts the alert
+# unit, which posts without Redis, Postgres or the app (kestrel-watch.sh unit-failed). Without a start limit
+# RestartSec=5 would retry forever and OnFailure would never fire.
+StartLimitIntervalSec=600
+StartLimitBurst=10
+OnFailure=kestrel-alert@%n.service
 
 [Service]
 Type=simple

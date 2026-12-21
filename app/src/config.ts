@@ -62,6 +62,11 @@ const envSchema = z.object({
       'WEB_ORIGINS: exact origins only',
     ),
   ALERT_WEBHOOK_URL: z.string().default(''),
+  /** The worker touches this file every 30 s (kestrel-watch alerts when it goes quiet). Empty: no heartbeat. */
+  WORKER_HEARTBEAT_FILE: z.string().default(''),
+  /** Wind-down switch: while this file exists (or ORDERS_CLOSED=true), every order-creating route answers 503. */
+  ORDERS_CLOSED_FILE: z.string().default('/etc/kestrel/ORDERS_CLOSED'),
+  ORDERS_CLOSED: boolean(false),
 
   // Verified on chain 2026-12-19 (research/rhc-facts-2026-12-19.md).
   USDG_ADDRESS: address.default('0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168'),
@@ -69,6 +74,17 @@ const envSchema = z.object({
   FEE_SAFE_ADDRESS: optionalAddress,
   /** KestrelCheckout on this chain. Set: USDG orders also offer the one-transaction permit path. Empty: batch only. */
   CHECKOUT_ADDRESS: optionalAddress,
+  // Payment attribution (security review r1b-money-01..03): reported hashes are hints; the worker finds the payment.
+  /** Blocks back from the head the worker searches for an order's Relay deposit (the public RPC keeps ~10 minutes). */
+  PAYMENT_SCAN_BLOCKS: z.coerce.number().int().min(10).max(100_000).default(2400),
+  /** Seconds after the order is built before the worker searches the chain itself (hints are read at once). */
+  PAYMENT_SCAN_GRACE_SEC: z.coerce.number().int().min(0).max(3600).default(30),
+  /** Live transaction hash hints kept per order or batch (the oldest unproven one is dropped past this). */
+  PAYMENT_HINTS_MAX: z.coerce.number().int().min(1).max(20).default(5),
+  /** Hint posts per order or batch per minute; past it the post is still accepted (202) but not stored. */
+  PAYMENT_HINTS_PER_MIN: z.coerce.number().int().min(1).max(600).default(20),
+  /** A hint with no transaction on chain after this many seconds is dead (never read again). */
+  PAYMENT_HINT_DEAD_SEC: z.coerce.number().int().min(10).max(86_400).default(120),
 
   // Todo 02: card Provider (spec section 2). Mock until a Provider is chosen (BACKLOG C1).
   PROVIDER_MODE: z.enum(['mock', 'live']).default('mock'),
@@ -134,6 +150,16 @@ const envSchema = z.object({
         .map((x) => x.trim().toUpperCase())
         .filter(Boolean),
     ),
+  /** OFAC SDN list: older than this many days (from its last successful download, or the committed snapshot's date)
+   * refuses new quotes while fail-closed is on. */
+  SANCTIONS_MAX_AGE_DAYS: z.coerce.number().int().min(1).max(90).default(7),
+  /** A stale list refuses quotes. Unset: true in production, false elsewhere. */
+  SANCTIONS_FAIL_CLOSED: z
+    .enum(['', 'true', 'false'])
+    .default('')
+    .transform((v) => (v === '' ? null : v === 'true')),
+  /** A downloaded list smaller than the loaded one by more than this percent is refused (and alerts) instead of loaded. */
+  SANCTIONS_MAX_SHRINK_PCT: z.coerce.number().int().min(0).max(100).default(10),
   /** Velocity per buyer wallet, recipient email, and client IP, per rolling 24 h. */
   VELOCITY_CARDS_PER_DAY: z.coerce.number().int().min(1).max(10_000).default(10),
   VELOCITY_USD_PER_DAY: z.coerce.bigint().positive().default(2_000_000_000n),

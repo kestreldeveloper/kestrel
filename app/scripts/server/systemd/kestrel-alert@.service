@@ -1,0 +1,23 @@
+[Unit]
+Description=Kestrel alert: %i failed and systemd stopped restarting it
+Documentation=file:///usr/local/lib/kestrel/kestrel-watch.sh
+# started by OnFailure= in kestrel-api.service and kestrel-worker.service; posts through the same script and state as
+# kestrel-watch (same alert key), so a crash is one message, then one all-clear when the watch sees it back
+
+[Service]
+Type=oneshot
+User=kestrel-watch
+Group=kestrel-watch
+EnvironmentFile=/etc/kestrel/api.env
+EnvironmentFile=-/etc/kestrel/watch.env
+Environment=KESTREL_WATCH_STATE=/var/lib/kestrel-watch
+StateDirectory=kestrel-watch
+StateDirectoryMode=0750
+ExecStart=/usr/local/lib/kestrel/kestrel-watch.sh unit-failed %i
+TimeoutStartSec=50
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+MemoryMax=64M

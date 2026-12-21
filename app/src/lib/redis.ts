@@ -16,8 +16,33 @@ export function getRedis(): Redis {
   return shared;
 }
 
+/**
+ * A connection that never waits for Redis: no offline queue and one retry per command, so a command fails at once
+ * while Redis is down instead of queueing for ever. For alert markers and health probes only (never for jobs).
+ */
+export function createFastRedis(url: string = config.REDIS_URL): Redis {
+  const redis = new Redis(url, {
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: false,
+    connectTimeout: 1000,
+    lazyConnect: false,
+    retryStrategy: (times) => Math.min(times * 500, 5000),
+  });
+  redis.on('error', () => {}); // the caller sees the failed command; the outage itself is logged by the app client
+  return redis;
+}
+
+let fast: Redis | undefined;
+export function getFastRedis(): Redis {
+  fast ??= createFastRedis();
+  return fast;
+}
+
 export async function closeRedis(): Promise<void> {
   const r = shared;
+  const f = fast;
   shared = undefined;
+  fast = undefined;
+  f?.disconnect();
   if (r) await r.quit();
 }

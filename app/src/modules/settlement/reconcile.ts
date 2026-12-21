@@ -1,4 +1,4 @@
-import { and, gte, inArray, lt, or } from 'drizzle-orm';
+import { and, eq, gte, inArray, lt, or } from 'drizzle-orm';
 import { type DbOrTx, getDb } from '../../db/client';
 import {
   builtOps,
@@ -6,6 +6,7 @@ import {
   ledgerEntries,
   type OrderStatus,
   orders,
+  paymentClaims,
   providerEvents,
   receipts,
   refunds,
@@ -51,6 +52,8 @@ export type ReconcileReport = {
     byStatus: Partial<Record<OrderStatus, number>>;
     ledgerRows: number;
     receipts: number;
+    /** On-chain payment claims (payment_claims) of the orders in the window. */
+    claims: number;
     invoicesChecked: number;
     ordersWithoutReceipt: number;
     relayRefundsClosed: number;
@@ -291,9 +294,43 @@ export async function runReconcile(
   const refundsBy = byOrder(refundRows);
   const byStatus: Partial<Record<OrderStatus, number>> = {};
 
+  // r1b-money-08: every deposit: / fee: posting must rest on an on-chain log claimed by that order (a batch row's fee
+  // on its batch's fee claim), and no claimed log may lack its posting.
+  const claimRows = ids.length
+    ? await db.select().from(paymentClaims).where(inArray(paymentClaims.orderId, ids))
+    : [];
+  const batchIds = [...new Set(windowOrders.map((o) => o.batchId).filter((b): b is string => !!b))];
+  const batchFees = batchIds.length
+    ? await db
+        .select()
+        .from(paymentClaims)
+        .where(and(inArray(paymentClaims.batchId, batchIds), eq(paymentClaims.kind, 'fee')))
+    : [];
+  const claimsBy = new Map<string, { deposit: number; fee: number }>();
+  for (const c of claimRows) {
+    const e = claimsBy.get(c.orderId as string) ?? { deposit: 0, fee: 0 };
+    e[c.kind] += 1;
+    claimsBy.set(c.orderId as string, e);
+  }
+  const batchHasFee = new Set(batchFees.map((c) => c.batchId));
   for (const o of windowOrders) {
     byStatus[o.status] = (byStatus[o.status] ?? 0) + 1;
     checkOrderLedger(o, ledgerBy.get(o.id) ?? [], mismatches);
+    const refs = new Set((ledgerBy.get(o.id) ?? []).map((r) => r.entryRef.split(':')[0]));
+    const got = claimsBy.get(o.id) ?? { deposit: 0, fee: 0 };
+    const feeClaimed = got.fee > 0 || (!!o.batchId && batchHasFee.has(o.batchId));
+    if (refs.has('deposit') && got.deposit === 0)
+      mismatches.push({
+        kind: 'ledger_posting_without_claim',
+        orderId: o.id,
+        detail: { posting: 'deposit' },
+      });
+    if (refs.has('fee') && !feeClaimed)
+      mismatches.push({ kind: 'ledger_posting_without_claim', orderId: o.id, detail: { posting: 'fee' } });
+    if (got.deposit > 1 || got.fee > 1)
+      mismatches.push({ kind: 'claims_more_than_one', orderId: o.id, detail: { ...got } });
+    if (got.deposit > 0 && !refs.has('deposit'))
+      mismatches.push({ kind: 'claim_without_posting', orderId: o.id, detail: { claim: 'deposit' } });
     const rs = refundsBy.get(o.id) ?? [];
     if (o.status === 'refunded' && rs.length !== 1)
       mismatches.push({ kind: 'refunded_without_refund_row', orderId: o.id, detail: { rows: rs.length } });
@@ -495,6 +532,7 @@ export async function runReconcile(
       byStatus,
       ledgerRows: ledgerRows.length,
       receipts: receiptRows.length,
+      claims: claimRows.length,
       invoicesChecked,
       ordersWithoutReceipt: withoutReceipt.length,
       relayRefundsClosed,
