@@ -11,6 +11,10 @@ import { isOrderCreating, ORDER_CREATING_ROUTES, windDownSettings } from './wind
 
 /** POST routes that stay open while closed: open orders settle, members sign in, orgs are managed. */
 const STAYS_OPEN = [
+  // recipients open cards that were already paid for
+  '/v1/card-link/code',
+  '/v1/card-link/open',
+  '/v1/card-link/details',
   '/v1/webhooks/provider',
   '/v1/checkout/:id/submitted',
   // the second payment of a two-step card completes an order already paid for (its card is issued)
