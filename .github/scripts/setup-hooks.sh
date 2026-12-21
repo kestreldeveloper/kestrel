@@ -5,8 +5,13 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 git config core.hooksPath .githooks
+found=""
 for h in pre-commit commit-msg pre-push; do
-  [ -f ".githooks/$h" ] || { echo "setup-hooks: .githooks/$h is missing" >&2; exit 1; }
-  chmod +x ".githooks/$h"
+  if [ ! -f ".githooks/$h" ]; then
+    # the commit message guard is not part of every copy of this repository; the other two are required
+    [ "$h" = commit-msg ] && continue
+    echo "setup-hooks: .githooks/$h is missing" >&2; exit 1
+  fi
+  chmod +x ".githooks/$h"; found="$found $h"
 done
-echo "setup-hooks: core.hooksPath=$(git config core.hooksPath); hooks: pre-commit commit-msg pre-push"
+echo "setup-hooks: core.hooksPath=$(git config core.hooksPath); hooks:$found"
