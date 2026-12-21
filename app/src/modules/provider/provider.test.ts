@@ -131,8 +131,18 @@ describe('mode and live safety', () => {
       checkProviderMode({ nodeEnv: 'development', mode: 'mock', apiKey: '', liveWrites: true }).writes,
     ).toBe(false);
   });
-  test('live provider sends nothing until a Provider is chosen; writes off refuses first', async () => {
-    await rejects(liveProvider.catalog(), 'not_sent', 'PROVIDER_NOT_CHOSEN');
+  test('live provider (izipay, D7): writes off refuses invoice, issue and cancel first', async () => {
+    expect(liveProvider.kind).toBe('live');
+    await rejects(
+      liveProvider.createInvoice({
+        productId: 'mastercard_online',
+        amountMicros: usd(50),
+        recipientEmail: 'a@example.com',
+        idemKey: 'ord_1',
+      }),
+      'not_sent',
+    );
+    await rejects(liveProvider.cancel('card_1'), 'not_sent');
     const err = await liveProvider.issue('inv_1', 'k').catch((e: ProviderError) => e);
     expect((err as ProviderError).reason).toBe('writes_off');
     expect(() => assertWritesAllowed()).toThrow(ProviderError);

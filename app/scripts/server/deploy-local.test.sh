@@ -45,7 +45,7 @@ mkdir -p "$ROOT/opt/kestrel/releases" "$ROOT/opt/kestrel/bin" "$ROOT/etc/kestrel
 cp -R "$HERE/." "$PIN/"
 section() { awk -v want="## file: $1" '/^## file: /{on=($0==want); next} on' "$HERE/env.example"; }
 printf 'DATABASE_URL=postgres://kestrel:x@127.0.0.1:5432/kestrel\nREDIS_URL=redis://127.0.0.1:6379/0\n' >"$ROOT/etc/kestrel/db.env"
-section api.env | sed 's/__DOMAIN__/example.test/g; s/^#OWNER ALERT_WEBHOOK_URL=/ALERT_WEBHOOK_URL=https:\/\/hooks.example.test\/x/; s/^#OWNER FEE_SAFE_ADDRESS=/FEE_SAFE_ADDRESS=0x000000000000000000000000000000000000dEaD/; s/^#OWNER RECEIPT_ANCHOR_ADDRESS=/RECEIPT_ANCHOR_ADDRESS=0x000000000000000000000000000000000000bEEF/' >"$ROOT/etc/kestrel/api.env"
+section api.env | sed 's/__DOMAIN__/example.test/g; s/^#OWNER ALERT_WEBHOOK_URL=/ALERT_WEBHOOK_URL=https:\/\/hooks.example.test\/x/; s/^#OWNER FEE_SAFE_ADDRESS=/FEE_SAFE_ADDRESS=0x000000000000000000000000000000000000dEaD/; s/^#OWNER RECEIPT_ANCHOR_ADDRESS=/RECEIPT_ANCHOR_ADDRESS=0x000000000000000000000000000000000000bEEF/; s/^#OWNER PROVIDER_API_KEY=/PROVIDER_API_KEY=fake-test-value/; s/^#OWNER PROVIDER_API_SECRET=/PROVIDER_API_SECRET=fake-test-value/; s/^#OWNER PROVIDER_WEBHOOK_SECRET=/PROVIDER_WEBHOOK_SECRET=fake-test-value/; s/^#OWNER IZIPAY_CARDHOLDER_EMAILS=/IZIPAY_CARDHOLDER_EMAILS=cards1@example.test/' >"$ROOT/etc/kestrel/api.env"
 section worker.env | sed 's/^#OWNER ANCHORER_KEYSTORE_FILE=/ANCHORER_KEYSTORE_FILE=\/etc\/kestrel\/anchorer\/keystore.json/; s/^#OWNER ANCHORER_PASSWORD_FILE=/ANCHORER_PASSWORD_FILE=\/etc\/kestrel\/anchorer\/password/' >"$ROOT/etc/kestrel/worker.env"
 cp "$ROOT/etc/kestrel/api.env" "$T/api.env.good"
 cat >"$BIN/systemctl" <<EOF

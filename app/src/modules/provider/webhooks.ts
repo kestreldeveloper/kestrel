@@ -28,7 +28,8 @@ export function sanitizeEvent(value: unknown): ProviderEvent {
   if (!identifier(eventId) || typeof type !== 'string' || !/^[a-z][a-z0-9_.]{1,63}$/.test(type))
     throw new Error('bad event');
   const cardId = data.card_id ?? data.cardId;
-  const invoiceId = data.invoice_id ?? data.invoiceId;
+  // izipay (D7): Kestrel's invoice id is the izipay card id, so a card event also names its invoice
+  const invoiceId = data.invoice_id ?? data.invoiceId ?? cardId;
   return {
     eventId,
     type,
@@ -49,7 +50,9 @@ export function providerWebhooks(app: Hono<Env>): void {
       throw new AppError('VALIDATION', 'Payload too large.', 413);
     const raw = Buffer.from(await c.req.arrayBuffer());
     if (raw.length > MAX_BODY) throw new AppError('VALIDATION', 'Payload too large.', 413);
-    if (!verifyWebhook(webhookSettings.secret(), raw, c.req.header('x-provider-signature')))
+    // izipay signs the raw body in X-Izipay-Signature (X-Izipay-Timestamp is not signed)
+    const signature = c.req.header('x-izipay-signature') ?? c.req.header('x-provider-signature');
+    if (!verifyWebhook(webhookSettings.secret(), raw, signature))
       throw new AppError('UNAUTHENTICATED', 'Invalid signature.');
     let event: ProviderEvent;
     try {

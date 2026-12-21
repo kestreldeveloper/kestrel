@@ -4,12 +4,15 @@ import { currentLane, laneWindows, takePermit } from '../../lib/upstream';
 import { parseProviderJson, readLimited, record, sha256, signRequest } from './domain';
 import { ProviderError } from './types';
 
+export const IZIPAY_BASE_URL = 'https://izipay.me/api/v1';
+
 // Signed HTTP client for the live Provider (ported from the earlier card project). Never reached in mock mode.
 
 /** Injectable for tests; production uses the global fetch. */
 export const httpSettings = {
   fetch: (input: string, init: RequestInit) => fetch(input, init),
-  baseUrl: () => config.PROVIDER_BASE_URL,
+  /** D7: izipay's one base URL for sandbox and live keys (the key prefix decides the mode). */
+  baseUrl: () => config.PROVIDER_BASE_URL || IZIPAY_BASE_URL,
   apiKey: () => secrets.PROVIDER_API_KEY,
   apiSecret: () => secrets.PROVIDER_API_SECRET,
   liveWrites: () => config.PROVIDER_LIVE_WRITES,
@@ -62,7 +65,9 @@ async function errorCode(response: Response): Promise<string | undefined> {
 }
 
 /** Codes where an earlier request with this key may still complete: never rejected, never re-keyed. */
-const IN_FLIGHT_CODES = new Set(['DUPLICATE_REQUEST', 'PENDING_REVIEW']);
+const IN_FLIGHT_CODES = new Set(['DUPLICATE_REQUEST', 'PENDING_REVIEW', 'TOPUP_PENDING_REVIEW']);
+/** izipay codes where it did not and will not act on this request (safe to refund the order). */
+const REJECTED_CODES = new Set(['DAILY_LIMIT_REACHED', 'CARD_TYPE_UNAVAILABLE', 'CARD_NOT_READY']);
 
 export async function providerRequest(
   method: 'GET' | 'POST',
@@ -116,11 +121,14 @@ export async function providerRequest(
     if (!response.ok) {
       const code = await errorCode(response);
       if (response.status === 429) {
+        // izipay's cards-per-day cap is a business answer (nothing issued), not a per-minute throttle
+        if (code === 'DAILY_LIMIT_REACHED') throw new ProviderError('rejected', 'rate', code);
         await redis.set('provider:cooldown', '1', 'EX', 60).catch(() => {});
         throw new ProviderError('unknown', 'rate', code);
       }
       if (code && IN_FLIGHT_CODES.has(code)) throw new ProviderError('unknown', 'unavailable', code);
-      const rejected = [400, 401, 403, 404, 409, 422].includes(response.status);
+      const rejected =
+        [400, 401, 403, 404, 409, 422].includes(response.status) || (!!code && REJECTED_CODES.has(code));
       throw new ProviderError(
         rejected ? 'rejected' : 'unknown',
         response.status === 400 || response.status === 422 ? 'validation' : 'unavailable',

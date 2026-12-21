@@ -51,6 +51,8 @@ const RECORD = 'cache/deployments/fork-run.json';
 const RECORD_PENDING = 'cache/deployments/fork-run-pending.json';
 const ARB_USDC: Address = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
 const CARD = 50_000_000n;
+/** FORK_RUN_PROVIDER=live: the order path uses the izipay adapter against the in-process izipay mock. */
+const LIVE_PROVIDER = process.env.FORK_RUN_PROVIDER === 'live';
 
 const fork = new Fork(FORK_URL, 4663, 'robinhood-fork');
 const a = Object.fromEntries(Object.keys(ROLE).map((r) => [r, account(r as keyof typeof ROLE)])) as Record<
@@ -404,6 +406,19 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
     CHECKOUT_ADDRESS: d.checkout,
     FEE_SAFE_ADDRESS: d.feeSafe,
     PROVIDER_MODE: 'mock',
+    // FORK_RUN_PROVIDER=live: the order path runs through the real izipay adapter, answered in process by the
+    // recorded-response mock (izipay-mock.ts). Throwaway values: the mock checks them, nothing leaves the process.
+    ...(LIVE_PROVIDER
+      ? {
+          PROVIDER_MODE: 'live',
+          PROVIDER_LIVE_WRITES: 'true',
+          PROVIDER_BASE_URL: '',
+          PROVIDER_API_KEY: 'izpk_test_fork_run_only',
+          PROVIDER_API_SECRET: 'izps_fork_run_only',
+          IZIPAY_CARDHOLDER_EMAILS: 'cards1@example.com,cards2@example.com',
+          IZIPAY_DAILY_CARD_LIMIT: '100',
+        }
+      : {}),
     ACCOUNTS_ENABLED: 'true',
     WEBAUTHN_USE_PRECOMPILE: 'false',
     SPONSOR_ENABLED: 'false',
@@ -433,6 +448,23 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
   const { relayRefundDeps } = await import('../../src/modules/orders/relay-refund');
   const { pollTopup } = await import('../../src/modules/orders/topups');
   const { mockControl } = await import('../../src/modules/provider/mock');
+  const { httpSettings } = await import('../../src/modules/provider/http');
+  const { createIzipayMock } = await import('./izipay-mock');
+  const izipay = createIzipayMock({ apiKey: 'izpk_test_fork_run_only', apiSecret: 'izps_fork_run_only' });
+  if (LIVE_PROVIDER) {
+    // every Provider call is answered in process; anything but izipay's own host is refused
+    httpSettings.fetch = (url, init) => {
+      if (!url.startsWith('https://izipay.me/api/v1/'))
+        throw new Error(`fork run: unexpected Provider URL ${url}`);
+      return izipay.fetch(url, init);
+    };
+  }
+  /** The Provider invoice is paid and the card issued (mock Provider, or izipay's card.paid then card.issued). */
+  const providerPaid = async (invoiceId: string) => {
+    if (!LIVE_PROVIDER) return mockControl.markPaid(invoiceId);
+    await izipay.control.pay(invoiceId);
+    await izipay.control.issue(invoiceId);
+  };
   const { hashOrder } = await import('../../src/modules/checkout/contract');
   const accounts = await import('../../src/modules/accounts/service');
   const { NotSponsoredError } = await import('../../src/modules/accounts/bundler');
@@ -440,12 +472,37 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
   const { setUsePrecompile, userOpHash } = await import('../../src/modules/accounts/userop');
   const { softAuthenticator } = await import('../../src/modules/accounts/testkit');
   const sdkPath = resolve(import.meta.dir, '../../../sdk/src/index.ts');
-  const sdk = (await import(sdkPath)) as Sdk;
+  const sdkReal = (await import(sdkPath)) as Sdk;
+  // Live provider: izipay's first invoice is the card's issue fee only (the face value is a second, top-up invoice
+  // izipay opens after issue), so the deposit is worth less than the card and SDK-05 refuses the fee. Each refusal is
+  // counted and recorded; the same check then runs at the 10% ceiling so the rest of the path can be exercised.
+  // Fork run only: the gap is open (README, Provider) and live writes stay off until it is closed.
+  let issueOnlyRefusals = 0;
+  const atCeiling = <T>(run: (bps?: number) => T): T => {
+    try {
+      return run(undefined);
+    } catch (e) {
+      if (!LIVE_PROVIDER || !(e instanceof Error) || !e.message.includes('fee above the Kestrel fee rate'))
+        throw e;
+      issueOnlyRefusals++;
+      return run(1000);
+    }
+  };
+  const withBps = (e: any, bps?: number) => (bps && e ? { ...e, maxFeeBps: bps } : e);
+  const sdk: Sdk = LIVE_PROVIDER
+    ? {
+        ...sdkReal,
+        verifyOrder: (o, b, f, e) => atCeiling((bps) => sdkReal.verifyOrder(o, b, f, withBps(e, bps))),
+        verifyContractOrder: (o, b, f, c, call, e) =>
+          atCeiling((bps) => sdkReal.verifyContractOrder(o, b, f, c, call, withBps(e, bps))),
+      }
+    : sdkReal;
 
   if (config.CHAIN_ID !== 4663 || config.RPC_URLS.join() !== FORK_URL)
     throw new Error('app config is not the fork');
   await runMigrations(config.DATABASE_URL);
   await getRedis().flushdb();
+  meta.provider = LIVE_PROVIDER ? 'izipay adapter, answered by the izipay mock' : 'mock';
   const relay = installRelayMock(() => ethUsdPrice8(), USDG);
   relayRefundDeps.solvers = async () => [];
   orderDeps.alert = async () => false;
@@ -459,7 +516,7 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
     const buyer = (typeof who === 'string' ? who : who.address).toLowerCase() as Address;
     const o = await createCheckout({
       buyer,
-      productId: 'visa-us-virtual',
+      productId: LIVE_PROVIDER ? 'mastercard_online' : 'visa-us-virtual',
       amountMicros: amount,
       recipientEmail: email,
       payWith,
@@ -613,7 +670,7 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
     relay.status.set(o.relayRequestId.toLowerCase(), 'success');
     const s2 = await advance(o.orderId);
     const row = await getOrder(o.orderId);
-    await mockControl.markPaid(row!.providerInvoiceId);
+    await providerPaid(row!.providerInvoiceId);
     const s3 = await advance(o.orderId);
     check(
       area,
@@ -623,7 +680,7 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
     );
     say(
       [paid.hash],
-      `landed (contract path), then bridged (Relay status mocked: success), paid and fulfilled (Provider mock); final ${s3}`,
+      `landed (contract path), then bridged (Relay status mocked: success), paid and fulfilled (${LIVE_PROVIDER ? 'izipay adapter on the izipay mock' : 'Provider mock'}); final ${s3}`,
     );
     say([replay.hash], `contract refused: ${replay.reason}; order stays ${s3}`);
     meta.permitOrder = { orderId: o.orderId, order: mode.order };
@@ -1087,6 +1144,27 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
   }
 
   meta.relayQuotesMocked = relay.quotes.length;
+  if (LIVE_PROVIDER) {
+    const st = izipay.control.state();
+    meta.izipay = {
+      cards: st.cards.length,
+      issued: st.cards.filter((c) => c.issue_status === 'issued').length,
+      requests: st.requests.length,
+      sdkIssueOnlyRefusals: issueOnlyRefusals,
+    };
+    check(
+      'provider: izipay (live adapter)',
+      'SDK-05 refuses a deposit that pays only the issue invoice',
+      'refused',
+      issueOnlyRefusals > 0 ? 'refused' : 'accepted',
+    );
+    check(
+      'provider: izipay (live adapter)',
+      'every Provider call carried a valid izipay signature (mock 401s)',
+      '0',
+      String(st.unauthorized),
+    );
+  }
   relay.restore();
   accounts.setAccountsDeps(undefined);
   await closeRedis();

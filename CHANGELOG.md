@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The live card Provider is izipay: catalog, quote with izipay's issue and top-up fees, issue invoices in USDT on BNB Chain, invoice state, issue check and card status from izipay's card record, signed webhooks in `X-Izipay-Signature`, a team cardholder-email pool with izipay's daily card limit, and refusal of anything funded from the izipay balance. Card numbers and codes stay in memory. Live writes stay off: the card's face value needs a second izipay top-up invoice that the order path does not pay yet.
 - The worker anchors every hour's receipts on ReceiptAnchor: one leaf per landed order, sealed once the hour is over (a late landing goes into the next hour, never left out), one transaction per hour signed once and only ever rebroadcast as signed, counted anchored when the safe block holds it, and it stops with an alert, never overwriting, when the chain holds a different root. Anyone can fetch a receipt's proof at `GET /v1/receipts/{orderId}/proof` and check it against the chain with the TypeScript or Python SDK.
 - The deployment record and the deploy check use Robinhood Chain's own block number (they used the parent chain's, so the check could not pass on mainnet); an owner-recorded refund must match a real USDG transfer from the fee Safe on chain.
 - A one-command fork run exercises every Kestrel transaction on a local copy of mainnet.

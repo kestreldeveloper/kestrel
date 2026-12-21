@@ -541,6 +541,20 @@ r3-auth-01, -04, -08, -09).
 - **JSON only.** The routes that read their body through `jsonBody` (auth, orgs, batches, webhooks) refuse a body sent
   with another content type (415), so a cross-site form post cannot reach them.
 
+## Card secrets (Provider)
+
+- **In memory only.** A card's number, expiry and CVV (`izipayCardDetails`, izipay `GET /cards/{id}?live=1`) and
+  card codes (izipay `card.otp`) are never stored, cached or logged: no row, Redis key, event payload or log line holds
+  them, and nothing in Kestrel routes them yet. Provider events are reduced to ids before they are stored; the logger
+  redacts `number`, `cvv`, `expMonth`, `expYear`, `codes` and `otp` at the first three depths. A test issues a card on
+  the izipay mock, reads its details, sends a webhook that carries a number and a code, logs the details on purpose,
+  then scans every Redis key, the `provider_events` table and the captured log for a card-number shape and the code.
+- **Provider keys.** The izipay key, signing secret and webhook secret are `#OWNER` lines in `/etc/kestrel/api.env`,
+  never defaults and never in git; a sandbox key (`izpk_test_`) is refused in production. Each request signature is
+  sent once (a Redis guard), and a webhook is accepted only with a valid HMAC of the raw body.
+- **Cardholder emails.** Only a SHA-256 of each pool address is kept (to pause new cards when an address changes under
+  issued cards); the recipient's own email is never sent to izipay.
+
 ## Server secrets (ops)
 
 - **No secret on a command line.** Command lines are readable by every local user (`ps`, `/proc/<pid>/cmdline`).

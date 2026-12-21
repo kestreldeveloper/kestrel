@@ -28,7 +28,8 @@ sandbox keys at boot.
 ## API
 The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public ones.
 - `GET /health`: liveness, chain id and run state.
-- `POST /v1/webhooks/provider`: signed card Provider events (HMAC-SHA256 of the raw body in `x-provider-signature`).
+- `POST /v1/webhooks/provider`: signed card Provider events (HMAC-SHA256 of the raw body in `x-izipay-signature`, or
+  `x-provider-signature`).
 - Checkout: `GET /v1/catalog`; `POST /v1/checkout/quote`, `GET /v1/checkout/:id`, `POST /v1/checkout/:id/submitted`;
   `POST /v1/topup/quote`, `GET /v1/topup/:id`. Orders and top-ups carry the exact calls to sign and the Relay
   `depositId` the deposit must carry.
@@ -47,6 +48,32 @@ The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public 
   the worker anchors on ReceiptAnchor; the SDKs' `verifyReceiptOnChain` / `verify_receipt_on_chain` check it against
   the chain (SECURITY.md, Receipt anchoring).
 - `GET /v1/ledger` (API key with `ledger:read`); `GET /v1/openapi.json`.
+
+## Card Provider (izipay)
+The live Provider is izipay (D7), in `app/src/modules/provider/izipay.ts`; `PROVIDER_MODE=mock` and
+`PROVIDER_LIVE_WRITES=false` stay the defaults, and invoice, issue, cancel and top-up refuse before any call while
+writes are off.
+- **Mapping.** An order's Provider invoice is izipay's card issue invoice (`POST /cards/issue`, `pay_currency
+  usdtbsc`, USDT on BNB Chain); Kestrel's invoice id is the izipay card id, and invoice state, issue and status all
+  read `GET /cards/{id}`. izipay issues on payment, so `issue` only checks the card is paid and belongs to the order.
+  izipay has no resend or cancel: both refuse (`RESEND_UNSUPPORTED`, `ALREADY_DELIVERED`, `CANCEL_UNSUPPORTED`).
+- **Money rules.** Kestrel never asks izipay to pay from the account balance; any answer funded from the balance, or a
+  first answer already paid with no invoice, is refused (`FUNDED_FROM_BALANCE`). An invoice on another network, with
+  no expiry or above the issue fee plus the network fee is never shown as payable.
+- **Fees.** Quote = izipay issue fee (10 USD) + the smallest whole-cent top-up that lands the face value at 3% plus
+  0.10 USD network fee (half-up cents, as izipay answers); minimum top-up 5 USD.
+- **Open gap: the face value.** izipay's issue invoice pays the issue fee only; the face value is a second top-up
+  invoice izipay opens only after the card is issued (`409 CARD_NOT_READY` before). `izipayTopup` builds it but the
+  order path does not call it yet, so the deposit of a one-signature order pays only the issue fee (the SDK fee check
+  refuses such an order). Keep `PROVIDER_LIVE_WRITES=false` until checkout adds the top-up step.
+- **Cardholder emails.** izipay requires a cardholder email and sends card codes there: `IZIPAY_CARDHOLDER_EMAILS` is
+  Kestrel's own team inbox pool (slot = position, append only, `-` retires an address). Each order is pinned to one
+  slot; new cards stop at `IZIPAY_CARDS_PER_EMAIL` and at izipay's account limit `IZIPAY_DAILY_CARD_LIMIT` (10 a day,
+  shared with any other user of the same izipay account). Production refuses live mode with no active email.
+- **Checks.** `bun test src/modules/provider`; the fork run with `FORK_RUN_PROVIDER=live` runs the order path through
+  the adapter against the recorded-response mock (`app/scripts/fork-run/izipay-mock.ts`, no network);
+  `bun scripts/izipay-sandbox.ts` is a read-only sandbox smoke (sandbox key only; balance, card list, a tampered
+  signature, catalog, quote).
 
 ## Checks
 ```bash

@@ -27,6 +27,9 @@ const chainId = (defaultId: number, allowed: readonly number[]) =>
     .refine((id) => allowed.includes(id), { message: `chain id must be one of ${allowed.join(', ')}` })
     .default(defaultId);
 
+/** One izipay cardholder email slot: its 1-based list position is the slot number. */
+export type CardholderEmail = { slot: number; email: string; active: boolean };
+
 /** Robinhood Chain mainnet, testnet, local fork. */
 export const ALLOWED_CHAIN_IDS = [4663, 46630, 31337] as const;
 
@@ -99,6 +102,51 @@ const envSchema = z.object({
   PROVIDER_API_KEY: z.string().default(''),
   PROVIDER_API_SECRET: z.string().default(''),
   PROVIDER_WEBHOOK_SECRET: z.string().default(''),
+
+  // D7: the live Provider is izipay (same account and setup as the earlier card project). PROVIDER_BASE_URL empty means
+  // https://izipay.me/api/v1; PROVIDER_API_KEY is the izipay key (izpk_live_ or izpk_test_), PROVIDER_API_SECRET its
+  // signing secret (izps_), PROVIDER_WEBHOOK_SECRET the webhook signing secret.
+  /** Separates card state per izipay account (sandbox and live never share it). */
+  IZIPAY_ACCOUNT_REF: z
+    .string()
+    .regex(/^[a-z0-9_-]{1,32}$/)
+    .default('default'),
+  /**
+   * Team cardholder emails izipay issues cards under (it requires one per card), in order; a leading `-` retires one.
+   * Append only: the 1-based position is the slot. Empty in live mode: every new card is refused.
+   */
+  IZIPAY_CARDHOLDER_EMAILS: z
+    .string()
+    .default('')
+    .transform((value, ctx): CardholderEmail[] => {
+      const out: CardholderEmail[] = [];
+      for (const [i, raw] of value
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean)
+        .entries()) {
+        const active = !raw.startsWith('-');
+        const email = (active ? raw : raw.slice(1)).trim().toLowerCase();
+        if (!/^[^\s@,]{1,64}@[^\s@,]{1,190}\.[a-z]{2,24}$/.test(email)) {
+          ctx.addIssue({ code: 'custom', message: 'not an email' });
+          return z.NEVER;
+        }
+        out.push({ slot: i + 1, email, active });
+      }
+      return out;
+    }),
+  /** Cards one cardholder email may hold (0 = no cap). */
+  IZIPAY_CARDS_PER_EMAIL: z.coerce.number().int().min(0).max(100_000).default(0),
+  /** izipay's cards-per-day account limit (10 on the shared account); new invoices stop at it, per UTC day. */
+  IZIPAY_DAILY_CARD_LIMIT: z.coerce.number().int().min(1).max(10_000).default(10),
+  /** izipay card types sold as products; online types only (mastercard_applepay is closed, kept as an option). */
+  IZIPAY_CARD_TYPES: csv,
+  /** izipay issue fee per online card (10 USD). */
+  IZIPAY_ISSUE_FEE_MICROS: z.coerce.bigint().min(0n).max(100_000_000n).default(10_000_000n),
+  /** izipay top-up fee (fee_pct) in basis points. */
+  IZIPAY_TOPUP_FEE_BPS: z.coerce.number().int().min(0).max(2000).default(300),
+  /** Largest card face value sold (USD micros). izipay's smallest top-up is 5 USD. */
+  IZIPAY_MAX_CARD_MICROS: z.coerce.bigint().min(5_000_000n).max(10_000_000_000n).default(1_000_000_000n),
 
   // Todo 03: checkout (spec section 3). Relay is public, no key.
   RELAY_API_URL: z.string().url().default('https://api.relay.link'),
