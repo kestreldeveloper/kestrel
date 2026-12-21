@@ -83,5 +83,5 @@ export function siteHeaders(env: SiteEnv): Record<string, string> {
 
 export function robotsTxt(env: SiteEnv): string {
   if (!launched(env)) return "User-agent: *\nDisallow: /\n";
-  return "User-agent: *\nAllow: /\nDisallow: /dashboard\n";
+  return "User-agent: *\nAllow: /\nDisallow: /dashboard\nDisallow: /card\n";
 }

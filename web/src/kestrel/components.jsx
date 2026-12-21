@@ -415,7 +415,7 @@ export function About() {
             [
               Mail,
               "Direct to the recipient",
-              "The provider emails card credentials. Kestrel follows the order.",
+              "We email a private link. Only the recipient can open the card, with a code.",
             ],
             [
               ShieldCheck,

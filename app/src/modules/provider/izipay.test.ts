@@ -31,6 +31,7 @@ import {
   izipayTopup,
   izipayTopupState,
 } from './izipay';
+import { countCard } from './izipay-daily';
 import {
   NETWORK_FEE_MICROS,
   normalizeInvoice,
@@ -39,7 +40,6 @@ import {
   supplierFeeOf,
   topupFor,
 } from './izipay-domain';
-import { cardholderEmailFor, emailHash } from './izipay-emails';
 import { liveProvider } from './live';
 import { BSC_CHAIN_ID, BSC_USDT } from './mock';
 import { ProviderError } from './types';
@@ -54,15 +54,11 @@ setDefaultTimeout(30_000);
 const usd = (n: number) => BigInt(Math.round(n * 100)) * 10_000n;
 const KEY = 'izpk_live_not_a_real_key';
 const SECRET = 'izps_not_a_real_secret';
-const EMAILS = [
-  { slot: 1, email: 'cards1@example.com', active: true },
-  { slot: 2, email: 'cards2@example.com', active: true },
-];
 
 const savedHttp = { ...httpSettings };
 const savedIzi = { ...izipaySettings };
 let liveWrites = true;
-let pool = { scope: 'test', emails: EMAILS, cardsPerEmail: 0, dailyLimit: 10 };
+let daily = { scope: 'test', limit: 10 };
 
 type Sent = { method: string; path: string; body: unknown; headers: Record<string, string> };
 let sent: Sent[] = [];
@@ -119,14 +115,14 @@ beforeEach(async () => {
   if (keys.length) await redis.del(...keys);
   sent = [];
   liveWrites = true;
-  pool = { scope: 'test', emails: EMAILS, cardsPerEmail: 0, dailyLimit: 10 };
+  daily = { scope: 'test', limit: 10 };
   Object.assign(httpSettings, {
     baseUrl: () => 'https://izipay.me/api/v1',
     apiKey: () => KEY,
     apiSecret: () => SECRET,
     liveWrites: () => liveWrites,
   });
-  izipaySettings.pool = () => pool;
+  izipaySettings.daily = () => daily;
 });
 afterAll(async () => {
   Object.assign(httpSettings, savedHttp);
@@ -226,7 +222,7 @@ describe('izipay adapter against the recorded-response mock', () => {
     expect(ProductId.safeParse('visa online').success).toBe(false);
     expect(ProductId.safeParse('../visa_online').success).toBe(false);
   });
-  test('the request is signed once per call and carries the team email, the order key and usdtbsc', async () => {
+  test('the request is signed once per call and carries the recipient email, the order key and usdtbsc', async () => {
     useFetch(() =>
       ok(
         {
@@ -248,7 +244,7 @@ describe('izipay adapter against the recorded-response mock', () => {
     expect(inv.invoiceId).toBe('card_test_1');
     expect(sent[0]?.path).toBe('/api/v1/cards/issue');
     expect(sent[0]?.body).toEqual({
-      cardholder_email: 'cards1@example.com',
+      cardholder_email: 'recipient@example.com',
       card_type: 'mastercard_online',
       client_card_ref: 'ord_1',
       pay_currency: 'usdtbsc',
@@ -265,8 +261,13 @@ describe('izipay adapter against the recorded-response mock', () => {
         JSON.stringify(sent[0]?.body),
       ),
     );
-    // the recipient's email never goes to izipay
-    expect(JSON.stringify(sent)).not.toContain('recipient@example.com');
+    // izipay gets the recipient's email (its payment codes go straight there) and nothing else about them
+    expect(Object.keys(sent[0]?.body as object).sort()).toEqual([
+      'card_type',
+      'cardholder_email',
+      'client_card_ref',
+      'pay_currency',
+    ]);
   });
   test('top-up: refused before the card is issued, then a BNB Chain invoice; credited once paid', async () => {
     const mock = useMock();
@@ -391,54 +392,29 @@ describe('izipay money rules', () => {
   });
 });
 
-describe('izipay cardholder email pool', () => {
-  const pick = (key: string) => cardholderEmailFor(key, pool);
-  test('least used active slot, pinned to the order key; a retired slot is never picked', async () => {
-    expect((await pick('a')).slot).toBe(1);
-    expect((await pick('b')).slot).toBe(2);
-    expect((await pick('c')).slot).toBe(1);
-    expect(await pick('a')).toEqual({ slot: 1, email: 'cards1@example.com' });
-    pool = {
-      ...pool,
-      emails: [{ ...EMAILS[0], active: false } as (typeof EMAILS)[0], EMAILS[1] as (typeof EMAILS)[0]],
-    };
-    expect((await pick('d')).slot).toBe(2);
-    expect((await pick('e')).slot).toBe(2);
-    // the pinned order still gets its own (now retired) email: a replay must send the same one
-    expect((await pick('a')).slot).toBe(1);
-  });
-  test('per-email cap and no active email refuse before any izipay call', async () => {
-    pool = { ...pool, cardsPerEmail: 1 };
-    await pick('a');
-    await pick('b');
-    await rejects(pick('c'), 'not_sent', 'NO_CARDHOLDER_EMAIL');
-    pool = { ...pool, emails: [], cardsPerEmail: 0 };
+describe('izipay cardholder and daily limit', () => {
+  test('the recipient is the cardholder; a bad address refuses before any izipay call', async () => {
     useFetch(() => ok({}));
-    await rejects(izipayProvider.createInvoice(req('ord_9')), 'not_sent', 'NO_CARDHOLDER_EMAIL');
+    await rejects(
+      izipayProvider.createInvoice({ ...req('ord_9'), recipientEmail: 'a@b.co,c@d.co' }),
+      'not_sent',
+      'BAD_EMAIL',
+    );
     expect(sent).toHaveLength(0);
   });
-  test("izipay's cards-per-day limit: new cards stop at it (replays still answer)", async () => {
-    pool = { ...pool, dailyLimit: 2 };
-    await pick('a');
-    await pick('b');
-    await rejects(pick('c'), 'not_sent', 'DAILY_CARD_LIMIT');
-    expect((await pick('a')).slot).toBe(1);
-    const tomorrow = Date.now() + 86_400_000;
-    expect((await cardholderEmailFor('c', pool, tomorrow)).slot).toBe(1);
+  test("izipay's cards-per-day limit: new cards stop at it, replays still answer, the next day opens", async () => {
+    daily = { ...daily, limit: 2 };
+    await countCard('a', daily);
+    await countCard('b', daily);
+    await rejects(countCard('c', daily), 'not_sent', 'DAILY_CARD_LIMIT');
+    await countCard('a', daily);
+    await countCard('c', daily, Date.now() + 86_400_000);
   });
-  test('an email changed under issued cards pauses new cards', async () => {
-    await pick('a');
-    pool = { ...pool, emails: [{ slot: 1, email: 'moved@example.com', active: true }] };
-    await rejects(pick('b'), 'not_sent', 'CARDHOLDER_EMAIL_CHANGED');
-    // only the hash of an email is kept, never the address
-    const stored = await getRedis().hgetall(`provider:izipay:test:email:hash`);
-    expect(stored).toEqual({ '1': emailHash('cards1@example.com') });
-  });
-  test('production refuses live mode with no active cardholder email', () => {
+  test('production refuses the mock and a sandbox key', () => {
     const base = { nodeEnv: 'production', mode: 'live' as const, apiKey: 'izpk_live_x', liveWrites: false };
-    expect(() => checkProviderMode({ ...base, activeEmails: 0 })).toThrow();
-    expect(checkProviderMode({ ...base, activeEmails: 1 }).mode).toBe('live');
-    expect(() => checkProviderMode({ ...base, apiKey: 'izpk_test_x', activeEmails: 1 })).toThrow();
+    expect(checkProviderMode(base).mode).toBe('live');
+    expect(() => checkProviderMode({ ...base, apiKey: 'izpk_test_x' })).toThrow();
+    expect(() => checkProviderMode({ ...base, mode: 'mock' })).toThrow();
   });
 });
 

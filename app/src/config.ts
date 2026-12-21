@@ -28,7 +28,6 @@ const chainId = (defaultId: number, allowed: readonly number[]) =>
     .default(defaultId);
 
 /** One izipay cardholder email slot: its 1-based list position is the slot number. */
-export type CardholderEmail = { slot: number; email: string; active: boolean };
 
 /** Robinhood Chain mainnet, testnet, local fork. */
 export const ALLOWED_CHAIN_IDS = [4663, 46630, 31337] as const;
@@ -111,32 +110,6 @@ const envSchema = z.object({
     .string()
     .regex(/^[a-z0-9_-]{1,32}$/)
     .default('default'),
-  /**
-   * Team cardholder emails izipay issues cards under (it requires one per card), in order; a leading `-` retires one.
-   * Append only: the 1-based position is the slot. Empty in live mode: every new card is refused.
-   */
-  IZIPAY_CARDHOLDER_EMAILS: z
-    .string()
-    .default('')
-    .transform((value, ctx): CardholderEmail[] => {
-      const out: CardholderEmail[] = [];
-      for (const [i, raw] of value
-        .split(',')
-        .map((p) => p.trim())
-        .filter(Boolean)
-        .entries()) {
-        const active = !raw.startsWith('-');
-        const email = (active ? raw : raw.slice(1)).trim().toLowerCase();
-        if (!/^[^\s@,]{1,64}@[^\s@,]{1,190}\.[a-z]{2,24}$/.test(email)) {
-          ctx.addIssue({ code: 'custom', message: 'not an email' });
-          return z.NEVER;
-        }
-        out.push({ slot: i + 1, email, active });
-      }
-      return out;
-    }),
-  /** Cards one cardholder email may hold (0 = no cap). */
-  IZIPAY_CARDS_PER_EMAIL: z.coerce.number().int().min(0).max(100_000).default(0),
   /** izipay's cards-per-day account limit (live plan read 2026-12-21: 50); new invoices stop at it, per UTC day. */
   IZIPAY_DAILY_CARD_LIMIT: z.coerce.number().int().min(1).max(10_000).default(50),
   /** izipay card types sold as products; online types only (mastercard_applepay is closed, kept as an option). */
@@ -293,6 +266,23 @@ const envSchema = z.object({
         (/^[A-Za-z0-9+/_-]{43}=?$/.test(v) && Buffer.from(v, 'base64').length === 32),
       'BATCH_EMAIL_KEY: 32 bytes as hex or base64',
     ),
+  // Private card link (delivery module): mail goes through Resend's HTTP API. Empty key or sender: nothing is sent, and
+  // production refuses live card writes (a paid card nobody can open).
+  MAIL_API_KEY: z.string().default(''),
+  /** Sender on a domain verified with the mail service, for example `Kestrel <cards@example.com>`. */
+  MAIL_FROM: z.string().max(200).default(''),
+  /** The site the link opens, exact origin. */
+  CARD_LINK_ORIGIN: z
+    .string()
+    .default('https://get-kestrel.com')
+    .refine((v) => {
+      try {
+        const u = new URL(v);
+        return u.origin === v && (u.protocol === 'https:' || u.hostname === 'localhost');
+      } catch {
+        return false;
+      }
+    }, 'CARD_LINK_ORIGIN: an exact https origin'),
   /** Most rows in one batch (one payment); 200 at most so the one wallet batch stays far under the gas limit. */
   BATCH_MAX_ROWS: z.coerce.number().int().min(1).max(200).default(200),
 
@@ -425,6 +415,7 @@ const SECRET_KEYS = [
   'BUNDLER_URL',
   'WEBHOOK_SECRET_KEY',
   'BATCH_EMAIL_KEY',
+  'MAIL_API_KEY',
 ] as const;
 
 type SecretKey = (typeof SECRET_KEYS)[number];
@@ -455,6 +446,11 @@ export function loadConfig(env: Record<string, string | undefined>): { config: C
   // zero fee a stranger could pay a deposit naming any wallet and put a paid card on it, so production refuses it.
   if (parsed.NODE_ENV === 'production' && parsed.KESTREL_FEE_BPS === 0)
     throw new ConfigError(['KESTREL_FEE_BPS']);
+  // a live card is worth nothing to its recipient without the emailed link
+  if (parsed.NODE_ENV === 'production' && parsed.PROVIDER_LIVE_WRITES) {
+    const missing = (['BATCH_EMAIL_KEY', 'MAIL_API_KEY', 'MAIL_FROM'] as const).filter((k) => !parsed[k]);
+    if (missing.length) throw new ConfigError([...missing]);
+  }
   const secrets = {} as Record<string, unknown>;
   const rest: Record<string, unknown> = { ...parsed };
   for (const key of SECRET_KEYS) {

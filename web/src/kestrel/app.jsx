@@ -24,7 +24,7 @@ const Dashboard = config.demo
   : lazy(() => import("./live/Workspace.jsx"));
 const Content = lazy(() => import("./content.jsx"));
 const LivePages = lazy(() => import("./live/LivePages"));
-const LIVE_PAGES = ["checkout", "order", "status", "contracts"];
+const LIVE_PAGES = ["checkout", "order", "card", "status", "contracts"];
 
 const templates = {
   home: () => import("./template/home.html?raw"),
@@ -125,17 +125,19 @@ export default function KestrelApp() {
                     ? "Buy a card"
                     : route === "order"
                       ? "Order"
-                      : route === "status"
-                        ? "Status"
-                        : route === "contracts"
-                          ? "Contracts"
-                          : route === "case-study"
-                            ? "Agency payout case study"
-                            : route === "privacy"
-                              ? "Privacy preview"
-                              : route === "terms"
-                                ? "Service preview"
-                                : "Page";
+                      : route === "card"
+                        ? "Your card"
+                        : route === "status"
+                          ? "Status"
+                          : route === "contracts"
+                            ? "Contracts"
+                            : route === "case-study"
+                              ? "Agency payout case study"
+                              : route === "privacy"
+                                ? "Privacy preview"
+                                : route === "terms"
+                                  ? "Service preview"
+                                  : "Page";
     document.title = `Kestrel | ${title}`;
   }, [route]);
 

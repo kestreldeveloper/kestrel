@@ -17,17 +17,12 @@ export function checkProviderMode(env: {
   mode: 'mock' | 'live';
   apiKey: string;
   liveWrites: boolean;
-  /** Active izipay cardholder emails (IZIPAY_CARDHOLDER_EMAILS). */
-  activeEmails?: number;
 }): ProviderMode {
   const sandboxKey = SANDBOX_KEY.test(env.apiKey);
   if (env.nodeEnv === 'production') {
     if (env.mode === 'mock') throw new Error('Provider: the mock Provider never runs in production.');
     if (sandboxKey) throw new Error('Provider: a sandbox key never runs in production.');
     if (!env.apiKey) throw new Error('Provider: live mode needs PROVIDER_API_KEY.');
-    // izipay requires a cardholder email on every card: with none active, no card could ever be issued
-    if (env.mode === 'live' && env.activeEmails === 0)
-      throw new Error('Provider: live mode needs an active IZIPAY_CARDHOLDER_EMAILS entry.');
   }
   return { mode: env.mode, sandboxKey, writes: env.mode === 'live' && env.liveWrites };
 }
@@ -41,7 +36,6 @@ export function getProvider(): CardProvider {
     mode: config.PROVIDER_MODE,
     apiKey: secrets.PROVIDER_API_KEY,
     liveWrites: config.PROVIDER_LIVE_WRITES,
-    activeEmails: config.IZIPAY_CARDHOLDER_EMAILS.filter((e) => e.active).length,
   });
   logger.info(
     mode,

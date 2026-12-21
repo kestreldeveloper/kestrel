@@ -198,7 +198,27 @@ export const providerEvents = pgTable(
   (t) => [index('provider_events_card_idx').on(t.providerCardId)],
 );
 
-/** Card id, last 4 and status only: the Provider emails the credentials. */
+/**
+ * The private card link of one card order. The recipient email waits encrypted (AES-256-GCM, bound to the order) until
+ * the link is accepted by the mail service, or the order ends without a card; then it is cleared and only the hash on
+ * the order stays. No card number, code or link is ever stored.
+ */
+export const cardLinks = pgTable(
+  'card_links',
+  {
+    orderId: text('order_id')
+      .primaryKey()
+      .references(() => orders.id),
+    emailEnc: text('email_enc'),
+    attempts: integer('attempts').notNull().default(0),
+    nextAt: ts('next_at').notNull().defaultNow(),
+    sentAt: ts('sent_at'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [index('card_links_due_idx').on(t.nextAt).where(sql`email_enc is not null`)],
+);
+
+/** Card id, last 4 and status only. The recipient sees the card through its private link (card_links). */
 export const cards = pgTable(
   'cards',
   {

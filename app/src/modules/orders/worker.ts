@@ -93,6 +93,12 @@ export async function sweepActive(): Promise<number> {
   } catch {
     // retried on the next sweep
   }
+  try {
+    const { sendCardLinks } = await import('../delivery/service');
+    await sendCardLinks();
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, 'card links deferred to the next sweep');
+  }
   return rows.length;
 }
 

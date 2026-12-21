@@ -17,6 +17,7 @@ import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeBulkBatch } from '../../shared/decode';
 import { assertQuoteIsSafe, depositoryAbi, QuoteRefused } from '../checkout/guard';
 import { batchHash, checkoutSettings, kestrelFee } from '../checkout/service';
+import { saveRecipient } from '../delivery/service';
 import { cardCountryAllowed } from '../fraud/geofence';
 import { isSanctioned } from '../fraud/sanctions';
 import { emailCardsToday, reserveCards, type VelocityHold, velocitySettings } from '../fraud/velocity';
@@ -335,6 +336,8 @@ type BuiltRow = PaymentRow & {
   invoiceId: string;
   invoiceExpiresAt: Date;
   emailHash: string;
+  /** In memory only, for the card link row written in the same transaction. */
+  email: string;
   memo: string | null;
   costCenter: string | null;
   amountN: bigint;
@@ -525,6 +528,7 @@ async function buildRows(
       invoiceId: invoice.invoiceId,
       invoiceExpiresAt: invoice.expiresAt,
       emailHash: r.emailHash,
+      email,
       memo: r.memo,
       costCenter: r.costCenter,
     });
@@ -638,6 +642,7 @@ async function recordPayment(
         topupRequired: getProvider().faceValue === 'topup',
         createdAt: new Date(now),
       });
+      await saveRecipient(r.orderId, r.email, tx);
       await linkOrgOrder(tx, {
         orderId: r.orderId,
         orgId: b.orgId,

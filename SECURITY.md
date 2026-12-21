@@ -2,7 +2,7 @@
 
 Report a vulnerability privately through this repository's security advisories. Please do not open a public issue.
 
-Scope: the contracts in `contracts/src` and the API in `app/`. Kestrel stores no card numbers, CVVs or expiry dates.
+Scope: the contracts in `contracts/src` and the API in `app/`. Kestrel stores no card numbers, CVVs or expiry dates: they pass through the API in memory only, when the recipient opens their card ("Private card link").
 
 **Review status: not independently audited.** The review rounds named in this file (r1a, r1b, r2, r3 and their finding
 ids such as r2-money-01) are internal reviews by the team, not audits. Two automated security reviews were also run for the team on commit
@@ -511,6 +511,12 @@ r3-auth-01, -04, -08, -09).
 
 - **Sign-in.** A member signs in with a passkey (user verification required) or a wallet (SIWE, one purpose per
   statement and nonce). A session is a random token, stored hashed, sent as an HttpOnly cookie or a bearer token.
+- **Private card link.** A loaded card is delivered by an emailed link with no card data in it. The link's secret sits
+  after `#`, so it is in no server log, and is derived from `BATCH_EMAIL_KEY`, not stored. Opening it needs the
+  recipient's own address and a 6-digit code sent there (10 minutes, 5 tries, 5 an hour and 10 a day per card). The
+  session lasts 15 minutes and allows 20 reads an hour; each read fetches the card from the Provider and answers
+  `no-store`. The recipient's address is kept encrypted until the link is sent, or the order expires or is refunded; a
+  card issued but never loaded keeps it. Whoever controls the recipient's mailbox can open the card.
 - **Step-up for privileged actions.** A session alone never adds a credential or performs an owner action: every owner
   action is in the table below, and every other state-changing route is listed with the reason it needs no step-up in
   `app/src/modules/auth/stepup.routes.test.ts`, which reads the routes from the mounted app (a new route that is in

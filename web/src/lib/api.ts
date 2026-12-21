@@ -134,7 +134,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+/** Shown to the recipient on their private card page only; never stored. */
+export type CardDetails = { number: string; expMonth: string; expYear: string; cvv: string };
+export type OpenedCard = {
+  session: string;
+  expiresInSec: number;
+  card: { productId: string; last4: string | null; amountMicros: string };
+};
+
+const post = (body: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) });
+
 export const api = {
+  cardLinkCode: (b: { orderId: string; token: string; email: string }) =>
+    request<{ sent: true }>('/v1/card-link/code', post(b)),
+  cardLinkOpen: (b: { orderId: string; token: string; code: string }) =>
+    request<OpenedCard>('/v1/card-link/open', post(b)),
+  cardLinkDetails: (session: string) => request<CardDetails>('/v1/card-link/details', post({ session })),
   health: () => request<Health>('/health'),
   catalog: () => request<Catalog>('/v1/catalog'),
   quote: (body: {

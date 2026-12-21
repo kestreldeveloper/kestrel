@@ -432,3 +432,17 @@
 .live-page .table-scroll {
   overflow-x: auto;
 }
+.live-page .live-card {
+  display: grid;
+  gap: 1rem;
+  margin: 1.25rem 0;
+}
+.live-page .live-card dt {
+  font-size: 0.85rem;
+  opacity: 0.75;
+}
+.live-page .live-card dd {
+  margin: 0;
+  font-size: 1.25rem;
+  overflow-wrap: anywhere;
+}

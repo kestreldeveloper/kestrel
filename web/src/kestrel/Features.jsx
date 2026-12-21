@@ -118,7 +118,7 @@ function Request() {
 const features = [
   {
     title: "One card. One recipient.",
-    text: "Choose a region and amount, then pay with crypto. The provider emails the card directly to your recipient.",
+    text: "Choose a region and amount, then pay with crypto. Your recipient gets a private link by email and opens the card with a code.",
     label: "Explore cards",
     href: "/dashboard/cards",
     Scene: Delivery,

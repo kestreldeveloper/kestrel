@@ -11,6 +11,7 @@ import {
   decodeCheckoutBatch,
   type WireContract,
 } from '../../shared/decode';
+import { saveRecipient } from '../delivery/service';
 import { assessCheckout, reserveCards } from '../fraud';
 import { recordBuiltOrder } from '../orders/repository';
 import { type OrgCheckout, orgCheckoutGate } from '../orgs/gate';
@@ -247,6 +248,7 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
     // recorded before it is returned; the order row in Postgres is the record the worker settles from, the Redis
     // copy serves the status page
     await storeBuiltOrder(order);
+    await saveRecipient(orderId, req.recipientEmail);
     return order;
   } catch (error) {
     if (!invoiceAsked) await hold.release();

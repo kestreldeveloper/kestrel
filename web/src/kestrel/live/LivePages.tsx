@@ -1,11 +1,12 @@
 import { Footer, SiteNav } from "../components.jsx";
+import { CardLink } from "./CardLink";
 import { Checkout } from "./Checkout";
 import { Contracts } from "./Contracts";
 import { Order, OrderLookup } from "./Order";
 import { WalletProviders } from "./Providers";
 import { Status } from "./Status";
 
-/** /checkout, /order, /order/:id, /status and /contracts, inside the site's content layout. */
+/** /checkout, /order, /order/:id, /card, /status and /contracts, inside the site's content layout. */
 export default function LivePages({ path }: { path: string }) {
   const [, page, id] = path.split("/");
   const body =
@@ -17,6 +18,8 @@ export default function LivePages({ path }: { path: string }) {
       ) : (
         <OrderLookup />
       )
+    ) : page === "card" ? (
+      <CardLink />
     ) : page === "status" ? (
       <Status />
     ) : (

@@ -163,6 +163,12 @@ export const mockProvider: CardProvider = {
     const card = await loadCard(cardId);
     return { status: card.status, last4: card.last4 };
   },
+  async details(cardId) {
+    const card = await loadCard(cardId);
+    if (card.status !== 'delivered' && card.status !== 'activated')
+      throw new ProviderError('rejected', 'validation', 'CARD_NOT_DELIVERED');
+    return { number: `400000000000${card.last4}`, expMonth: '12', expYear: '2030', cvv: '123' };
+  },
   async resend(cardId) {
     const card = await loadCard(cardId);
     if (card.status !== 'delivered' && card.status !== 'activated')

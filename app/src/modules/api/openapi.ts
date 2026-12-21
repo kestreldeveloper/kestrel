@@ -825,6 +825,76 @@ export function openApiDocument() {
           responses: { '200': { description: 'Order', content: json(Order) }, '404': error },
         },
       },
+      '/v1/card-link/code': {
+        post: {
+          summary:
+            "Email a 6-digit code to a card's recipient. The link in their email carries the order id and the token; " +
+            'the answer is the same whether or not the address matches.',
+          requestBody: {
+            required: true,
+            content: json({
+              type: 'object',
+              required: ['orderId', 'token', 'email'],
+              properties: { orderId: str, token: str, email: str },
+            }),
+          },
+          responses: { '202': { description: 'Accepted' }, '400': error, '429': error },
+        },
+      },
+      '/v1/card-link/open': {
+        post: {
+          summary: 'Exchange the emailed code (10 minutes, 5 tries) for a 15-minute session on one card',
+          requestBody: {
+            required: true,
+            content: json({
+              type: 'object',
+              required: ['orderId', 'token', 'code'],
+              properties: { orderId: str, token: str, code: str },
+            }),
+          },
+          responses: {
+            '200': {
+              description: 'Session',
+              content: json({
+                type: 'object',
+                required: ['session', 'expiresInSec', 'card'],
+                properties: {
+                  session: str,
+                  expiresInSec: { type: 'integer' },
+                  card: {
+                    type: 'object',
+                    properties: { productId: str, last4: { ...str, nullable: true }, amountMicros: units },
+                  },
+                },
+              }),
+            },
+            '400': error,
+            '401': error,
+            '429': error,
+          },
+        },
+      },
+      '/v1/card-link/details': {
+        post: {
+          summary: 'The card, read from the Provider for this answer only; never stored, logged or cached',
+          requestBody: {
+            required: true,
+            content: json({ type: 'object', required: ['session'], properties: { session: str } }),
+          },
+          responses: {
+            '200': {
+              description: 'Card details',
+              content: json({
+                type: 'object',
+                required: ['number', 'expMonth', 'expYear', 'cvv'],
+                properties: { number: str, expMonth: str, expYear: str, cvv: str },
+              }),
+            },
+            '401': error,
+            '429': error,
+          },
+        },
+      },
       '/v1/receipts/{orderId}/proof': {
         get: {
           summary:

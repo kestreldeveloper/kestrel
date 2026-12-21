@@ -14,6 +14,7 @@ import { apiDocs } from './modules/api/openapi';
 import { authRoutes } from './modules/auth/routes';
 import { batchRoutes } from './modules/batches/routes';
 import { checkoutRoutes } from './modules/checkout/routes';
+import { deliveryRoutes } from './modules/delivery/routes';
 import { peerOf } from './modules/fraud/geofence';
 import { sanctionsAgeHours } from './modules/fraud/sanctions';
 import { apiKeyAuthorizer } from './modules/orgs/apikeys';
@@ -135,6 +136,7 @@ export function createApp() {
   authRoutes(app);
   orgRoutes(app);
   batchRoutes(app);
+  deliveryRoutes(app);
   webhookRoutes(app);
   receiptRoutes(app);
   mountLedgerRoutes(app, { authorize: apiKeyAuthorizer('ledger:read') });

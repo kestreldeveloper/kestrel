@@ -766,8 +766,8 @@ export default function Dashboard() {
             ))}
           </div>
           <p className="notice">
-            Card credentials go directly from the issuing provider to the recipient. This sandbox
-            stores only an ID, status, and sample last four digits.
+            The recipient opens the card through a private emailed link. This sandbox stores only an
+            ID, status, and sample last four digits.
           </p>
           <div className="form-actions">
             {["Awaiting funds", "Pending approval"].includes(card.status) && (
@@ -1724,7 +1724,7 @@ function Support({ state, onOpen }) {
         {[
           [
             "Delivered cards",
-            "Credentials are delivered by the provider. Card usage questions follow the issuer’s program.",
+            "Recipients open their card through a private emailed link. Card usage questions follow the issuer’s program.",
             "/blog/provider-and-issuer",
           ],
           [

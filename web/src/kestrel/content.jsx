@@ -36,7 +36,7 @@ const guides = {
       ],
       [
         "What arrives by email",
-        " Kestrel records the provider card ID, status, and last four digits. Full card numbers, CVV, and expiry must never pass through Kestrel’s systems.",
+        "When the card is loaded, Kestrel emails the recipient a private link. They confirm a 6-digit code sent to the same address, then see the card. The email never contains the card number. Kestrel fetches the details from the provider for that moment and does not save them. The provider emails verification codes for online purchases directly to the recipient.",
       ],
       [
         "Check the program before choosing.",

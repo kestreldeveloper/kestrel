@@ -112,10 +112,12 @@ writes are off.
 - **Two payments per card.** izipay's issue invoice pays the issue fee only, and the face value is a second top-up
   invoice izipay opens only after the card is issued (`409 CARD_NOT_READY` before). So a card order is paid in two
   signatures, both from the same wallet; Kestrel never holds the money between them (D4). See Order flow below.
-- **Cardholder emails.** izipay requires a cardholder email and sends card codes there: `IZIPAY_CARDHOLDER_EMAILS` is
-  Kestrel's own team inbox pool (slot = position, append only, `-` retires an address). Each order is pinned to one
-  slot; new cards stop at `IZIPAY_CARDS_PER_EMAIL` and at izipay's account limit `IZIPAY_DAILY_CARD_LIMIT` (50 a day on the live plan,
-  shared with any other user of the same izipay account). Production refuses live mode with no active email.
+- **Cardholder email.** izipay requires one and sends its payment verification codes there, so it gets the recipient's
+  own address. New cards stop at izipay's account limit `IZIPAY_DAILY_CARD_LIMIT` (50 a day on the live plan, shared
+  with any other user of the same izipay account).
+- **Card delivery.** izipay never emails the card number. Once a card is loaded, Kestrel emails the recipient a private
+  link; they confirm a code sent to the same address and see the card (`app/src/modules/delivery`). Live mode needs
+  `BATCH_EMAIL_KEY`, `MAIL_API_KEY` and `MAIL_FROM`.
 - **Checks.** `bun test src/modules/provider`; the fork run with `FORK_RUN_PROVIDER=live` runs the order path through
   the adapter against the recorded-response mock (`app/scripts/fork-run/izipay-mock.ts`, no network);
   `bun scripts/izipay-sandbox.ts` is a read-only sandbox smoke (sandbox key only; balance, card list, a tampered

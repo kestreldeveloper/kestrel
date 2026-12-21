@@ -29,7 +29,7 @@ const milestones = [
     name: "Storefront",
     icon: CreditCard,
     title: "The first payout",
-    text: "Choose a card, region and amount. Pay in USDG on Robinhood Chain and track the order until the provider emails the recipient.",
+    text: "Choose a card, region and amount. Pay in USDG on Robinhood Chain and track the order until the recipient gets their private card link.",
     details: ["Program limits and fees before signing", "Delivery status for each order"],
     link: "/dashboard/cards",
     action: "Explore single payouts",

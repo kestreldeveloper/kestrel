@@ -161,7 +161,8 @@ export function Order() {
             <CardTopupPanel card={order.data} />
           )}
           <p className="small muted">
-            This page refreshes every 10 seconds. Card credentials are never shown here.
+            This page refreshes every 10 seconds. The card itself is shown only to its recipient,
+            through the private link we email them.
           </p>
         </>
       )}

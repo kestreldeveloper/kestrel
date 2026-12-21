@@ -1,6 +1,7 @@
 import { config } from '../../config';
 import { decimalToUnits, microsToDecimal, record } from './domain';
 import { assertWritesAllowed, httpSettings, providerRequest } from './http';
+import { countCard } from './izipay-daily';
 import {
   ident,
   normalizeCard,
@@ -12,9 +13,9 @@ import {
   supplierFeeOf,
   topupFor,
 } from './izipay-domain';
-import { cardholderEmailFor } from './izipay-emails';
 import { BSC_CHAIN_ID, BSC_USDT } from './mock';
 import {
+  type CardDetails,
   type CardProvider,
   type CardStatus,
   type Invoice,
@@ -31,7 +32,7 @@ import {
 // from a balance; the izipay balance stays 0).
 //
 // How izipay maps onto Kestrel's interface:
-//   createInvoice -> POST /cards/issue {cardholder_email (team pool), card_type, client_card_ref = order id,
+//   createInvoice -> POST /cards/issue {cardholder_email (the recipient), card_type, client_card_ref = order id,
 //                    pay_currency usdtbsc}: izipay answers pending_payment with a per-card USDT invoice on BNB Chain.
 //                    Kestrel's invoice id IS the izipay card id (every later read is GET /cards/{id}).
 //   invoiceState  -> GET /cards/{id} issue_status (pending_payment open, paid_pending_issue or issued paid).
@@ -62,17 +63,17 @@ const RULES =
 /** Not stated by izipay; check it on the first live card. */
 const EXPIRY_MONTHS = 36;
 
+const EMAIL = /^[^\s@,]{1,64}@[^\s@,]{1,190}$/;
+
 /** Injectable for tests. */
 export const izipaySettings = {
   cardTypes: (): string[] => (config.IZIPAY_CARD_TYPES.length ? config.IZIPAY_CARD_TYPES : DEFAULT_TYPES),
   issueFeeMicros: (): bigint => config.IZIPAY_ISSUE_FEE_MICROS,
   topupFeeBps: (): number => config.IZIPAY_TOPUP_FEE_BPS,
   maxCardMicros: (): bigint => config.IZIPAY_MAX_CARD_MICROS,
-  pool: () => ({
+  daily: () => ({
     scope: `${httpSettings.apiKey().startsWith('izpk_test_') ? 'sandbox' : 'live'}:${config.IZIPAY_ACCOUNT_REF}`,
-    emails: config.IZIPAY_CARDHOLDER_EMAILS,
-    cardsPerEmail: config.IZIPAY_CARDS_PER_EMAIL,
-    dailyLimit: config.IZIPAY_DAILY_CARD_LIMIT,
+    limit: config.IZIPAY_DAILY_CARD_LIMIT,
   }),
 };
 
@@ -161,8 +162,10 @@ export const izipayProvider: CardProvider = {
     assertWritesAllowed();
     product(req.productId);
     if (!ident(req.idemKey)) throw new ProviderError('not_sent', 'validation', 'BAD_IDEM_KEY');
-    // izipay requires cardholder_email: a team pool address, picked and pinned to the order before any I/O
-    const { email } = await cardholderEmailFor(req.idemKey, izipaySettings.pool());
+    // the recipient is the cardholder: izipay sends the card's online-payment codes straight to them
+    const email = req.recipientEmail.trim().toLowerCase();
+    if (!EMAIL.test(email)) throw new ProviderError('not_sent', 'validation', 'BAD_EMAIL');
+    await countCard(req.idemKey, izipaySettings.daily());
     const data = record(
       await providerRequest(
         'POST',
@@ -229,8 +232,9 @@ export const izipayProvider: CardProvider = {
       card.issue === 'issued' ? 'delivered' : card.issue === 'failed' ? 'failed' : 'pending';
     return { status, last4: card.last4 };
   },
+  details: (cardId) => izipayCardDetails(cardId),
   async resend() {
-    // izipay has no resend: codes go to the cardholder email (a team inbox)
+    // izipay has no resend: codes go to the cardholder email (the recipient)
     throw new ProviderError('not_sent', 'validation', 'RESEND_UNSUPPORTED');
   },
   async cancel(cardId) {
@@ -370,12 +374,9 @@ export async function izipayTopupState(topupId: string): Promise<TopupState | 'u
   return TOPUP_STATES[str(data.status)?.toLowerCase() ?? ''] ?? 'unknown';
 }
 
-/** Full card number, expiry and CVV. Never stored, cached or logged; answered with cache-control: no-store. */
-export type CardDetails = { number: string; expMonth: string; expYear: string; cvv: string };
-
 /**
  * GET /cards/{id}?live=1 (izipay sandbox 2026-12-09: card {number, cvv, exp_month, exp_year, exp "MM/YY"}). Relayed
- * in memory only; nothing in Kestrel calls it yet (the spec keeps card numbers out of Kestrel).
+ * in memory only, to the recipient's private link (delivery module): never stored, cached or logged.
  */
 export async function izipayCardDetails(cardId: string): Promise<CardDetails> {
   const card = record(record(await providerRequest('GET', `${cardPath(cardId)}?live=1`)).card);

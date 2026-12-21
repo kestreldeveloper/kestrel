@@ -92,6 +92,8 @@ export type TopupInvoice = Invoice & {
 
 export type CardStatus = 'pending' | 'delivered' | 'activated' | 'cancelled' | 'failed';
 
+export type CardDetails = { number: string; expMonth: string; expYear: string; cvv: string };
+
 export interface CardProvider {
   readonly kind: 'mock' | 'live';
   /**
@@ -111,6 +113,8 @@ export interface CardProvider {
   issue(invoiceId: string, idemKey: string): Promise<{ cardId: string }>;
   status(cardId: string): Promise<{ status: CardStatus; last4: string | null }>;
   resend(cardId: string): Promise<void>;
+  /** Card number, expiry and CVV for the recipient's private link. In memory only: never stored, cached or logged. */
+  details(cardId: string): Promise<CardDetails>;
   /** Only before delivery. */
   cancel(cardId: string): Promise<{ refunded: boolean }>;
 }

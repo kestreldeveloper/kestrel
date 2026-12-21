@@ -7,7 +7,8 @@ const fs = require("node:fs");
 const { launch, url } = require("./screens.cjs");
 
 const API = (process.env.API_URL || "https://api.get-kestrel.com").replace(/\/$/, "");
-const WIDTHS = [390, 768, 1280, 1920];
+// WIDTHS=390,768 runs a subset, so the widths can run side by side
+const WIDTHS = (process.env.WIDTHS || "390,768,1280,1920").split(",").map(Number);
 const ORG = "org_" + "a".repeat(32);
 const ORDER = "ord_" + "b".repeat(32);
 const TOKEN = "kss_" + "x".repeat(43);
@@ -29,6 +30,7 @@ const routes = [
   "/checkout",
   "/order",
   "/order/" + ORDER,
+  "/card",
   "/status",
   "/contracts",
 ];
@@ -50,6 +52,8 @@ const FALSE = [
   /\/v1\/cards\/\{id\}\/(?:resend|cancel)/,
   /Sample data in this browser only/,
   /unfunded/i,
+  /provider emails (?:the )?(?:card|recipient)/i,
+  /must never pass through Kestrel/,
 ];
 
 const order = (status, extra = {}) => ({
@@ -217,6 +221,15 @@ function api(route) {
       topupSources: [],
     });
   if (p === `/v1/checkout/${ORDER}`) return json(order("issued"));
+  if (p === "/v1/card-link/code") return json({ sent: true }, 202);
+  if (p === "/v1/card-link/open")
+    return json({
+      session: "s".repeat(43),
+      expiresInSec: 900,
+      card: { productId: "visa_online", last4: "4242", amountMicros: "50000000" },
+    });
+  if (p === "/v1/card-link/details")
+    return json({ number: "4000000000004242", expMonth: "12", expYear: "2030", cvv: "123" });
   if (p === "/v1/health") return json({ ok: true, chainId: 4663, version: "test" });
   return json({ error: { code: "NOT_FOUND", message: "Not found." } }, 404);
 }
@@ -276,6 +289,24 @@ function api(route) {
       // order page: an issued card offers the load payment, with no unfunded or deadline copy
       await p.goto(url + "/order/" + ORDER);
       await p.getByRole("heading", { name: "Load the card" }).waitFor();
+      // the recipient's private card page: address, code, card; the link's secret never reaches a request URL
+      const secret = "t".repeat(43);
+      const urls = [];
+      p.on("request", (r) => urls.push(r.url()));
+      await p.goto("about:blank");
+      await p.goto(`${url}/card#${ORDER}.${secret}`);
+      await p.locator("#main").getByLabel("Email").fill("recipient@example.com");
+      await p.getByRole("button", { name: "Email me a code" }).click();
+      await p.locator("#main").getByLabel("Code").fill("123456");
+      await p.getByRole("button", { name: "Open my card" }).click();
+      await p.getByText("4000 0000 0000 4242").waitFor();
+      const cardOver = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      if (cardOver > 1) issues.push(`${width} /card overflows by ${cardOver}px`);
+      if (urls.some((u) => u.split("#")[0].includes(secret)))
+        issues.push(`${width} /card leaks its link`);
+      const kept = await p.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+      if (/4242|123456/.test(kept)) issues.push(`${width} /card keeps card data in the browser`);
+      await p.screenshot({ path: path.join(results, `card-${width}.png`), fullPage: true });
       // signed in: the live workspace with the org's own records
       await p.goto(url + "/dashboard");
       await p.evaluate(
