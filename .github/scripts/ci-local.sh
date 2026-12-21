@@ -11,7 +11,11 @@ set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 export PATH="$HOME/.foundry/bin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-export LC_ALL="${LC_ALL:-en_US.UTF-8}"
+# a UTF-8 locale this machine really has: a missing one makes bash print a warning that tests read as output
+if [ -z "${LC_ALL:-}" ]; then
+  case "$(locale -a 2>/dev/null)" in *en_US.UTF-8* | *en_US.utf8*) LC_ALL=en_US.UTF-8 ;; *) LC_ALL=C.UTF-8 ;; esac
+fi
+export LC_ALL
 JOBS="hygiene contracts app web sdk sdkpy guard semgrep gitleaks slither"
 only=""
 failfast=0
