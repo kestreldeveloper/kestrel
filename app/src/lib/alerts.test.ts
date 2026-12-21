@@ -43,3 +43,11 @@ test('a failing webhook never throws into the caller', async () => {
   alertSettings.fetch = async () => new Response('no', { status: 500 });
   expect(await sendAlert(key(), 'critical', 'x')).toBe(false);
 });
+
+test('a long alert is cut to what every channel accepts, with the message kept', async () => {
+  expect(await sendAlert(key(), 'critical', 'mismatch', { stuck: Array(500).fill('ord_x') })).toBe(true);
+  const { text, content } = JSON.parse(sent[0]?.body as string);
+  expect(text.length).toBeLessThanOrEqual(2000);
+  expect(content).toBe(text);
+  expect(text).toStartWith('[kestrel critical] mismatch');
+});

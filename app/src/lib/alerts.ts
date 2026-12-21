@@ -1,6 +1,6 @@
 /**
- * Push alerts for things a person must act on, sent to `ALERT_WEBHOOK_URL` (Slack and Discord accept the same
- * `text`/`content` body). Everything is also logged, and a failed send never affects the caller. One alert per key
+ * Push alerts for things a person must act on, sent to `ALERT_WEBHOOK_URL` (Slack, Discord and Telegram
+ * accept the same `text`/`content` body; for Telegram the URL is `.../bot<token>/sendMessage?chat_id=<id>`). Everything is also logged, and a failed send never affects the caller. One alert per key
  * per hour, so a retrying job cannot flood the channel.
  *
  * Delivery never depends on Redis: the once-an-hour marker is a Redis SET NX on a connection with no offline queue,
@@ -23,6 +23,9 @@ export const alertSettings = {
   fetch: (url: string, init: RequestInit): Promise<Response> => fetch(url, init),
   redis: (): MarkerStore => getFastRedis() as unknown as MarkerStore,
 };
+
+/** Discord refuses a message over 2000 characters, Telegram over 4096; the log line keeps the full details. */
+const TEXT_MAX = 1900;
 
 export type AlertLevel = 'warning' | 'critical';
 
@@ -94,7 +97,7 @@ export async function sendAlert(
   if (!alertSettings.url) return false;
   try {
     if (!(await claim(key, Date.now()))) return false;
-    const text = `[kestrel ${level}] ${message}\n${JSON.stringify(details)}`;
+    const text = `[kestrel ${level}] ${message}\n${JSON.stringify(details)}`.slice(0, TEXT_MAX);
     const res = await timeout(
       alertSettings.fetch(alertSettings.url, {
         method: 'POST',
