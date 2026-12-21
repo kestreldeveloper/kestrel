@@ -39,7 +39,12 @@ export async function saveRecipient(orderId: string, email: string, db: DbOrTx =
   if (!batchesConfigured()) return;
   await db
     .insert(cardLinks)
-    .values({ orderId, emailEnc: sealEmail(email.trim().toLowerCase(), orderId) })
+    .values({
+      orderId,
+      emailEnc: sealEmail(email.trim().toLowerCase(), orderId),
+      // the clock the sweep reads: the database default has microseconds, so a new row could look not yet due
+      nextAt: new Date(deliverySettings.now()),
+    })
     .onConflictDoNothing();
 }
 

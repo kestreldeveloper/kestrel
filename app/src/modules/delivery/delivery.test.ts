@@ -134,6 +134,7 @@ describe('sending the private link', () => {
     mailStatus = 500;
     expect(await sendCardLinks()).toBe(0);
     expect((await linkRow(o))?.emailEnc).not.toBeNull();
+    expect((await linkRow(o))?.attempts).toBe(1); // it was tried, not skipped as not yet due
     mailStatus = 200;
     expect(await sendCardLinks()).toBe(0); // backing off
     deliverySettings.now = () => Date.now() + 3_600_000;
