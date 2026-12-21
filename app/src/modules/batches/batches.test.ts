@@ -1,0 +1,483 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { randomBytes } from 'node:crypto';
+import { eq, sql } from 'drizzle-orm';
+import {
+  decodeFunctionData,
+  encodeAbiParameters,
+  encodeEventTopics,
+  encodeFunctionData,
+  erc20Abi,
+  type Hex,
+  type Log,
+} from 'viem';
+import fixture from '../../../test/fixtures/relay-quote-usdg-bsc';
+import { createApp } from '../../app';
+import { config } from '../../config';
+import { closeDb, getDb } from '../../db/client';
+import { runMigrations } from '../../db/migrate';
+import { batchRows, builtOps, cards, orders } from '../../db/schema';
+import { closeRedis, getRedis } from '../../lib/redis';
+import { decodeBulkBatch } from '../../shared/decode';
+import { softAuthenticator } from '../accounts/testkit';
+import { authSettings } from '../auth/service';
+import { depositoryEventsAbi } from '../checkout/contract';
+import { depositoryAbi } from '../checkout/guard';
+import { checkoutSettings } from '../checkout/service';
+import { advanceOrder, orderDeps } from '../orders/advance';
+import type { ReceiptView } from '../orders/landed';
+import { updateCardStatus } from '../orders/repository';
+import { closeOrdersQueue } from '../orders/worker';
+import { mockControl } from '../provider/mock';
+import { type RelayQuote, RelayQuoteResponse, relayDeps } from '../relay/client';
+import { webhookKeySettings } from '../webhooks/crypto';
+import { type EmitJob, webhookDeps } from '../webhooks/events';
+import { ssrfDeps } from '../webhooks/ssrf';
+import { batchKeySettings } from './crypto';
+import { rollupBatch } from './rollup';
+
+const ORIGIN = 'http://localhost:3000';
+const USDG = config.USDG_ADDRESS.toLowerCase();
+const DEPOSITORY = '0x4cd00e387622c35bddb9b4c962c136462338bc31';
+const FEE_SAFE = '0x3333333333333333333333333333333333333333';
+const BUYER = '0x1111111111111111111111111111111111111111';
+
+/** The live Relay quote rebuilt for another buyer, recipient and amount, with its own request id. */
+function quoteFor(p: { buyer: string; recipient: string; outUnits: bigint; amountIn: bigint }): RelayQuote {
+  // biome-ignore lint/suspicious/noExplicitAny: fixture surgery
+  const q = RelayQuoteResponse.parse(structuredClone(fixture)) as RelayQuote & { protocol: { v2: any } };
+  const v2 = q.protocol.v2;
+  const rid = `0x${randomBytes(32).toString('hex')}`;
+  v2.orderId = rid;
+  for (const s of q.steps) s.requestId = rid;
+  q.details.recipient = p.recipient;
+  q.details.currencyIn.amount = p.amountIn.toString();
+  q.details.currencyOut.amount = p.outUnits.toString();
+  v2.paymentDetails.amount = p.amountIn.toString();
+  v2.orderData.inputs[0].payment.amount = p.amountIn.toString();
+  for (const r of v2.orderData.inputs[0].refunds)
+    r.recipient = r.chainId === 'robinhood' ? p.buyer : p.recipient;
+  v2.orderData.output.payments[0].recipient = p.recipient;
+  v2.orderData.output.payments[0].minimumAmount = p.outUnits.toString();
+  const [approve, deposit] = q.steps.map((s) => s.items[0]?.data);
+  if (!approve || !deposit) throw new Error('fixture shape');
+  approve.data = encodeFunctionData({
+    abi: erc20Abi,
+    functionName: 'approve',
+    args: [DEPOSITORY, p.amountIn],
+  });
+  deposit.data = encodeFunctionData({
+    abi: depositoryAbi,
+    functionName: 'depositErc20',
+    args: [p.buyer as Hex, USDG as Hex, p.amountIn, rid as Hex],
+  });
+  return q;
+}
+
+const app = createApp();
+// biome-ignore lint/suspicious/noExplicitAny: response bodies are read loosely in tests
+type Body = Record<string, any>;
+type Res = { status: number; body: Body; text: string; headers: Headers };
+async function call(method: string, path: string, body?: unknown, token?: string, type = 'application/json') {
+  const headers: Record<string, string> = { 'content-type': type };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const r = await app.request(path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+  });
+  const text = await r.text();
+  let parsed: Body = {};
+  try {
+    parsed = JSON.parse(text);
+  } catch {}
+  return { status: r.status, body: parsed, text, headers: r.headers } as Res;
+}
+const post = (path: string, body: unknown = {}, token?: string) => call('POST', path, body, token);
+const get = (path: string, token?: string) => call('GET', path, undefined, token);
+
+async function newOrg() {
+  const auth = softAuthenticator();
+  const opts = await post('/v1/auth/passkey/register-options', { label: 'owner' });
+  const res = await post('/v1/orgs', {
+    name: 'Acme',
+    credential: { kind: 'passkey', registration: auth.register(opts.body.challenge) },
+    bearer: true,
+  });
+  expect(res.status).toBe(201);
+  return { orgId: res.body.org.orgId as string, token: res.body.session.token as string };
+}
+
+async function passkeyMember(orgId: string, ownerToken: string, role: string) {
+  const inv = await post(`/v1/orgs/${orgId}/members`, { role, label: role }, ownerToken);
+  const auth = softAuthenticator();
+  const opts = await post('/v1/auth/passkey/register-options', {});
+  const acc = await post('/v1/invites/accept', {
+    code: inv.body.inviteCode,
+    credential: { kind: 'passkey', registration: auth.register(opts.body.challenge) },
+    bearer: true,
+  });
+  expect(acc.status).toBe(200);
+  return { auth, token: acc.body.session.token as string };
+}
+
+const CSV = [
+  'product,amount,recipient_email,memo,cost_center,region',
+  'visa-us-virtual,25,ana@example.com,"=HYPERLINK(""http://x"")",ops,US',
+  'mastercard-global-virtual,40.50,ben@example.com,,ops,',
+  'visa-us-virtual,60,cy@example.com,,,',
+].join('\r\n');
+
+function log(address: string, topics: Hex[], data: Hex): Log<bigint, number, false> {
+  return {
+    address: address as Hex,
+    topics: topics as [Hex, ...Hex[]],
+    data,
+    blockHash: `0x${'b'.repeat(64)}`,
+    blockNumber: 10n,
+    logIndex: 0,
+    transactionHash: `0x${'c'.repeat(64)}`,
+    transactionIndex: 0,
+    removed: false,
+  };
+}
+const transferLog = (from: string, to: string, value: bigint) =>
+  log(
+    USDG,
+    encodeEventTopics({
+      abi: erc20Abi,
+      eventName: 'Transfer',
+      args: { from: from as Hex, to: to as Hex },
+    }) as Hex[],
+    encodeAbiParameters([{ type: 'uint256' }], [value]),
+  );
+const depositLog = (depositId: Hex, amount: bigint) =>
+  log(
+    DEPOSITORY,
+    encodeEventTopics({ abi: depositoryEventsAbi, eventName: 'RelayErc20Deposit' }) as Hex[],
+    encodeAbiParameters(
+      [{ type: 'address' }, { type: 'address' }, { type: 'uint256' }, { type: 'bytes32' }],
+      [BUYER, USDG as Hex, amount, depositId],
+    ),
+  );
+
+const receipts = new Map<string, ReceiptView>();
+const jobs: EmitJob[] = [];
+const original = { ...orderDeps };
+const realFetch = relayDeps.fetch;
+const realSafe = checkoutSettings.feeSafe;
+const realKey = batchKeySettings.key;
+const realOrigins = authSettings.origins;
+const realRp = authSettings.rpId;
+const realEnqueue = webhookDeps.enqueue;
+const realLookup = ssrfDeps.lookup;
+const realHookKey = webhookKeySettings.key;
+
+beforeAll(() => runMigrations(config.DATABASE_URL));
+beforeEach(async () => {
+  await getDb().execute(
+    sql`TRUNCATE approvals, approval_requests, api_keys, auth_sessions, batch_rows, batches, webhook_deliveries,
+        webhook_endpoints, org_orders, member_credentials, org_policies, org_members, orgs, audit_log, refunds,
+        receipts, ledger_entries, cards, provider_events, built_ops, orders RESTART IDENTITY CASCADE`,
+  );
+  const redis = getRedis();
+  const keys = [
+    ...(await redis.keys('rl:*')),
+    ...(await redis.keys('fraud:vel:*')),
+    ...(await redis.keys('orgs:*')),
+    ...(await redis.keys('provider:*')),
+    ...(await redis.keys('idem:*')),
+  ];
+  if (keys.length) await redis.del(...keys);
+  receipts.clear();
+  jobs.length = 0;
+  authSettings.origins = () => [ORIGIN];
+  authSettings.rpId = () => 'localhost';
+  checkoutSettings.feeSafe = () => FEE_SAFE;
+  batchKeySettings.key = () => 'cd'.repeat(32);
+  webhookKeySettings.key = () => 'ab'.repeat(32);
+  ssrfDeps.lookup = async () => [{ address: '93.184.215.14', family: 4 as const }];
+  webhookDeps.enqueue = async (_name, data) => {
+    jobs.push(data as EmitJob);
+  };
+  relayDeps.fetch = async (_url, init) => {
+    const b = JSON.parse(String(init?.body));
+    const out = BigInt(b.amount);
+    return new Response(
+      JSON.stringify(
+        quoteFor({
+          buyer: b.user,
+          recipient: b.recipient,
+          outUnits: out,
+          amountIn: out / 10n ** 12n + 40_000n,
+        }),
+      ),
+      { status: 200 },
+    );
+  };
+  orderDeps.receipts = () => ({
+    getTransactionReceipt: async ({ hash }) => {
+      const r = receipts.get(hash);
+      if (!r) throw new Error('TransactionReceiptNotFoundError');
+      return r;
+    },
+    getTransaction: async () => {
+      throw new Error('TransactionNotFoundError');
+    },
+  });
+  orderDeps.relayStatus = async () => 'success';
+  orderDeps.alert = async () => false;
+});
+afterEach(() => {
+  Object.assign(orderDeps, original);
+  relayDeps.fetch = realFetch;
+  checkoutSettings.feeSafe = realSafe;
+  batchKeySettings.key = realKey;
+  authSettings.origins = realOrigins;
+  authSettings.rpId = realRp;
+  webhookDeps.enqueue = realEnqueue;
+  ssrfDeps.lookup = realLookup;
+  webhookKeySettings.key = realHookKey;
+});
+afterAll(async () => {
+  await closeOrdersQueue();
+  await closeRedis();
+  await closeDb();
+});
+
+const upload = (orgId: string, csv: string, token: string) =>
+  call('POST', `/v1/orgs/${orgId}/batches`, csv, token, 'text/csv');
+
+describe('bulk batches', () => {
+  test('upload -> approval -> one atomic payment -> every row delivered -> batch.completed once', async () => {
+    const o = await newOrg();
+    const ap = await passkeyMember(o.orgId, o.token, 'approver');
+    await getRedis().del(...(await getRedis().keys('rl:*')));
+    await post(`/v1/orgs/${o.orgId}/policy`, { approvalThreshold: 1 }, o.token);
+    const hook = await post(
+      `/v1/orgs/${o.orgId}/webhooks`,
+      { url: 'https://hooks.example.com/k', events: ['batch.completed'] },
+      o.token,
+    );
+    expect(hook.status).toBe(201);
+
+    const up = await upload(o.orgId, CSV, o.token);
+    expect(up.status).toBe(201);
+    expect(up.body.report).toEqual([
+      { row: 1, ok: true, reason: null },
+      { row: 2, ok: true, reason: null },
+      { row: 3, ok: true, reason: null },
+    ]);
+    const batchId = up.body.batch.batchId as string;
+    expect(up.body.batch).toMatchObject({ status: 'building', rows: 3, ok: 3, totalUsd: '125.50' });
+    // emails are stored encrypted, never in clear
+    const stored = await getDb().select().from(batchRows).where(eq(batchRows.batchId, batchId));
+    expect(stored.every((r) => r.emailEnc?.startsWith('v1.') && !r.emailEnc.includes('example.com'))).toBe(
+      true,
+    );
+
+    // paying before approval is refused
+    const early = await post(
+      `/v1/orgs/${o.orgId}/batches/${batchId}/pay`,
+      { buyer: BUYER, atomic: true },
+      o.token,
+    );
+    expect(early.status).toBe(409);
+    expect(early.body.error.message).toBe('Ask for approval of this batch first.');
+
+    const ask = await post(`/v1/orgs/${o.orgId}/batches/${batchId}/approval`, {}, o.token);
+    expect(ask.status).toBe(202);
+    expect(ask.body).toMatchObject({ decision: 'needs_approval', threshold: 1 });
+    const rid = ask.body.approvalRequestId as string;
+    const pending = await post(
+      `/v1/orgs/${o.orgId}/batches/${batchId}/pay`,
+      { buyer: BUYER, atomic: true },
+      o.token,
+    );
+    expect(pending.body.error.message).toBe('This batch is waiting for approvers (1 needed).');
+    const opts = await post(`/v1/orgs/${o.orgId}/approvals/${rid}/options`, {}, ap.token);
+    const yes = await post(
+      `/v1/orgs/${o.orgId}/approvals/${rid}/approve`,
+      { assertion: ap.auth.assert(opts.body.challenge) },
+      ap.token,
+    );
+    expect(yes.body).toMatchObject({ status: 'approved' });
+
+    // a wallet that cannot batch calls cannot pay several rows
+    const single = await post(
+      `/v1/orgs/${o.orgId}/batches/${batchId}/pay`,
+      { buyer: BUYER, atomic: false },
+      o.token,
+    );
+    expect(single.status).toBe(400);
+    expect(single.body.error.message).toContain('cannot send several calls as one batch');
+
+    const pay = await post(
+      `/v1/orgs/${o.orgId}/batches/${batchId}/pay`,
+      { buyer: BUYER, atomic: true },
+      o.token,
+    );
+    expect(pay.status).toBe(200);
+    const p = pay.body;
+    // one approve (one depository), three deposits, one fee
+    expect(p.calls).toHaveLength(5);
+    const rows = p.rows as { depositId: Hex; amountIn: string; kestrelFeeMicros: string; orderId: string }[];
+    const fee = rows.reduce((s, r) => s + BigInt(r.kestrelFeeMicros), 0n);
+    expect(BigInt(p.fee)).toBe(fee);
+    const decoded = decodeBulkBatch(
+      p.calls.map((c: Body) => ({ to: c.to, data: c.data, value: BigInt(c.value) })),
+      { buyer: BUYER, usdg: USDG, depositories: config.RELAY_ALLOWED_TARGETS, feeSafe: FEE_SAFE },
+      BigInt(p.total),
+      { rows: rows.map((r) => ({ depositId: r.depositId, amount: BigInt(r.amountIn) })), fee },
+    );
+    expect(decoded.lines).toHaveLength(5);
+    const approveArgs = decodeFunctionData({ abi: erc20Abi, data: p.calls[0].data });
+    expect(approveArgs.args?.[1]).toBe(rows.reduce((s, r) => s + BigInt(r.amountIn), 0n));
+    // the approval is spent; a second payment is refused
+    expect((await get(`/v1/orgs/${o.orgId}/approvals/${rid}`, o.token)).body.status).toBe('used');
+    const again = await post(
+      `/v1/orgs/${o.orgId}/batches/${batchId}/pay`,
+      { buyer: BUYER, atomic: true },
+      o.token,
+    );
+    expect(again.status).toBe(409);
+    // each row is an order of the batch; the emails are gone from the rows
+    const os = await getDb().select().from(orders).where(eq(orders.batchId, batchId));
+    expect(os).toHaveLength(3);
+    expect(os.every((x) => x.kind === 'batch' && x.orgId === o.orgId && x.status === 'built')).toBe(true);
+    const after = await getDb().select().from(batchRows).where(eq(batchRows.batchId, batchId));
+    expect(after.every((r) => r.emailEnc === null && r.status === 'invoiced')).toBe(true);
+
+    // the batch transaction lands: every deposit by id, one fee transfer
+    const tx = `0x${'a'.repeat(64)}`;
+    const logs = rows.flatMap((r) => [
+      transferLog(BUYER, DEPOSITORY, BigInt(r.amountIn)),
+      depositLog(r.depositId, BigInt(r.amountIn)),
+    ]);
+    receipts.set(tx, {
+      status: 'success',
+      blockNumber: 10n,
+      logs: [...logs, transferLog(BUYER, FEE_SAFE, fee)],
+    });
+    const sub = await post(`/v1/orgs/${o.orgId}/batches/${batchId}/submitted`, { txHash: tx }, o.token);
+    expect(sub.body).toMatchObject({ duplicate: false });
+    expect(
+      (await post(`/v1/orgs/${o.orgId}/batches/${batchId}/submitted`, { txHash: tx }, o.token)).body,
+    ).toMatchObject({
+      duplicate: true,
+    });
+    for (const r of rows) expect(await advanceOrder(r.orderId)).toBe('bridged');
+    const ops = await getDb().select().from(builtOps);
+    expect(ops.every((x) => x.payPath === 'batch')).toBe(true);
+    for (const r of rows) {
+      const [ord] = await getDb().select().from(orders).where(eq(orders.id, r.orderId));
+      await mockControl.markPaid(ord?.providerInvoiceId as string);
+      expect(await advanceOrder(r.orderId)).toBe('fulfilled');
+    }
+    expect((await get(`/v1/orgs/${o.orgId}/batches/${batchId}`, o.token)).body.batch.status).toBe(
+      'delivering',
+    );
+    const cs = await getDb().select().from(cards);
+    await updateCardStatus(cs[0]?.providerCardId as string, 'delivered', '4821');
+    await updateCardStatus(cs[1]?.providerCardId as string, 'delivered', '1234');
+    expect(jobs.filter((j) => j.type === 'batch.completed')).toHaveLength(0);
+    await updateCardStatus(cs[2]?.providerCardId as string, 'failed', null);
+    const done = await get(`/v1/orgs/${o.orgId}/batches/${batchId}`, o.token);
+    expect(done.body.batch).toMatchObject({ status: 'partial', ok: 2, failed: 1 });
+    expect(done.body.batch.completedAt).not.toBeNull();
+    // emitted once, however often the roll-up runs
+    await rollupBatch(batchId);
+    await rollupBatch(batchId);
+    const emitted = jobs.filter((j) => j.type === 'batch.completed');
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({ batchId, status: 'partial', ok: 2, failed: 1 });
+
+    // the report: last4 only, injection-guarded cells
+    const rep = await get(`/v1/orgs/${o.orgId}/batches/${batchId}/report.csv`, o.token);
+    expect(rep.status).toBe(200);
+    expect(rep.headers.get('content-type')).toContain('text/csv');
+    expect(rep.text).toContain(`"'=HYPERLINK(""http://x"")"`);
+    expect(rep.text).not.toContain('example.com');
+    expect(rep.text.split('\r\n')[0]).toBe(
+      'row,product,amount_usd,status,reason,last4,support_id,memo,cost_center',
+    );
+    expect(rep.text).toMatch(/,delivered,,4821,/);
+    expect((await get(`/v1/orgs/${o.orgId}/batches`, o.token)).body.batches).toHaveLength(1);
+  });
+
+  test('invalid rows keep the batch building; the same rows again refresh it; a paid batch cannot be re-uploaded', async () => {
+    const o = await newOrg();
+    const bad = await upload(o.orgId, `${CSV}\r\nnope,10,x@example.com,,,`, o.token);
+    expect(bad.status).toBe(201);
+    expect(bad.body.report[3]).toEqual({ row: 4, ok: false, reason: 'There is no card product "nope".' });
+    const id = bad.body.batch.batchId;
+    const ask = await post(`/v1/orgs/${o.orgId}/batches/${id}/approval`, {}, o.token);
+    expect(ask.status).toBe(409);
+    expect(ask.body.error.message).toBe('1 row is not valid. Fix it and upload the file again.');
+    const again = await upload(o.orgId, `${CSV}\r\nnope,10,x@example.com,,,`, o.token);
+    expect(again.body.batch.batchId).toBe(id);
+    // JSON rows with the same content are the same batch
+    const good = await post(
+      `/v1/orgs/${o.orgId}/batches`,
+      {
+        rows: [
+          {
+            product: 'visa-us-virtual',
+            amount: 25,
+            recipient_email: 'ana@example.com',
+            memo: '=HYPERLINK("http://x")',
+            cost_center: 'ops',
+            region: 'US',
+          },
+          {
+            product: 'mastercard-global-virtual',
+            amount: '40.50',
+            recipient_email: 'ben@example.com',
+            cost_center: 'ops',
+          },
+          { product: 'visa-us-virtual', amount: '60', recipient_email: 'cy@example.com' },
+        ],
+      },
+      o.token,
+    );
+    expect(good.status).toBe(201);
+    const allow = await post(`/v1/orgs/${o.orgId}/batches/${good.body.batch.batchId}/approval`, {}, o.token);
+    expect(allow.body.decision).toBe('allow');
+    const dup = await upload(o.orgId, CSV, o.token);
+    expect(dup.status).toBe(409);
+    expect(dup.body.error.message).toContain('already uploaded as batch');
+    // an unknown batch is the route's own 404
+    const missing = await get(`/v1/orgs/${o.orgId}/batches/bat_${'0'.repeat(32)}`, o.token);
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.message).toBe('Batch not found.');
+  });
+
+  test('API keys need batches:write to upload; any key of the org reads; others are refused', async () => {
+    const o = await newOrg();
+    const ro = await post(`/v1/orgs/${o.orgId}/api-keys`, { name: 'ro', scopes: ['ledger:read'] }, o.token);
+    const rw = await post(`/v1/orgs/${o.orgId}/api-keys`, { name: 'rw', scopes: ['batches:write'] }, o.token);
+    expect(rw.status).toBe(201);
+    const roKey = ro.body.key as string;
+    const rwKey = rw.body.key as string;
+    const no = await upload(o.orgId, CSV, roKey);
+    expect(no.status).toBe(403);
+    expect(no.body.error.message).toBe('This API key needs the batches:write scope for this.');
+    const yes = await upload(o.orgId, CSV, rwKey);
+    expect(yes.status).toBe(201);
+    expect((await get(`/v1/orgs/${o.orgId}/batches`, roKey)).status).toBe(200);
+    const viewer = await passkeyMember(o.orgId, o.token, 'viewer');
+    expect((await upload(o.orgId, CSV, viewer.token)).status).toBe(403);
+    expect((await call('POST', `/v1/orgs/${o.orgId}/batches`, CSV, undefined, 'text/csv')).status).toBe(401);
+    const other = await newOrg();
+    expect((await get(`/v1/orgs/${o.orgId}/batches`, other.token)).status).toBe(403);
+  });
+
+  test('uploads are refused when no email key is set, and above 256 KB', async () => {
+    const o = await newOrg();
+    batchKeySettings.key = () => '';
+    expect((await upload(o.orgId, CSV, o.token)).status).toBe(503);
+    batchKeySettings.key = () => 'cd'.repeat(32);
+    const big = await upload(o.orgId, `${CSV}\r\n${'x'.repeat(300 * 1024)}`, o.token);
+    expect(big.status).toBe(400);
+    expect(big.body.error.message).toContain('larger than 256 KB');
+  });
+});

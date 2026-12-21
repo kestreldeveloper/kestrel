@@ -1,5 +1,6 @@
 import { Link, Route, Routes } from 'react-router-dom';
 import { Layout } from './components/Layout';
+import { Bulk } from './pages/Bulk';
 import { Checkout } from './pages/Checkout';
 import { Contracts } from './pages/Contracts';
 import { Docs } from './pages/Docs';
@@ -24,6 +25,7 @@ export function App() {
       <Route element={<Layout />}>
         <Route index element={<Home />} />
         <Route path="checkout" element={<Checkout />} />
+        <Route path="bulk" element={<Bulk />} />
         <Route path="order" element={<OrderLookup />} />
         <Route path="order/:id" element={<Order />} />
         <Route path="status" element={<Status />} />

@@ -13,11 +13,23 @@ from .client import (
     verify_order,
     verify_topup,
 )
-from .decode import Allowed, Call, DecodedBatch, DecodeRefused, Line, decode_checkout_batch
+from .decode import (
+    Allowed,
+    BulkExpect,
+    BulkRow,
+    Call,
+    DecodedBatch,
+    DecodeRefused,
+    Line,
+    decode_bulk_batch,
+    decode_checkout_batch,
+)
 
 __all__ = [
     "ROBINHOOD",
     "Allowed",
+    "BulkExpect",
+    "BulkRow",
     "Call",
     "Catalog",
     "DecodeRefused",
@@ -30,6 +42,7 @@ __all__ = [
     "Response",
     "Submitted",
     "Topup",
+    "decode_bulk_batch",
     "decode_checkout_batch",
     "verify_order",
     "verify_topup",

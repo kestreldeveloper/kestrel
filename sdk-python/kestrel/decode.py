@@ -402,3 +402,128 @@ def decode_checkout_batch(
     if total_out > shown_total:
         raise refuse("more than the total shown")
     return DecodedBatch(lines=lines, total_out=total_out)
+
+
+#: The most rows one bulk payment may carry.
+BULK_MAX_ROWS = 200
+
+
+@dataclass(frozen=True)
+class BulkRow:
+    """One row of a bulk payment: the Relay deposit id its depositErc20 must carry and its exact USDG amount."""
+
+    deposit_id: str
+    amount: int
+
+
+@dataclass(frozen=True)
+class BulkExpect:
+    """What the server stored for a bulk payment: the rows in order and the summed Kestrel fee."""
+
+    rows: Sequence[BulkRow]
+    fee: int
+
+
+def decode_bulk_batch(
+    calls: Sequence[Call],
+    allowed: Allowed,
+    shown_total: int,
+    expect: BulkExpect,
+) -> DecodedBatch:
+    """Bulk mode (one atomic wallet batch for many cards, USDG only): USDG approvals to allowed depositories first,
+    then exactly one depositErc20 per row in row order (depositor = buyer, token = USDG, amount and deposit id = the
+    row's), then at most one USDG fee transfer to the fee Safe of exactly the summed fee. Per depository the approvals
+    must equal the deposits into it, and deposits plus fee must not exceed the total shown. One line per call."""
+
+    def refuse(why: str) -> DecodeRefused:
+        return DecodeRefused(why)
+
+    rows = list(expect.rows)
+    if len(rows) == 0 or len(rows) > BULK_MAX_ROWS:
+        raise refuse("unexpected number of rows")
+    if len(calls) < len(rows) + 1 or len(calls) > len(rows) * 2 + 1:
+        raise refuse("unexpected number of calls")
+
+    def is_depository(a: str) -> bool:
+        return any(_eq(x, a) for x in allowed.depositories)
+
+    lines: list[Line] = []
+    approved_to: dict[str, int] = {}
+    deposited_to: dict[str, int] = {}
+    row = 0
+    deposited = 0
+    fee = 0
+    fees = 0
+    for call in calls:
+        if call.value != 0:
+            raise refuse("sends ETH")
+        if _eq(call.to, allowed.usdg):
+            try:
+                name, words = _decode(_ERC20, call.data)
+            except _BadData:
+                raise refuse("unknown USDG call") from None
+            if name == "approve":
+                spender, amount = _address(words[0]), _uint(words[1])
+                if not is_depository(spender):
+                    raise refuse("approval for an unknown spender")
+                if row > 0:
+                    raise refuse("approval after a deposit")
+                k = spender.lower()
+                approved_to[k] = approved_to.get(k, 0) + amount
+                lines.append(Line("approve", amount))
+            elif name == "transfer":
+                to, amount = _address(words[0]), _uint(words[1])
+                if not _eq(to, allowed.fee_safe):
+                    raise refuse("USDG sent to an unknown address")
+                if row != len(rows):
+                    raise refuse("fee before the last deposit")
+                fees += 1
+                if fees > 1:
+                    raise refuse("more than one fee transfer")
+                fee += amount
+                lines.append(Line("fee", amount))
+            else:
+                raise refuse(f"USDG {name} is not allowed")
+        elif is_depository(call.to):
+            try:
+                name, words = _decode(_DEPOSITORY, call.data)
+            except _BadData:
+                raise refuse("unknown depository call") from None
+            if name != "depositErc20":
+                raise refuse("not a USDG deposit")
+            depositor, token = _address(words[0]), _address(words[1])
+            amount, deposit_id = _uint(words[2]), _bytes32(words[3])
+            if row >= len(rows):
+                raise refuse("more deposits than rows")
+            want = rows[row]
+            if not _eq(depositor, allowed.buyer):
+                raise refuse("deposit for someone else")
+            if not _eq(token, allowed.usdg):
+                raise refuse("deposit of another token")
+            if not _eq(deposit_id, want.deposit_id):
+                raise refuse(f"deposit {row + 1} is not for its row")
+            if amount != want.amount:
+                raise refuse(f"deposit {row + 1} amount differs from its row")
+            if amount == 0:
+                raise refuse("no deposit")
+            k = call.to.lower()
+            deposited_to[k] = deposited_to.get(k, 0) + amount
+            deposited += amount
+            row += 1
+            lines.append(Line("deposit", amount))
+        else:
+            raise refuse("call to an unknown contract")
+    if row != len(rows):
+        raise refuse("fewer deposits than rows")
+    for k, amount in approved_to.items():
+        if amount != deposited_to.get(k, 0):
+            raise refuse("approval differs from the deposits")
+    for k, amount in deposited_to.items():
+        if amount != approved_to.get(k, 0):
+            raise refuse("approval differs from the deposits")
+    if fee != expect.fee:
+        raise refuse("fee differs from the summed fee")
+    total_out = deposited + fee
+    if total_out > shown_total:
+        raise refuse("more than the total shown")
+    return DecodedBatch(lines=lines, total_out=total_out)

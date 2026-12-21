@@ -357,6 +357,212 @@ function orgPaths() {
       },
     },
     ...webhookPaths(),
+    ...batchPaths(),
+  };
+}
+
+// Bulk card batches: upload a CSV (or JSON rows), get a report per row, ask for approval over the batch hash, then pay
+// every row with ONE atomic wallet batch (an approve per Relay depository, one deposit per row, one summed fee).
+const BatchView = {
+  type: 'object',
+  properties: {
+    batchId: { type: 'string', pattern: '^bat_[0-9a-f]{32}$' },
+    status: {
+      enum: [
+        'building',
+        'awaiting_approval',
+        'awaiting_payment',
+        'paid',
+        'delivering',
+        'completed',
+        'partial',
+        'failed',
+      ],
+    },
+    rows: { type: 'integer' },
+    ok: { type: 'integer' },
+    failed: { type: 'integer' },
+    totalUsd: str,
+    totalMicros: micros,
+    csvHash: str,
+    approvalRequestId: { type: ['string', 'null'] },
+    payer: { type: ['string', 'null'] },
+    payTxHash: { type: ['string', 'null'] },
+    payLockedUntil: { type: ['string', 'null'], format: 'date-time' },
+    createdAt: { type: 'string', format: 'date-time' },
+    updatedAt: { type: 'string', format: 'date-time' },
+    completedAt: { type: ['string', 'null'], format: 'date-time' },
+  },
+} as const;
+const RowReport = {
+  type: 'object',
+  required: ['row', 'ok', 'reason'],
+  properties: { row: { type: 'integer' }, ok: { type: 'boolean' }, reason: { type: ['string', 'null'] } },
+} as const;
+const BatchPayment = {
+  type: 'object',
+  description:
+    'One payment for the whole batch. Decode every call (decodeBulkBatch) before the signature: each deposit must ' +
+    'match its row (deposit id and amount) and the fee must be the summed fee. Send the calls as ONE atomic batch.',
+  properties: {
+    batchId: str,
+    payer: address,
+    lockedUntil: { type: 'integer', description: 'Unix ms; pay before this' },
+    batchHash: hex32,
+    calls: { type: 'array', items: call },
+    total: units,
+    fee: units,
+    cardMicros: units,
+    rows: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          row: { type: 'integer' },
+          orderId: str,
+          productId: str,
+          amountMicros: units,
+          depositId: hex32,
+          amountIn: units,
+          kestrelFeeMicros: units,
+          providerFeeMicros: units,
+        },
+      },
+    },
+  },
+} as const;
+
+function batchPaths() {
+  const batchId = pathId('batchId');
+  const csvColumns = 'Columns: product, amount (USD), recipient_email, memo?, cost_center?, region?';
+  return {
+    '/v1/orgs/{id}/batches': {
+      post: {
+        summary: 'Upload a bulk batch (CSV or JSON rows, at most 200 rows and 256 KB); every row is checked',
+        description:
+          `${csvColumns}. Strict RFC 4180 CSV. A buyer or owner, or an API key with batches:write. ` +
+          'Re-uploading the same rows while the batch is building refreshes its report. Accepts Idempotency-Key.',
+        parameters: [orgId],
+        requestBody: {
+          required: true,
+          content: {
+            'text/csv': { schema: str },
+            'application/json': {
+              schema: {
+                oneOf: [
+                  { type: 'object', required: ['csv'], properties: { csv: str } },
+                  { type: 'object', required: ['rows'], properties: { rows: { type: 'array', items: obj } } },
+                ],
+              },
+            },
+          },
+        },
+        responses: {
+          '201': {
+            description: 'The batch and a report per row',
+            content: json({
+              type: 'object',
+              properties: { batch: BatchView, report: { type: 'array', items: RowReport } },
+            }),
+          },
+          '400': error,
+          '409': error,
+          '503': error,
+          ...orgAuth,
+        },
+      },
+      get: {
+        summary: 'Bulk batches of the organization, newest first',
+        parameters: [
+          orgId,
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100 } },
+          { name: 'before', in: 'query', schema: { type: 'string', format: 'date-time' } },
+        ],
+        responses: {
+          '200': {
+            description: 'Batches',
+            content: json({ type: 'object', properties: { batches: { type: 'array', items: BatchView } } }),
+          },
+          ...orgAuth,
+        },
+      },
+    },
+    '/v1/orgs/{id}/batches/{batchId}': {
+      get: {
+        summary: 'One batch with the status of every row, and its payment once built',
+        parameters: [orgId, batchId],
+        responses: {
+          '200': {
+            description: 'Batch, rows and payment',
+            content: json({
+              type: 'object',
+              properties: {
+                batch: BatchView,
+                rows: { type: 'array', items: obj },
+                payment: { oneOf: [BatchPayment, { type: 'null' }] },
+              },
+            }),
+          },
+          '404': error,
+          ...orgAuth,
+        },
+      },
+    },
+    '/v1/orgs/{id}/batches/{batchId}/report.csv': {
+      get: {
+        summary:
+          'Report as CSV: row, product, amount, status, reason, last4, support id (never card numbers or codes)',
+        description:
+          "Cells starting with = + - @ tab or CR are prefixed with ' so spreadsheets show them as text.",
+        parameters: [orgId, batchId],
+        responses: {
+          '200': { description: 'CSV', content: { 'text/csv': { schema: str } } },
+          '404': error,
+          ...orgAuth,
+        },
+      },
+    },
+    '/v1/orgs/{id}/batches/{batchId}/approval': {
+      post: {
+        summary:
+          "Run the org's policy on the whole batch: allowed, or an n-of-m approval request over the batch hash",
+        parameters: [orgId, batchId],
+        responses: {
+          '200': ok('Allowed: pay next'),
+          '202': ok('Approval request created (approvers use /v1/orgs/{id}/approvals/{requestId}/approve)'),
+          '403': error,
+          '409': error,
+          '401': error,
+        },
+      },
+    },
+    '/v1/orgs/{id}/batches/{batchId}/pay': {
+      post: {
+        summary:
+          'Build the ONE payment for the batch (atomic wallet batch); a wallet without batching pays 1 row only',
+        parameters: [orgId, batchId],
+        requestBody: body(['buyer', 'atomic'], { buyer: address, atomic: { type: 'boolean' } }),
+        responses: {
+          '200': { description: 'The payment to decode and sign', content: json(BatchPayment) },
+          '400': error,
+          '409': error,
+          '502': error,
+          '503': error,
+          ...orgAuth,
+        },
+      },
+    },
+    '/v1/orgs/{id}/batches/{batchId}/submitted': {
+      post: {
+        summary: 'Report the transaction that paid the batch; every row is then checked on chain',
+        parameters: [orgId, batchId],
+        requestBody: body(['txHash'], {
+          txHash: hex32,
+          feeTxHash: { ...hex32, description: 'Only for a 1-row batch sent call by call' },
+        }),
+        responses: { '200': ok('Recorded'), '400': error, '404': error, '409': error, ...orgAuth },
+      },
+    },
   };
 }
 

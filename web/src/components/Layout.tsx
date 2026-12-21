@@ -4,6 +4,7 @@ import { WalletButton } from './WalletButton';
 
 const nav = [
   { to: '/checkout', label: 'Buy a card' },
+  { to: '/bulk', label: 'Bulk order' },
   { to: '/order', label: 'Orders' },
   { to: '/status', label: 'Status' },
   { to: '/contracts', label: 'Contracts' },

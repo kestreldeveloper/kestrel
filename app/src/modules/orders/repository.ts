@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
-import { decodeFunctionData, erc20Abi, type Hex, parseAbi } from 'viem';
+import { decodeFunctionData, erc20Abi, type Hex, keccak256, parseAbi, toHex } from 'viem';
 import { type DbOrTx, getDb } from '../../db/client';
 import {
   auditLog,
@@ -186,6 +186,108 @@ export async function recordBuiltOrder(order: CheckoutOrder, db: DbOrTx = getDb(
   }
 }
 
+/** One row of a bulk batch, as the batch builder recorded it (USDG only; the payment is the batch's). */
+export type BatchOrderInput = {
+  orderId: string;
+  batchId: string;
+  payer: string;
+  productId: string;
+  amountMicros: bigint;
+  providerFeeMicros: bigint;
+  relayFeeMicros: bigint;
+  kestrelFeeMicros: bigint;
+  amountIn: bigint;
+  maxTotalMicros: bigint;
+  relayRequestId: string;
+  invoiceId: string;
+  invoiceExpiresAt: Date;
+  lockedUntil: Date;
+  recipientEmailHash: string;
+  /** The batch hash of the whole payment (every row's built op points at it). */
+  batchHash: Hex;
+  /** This row's depositErc20 call inside the batch. */
+  deposit: { to: `0x${string}`; data: Hex; value: string };
+  feeSafe: string;
+  createdAt: Date;
+};
+
+/** A row's own built-op hash: unique per row, derived from the batch hash. */
+export const batchRowOpHash = (batchHash: string, orderId: string): Hex =>
+  keccak256(toHex(`kestrel.batch-row.v1:${batchHash.toLowerCase()}:${orderId}`));
+
+/**
+ * Inside the batch builder's transaction: one order (kind batch, linked to the batch) and its built op per row. The
+ * op holds the row's deposit call and its share of the fee; the transaction hash lives on the batch (one transaction
+ * pays every row), so these ops never carry one.
+ */
+export async function insertBatchOrder(tx: DbOrTx, o: BatchOrderInput): Promise<void> {
+  if (!ORDER_ID.test(o.orderId)) throw new AppError('VALIDATION', 'Bad order id.');
+  await tx.insert(orders).values({
+    id: o.orderId,
+    // the org link (orders.org_id and org_orders) is made by linkOrgOrder in the same transaction
+    kind: 'batch',
+    batchId: o.batchId,
+    status: 'built',
+    payerAddress: lower(o.payer),
+    productId: o.productId,
+    amountMicros: o.amountMicros,
+    providerFeeMicros: o.providerFeeMicros,
+    relayFeeMicros: o.relayFeeMicros,
+    kestrelFeeMicros: o.kestrelFeeMicros,
+    payWith: 'USDG',
+    amountIn: o.amountIn,
+    total: o.amountIn + o.kestrelFeeMicros,
+    totalMicros: o.amountIn + o.kestrelFeeMicros,
+    maxTotalMicros: o.maxTotalMicros,
+    originChain: 4663,
+    originAsset: 'USDG',
+    relayRequestId: lower(o.relayRequestId),
+    providerInvoiceId: o.invoiceId,
+    invoiceExpiresAt: o.invoiceExpiresAt,
+    lockedUntil: o.lockedUntil,
+    recipientEmailHash: o.recipientEmailHash,
+    createdAt: o.createdAt,
+  });
+  await tx.insert(builtOps).values({
+    orderId: o.orderId,
+    hash: batchRowOpHash(o.batchHash, o.orderId),
+    relayRequestId: lower(o.relayRequestId),
+    payWith: 'USDG',
+    amountIn: o.amountIn,
+    depository: lower(o.deposit.to),
+    feeRecipient: lower(o.feeSafe),
+    feeAmount: o.kestrelFeeMicros,
+    calls: [o.deposit],
+  });
+  await audit(tx, {
+    orderId: o.orderId,
+    actor: 'api',
+    action: 'built',
+    to: 'built',
+    detail: { batchId: o.batchId, batchHash: o.batchHash, relayRequestId: lower(o.relayRequestId) },
+  });
+}
+
+export async function listBatchOrders(batchId: string, db: DbOrTx = getDb()): Promise<OrderRow[]> {
+  return db
+    .select()
+    .from(orders)
+    .where(eq(orders.batchId, batchId))
+    .orderBy(asc(orders.createdAt), asc(orders.id));
+}
+
+/** After a batch order moved or its card changed: the batch rolls up (never throws; the sweep repeats it). */
+async function rollupAfter(batchId: string | null | undefined): Promise<void> {
+  if (!batchId) return;
+  try {
+    const { rollupBatch } = await import('../batches/rollup');
+    await rollupBatch(batchId);
+  } catch (err) {
+    const { logger } = await import('../../lib/logger');
+    logger.warn({ batchId, err: (err as Error).message }, 'batch rollup deferred to the sweep');
+  }
+}
+
 export async function getOrder(orderId: string, db: DbOrTx = getDb()): Promise<OrderRow | null> {
   if (!ORDER_ID.test(orderId)) return null;
   const [row] = await db.select().from(orders).where(eq(orders.id, orderId));
@@ -285,6 +387,7 @@ export async function transition(
   });
   // committed: order.paid / order.review webhooks for org orders (never throws)
   await emitOrderTransition(moved);
+  await rollupAfter(moved.batchId);
   return moved;
 }
 
@@ -315,6 +418,11 @@ export async function submitTx(
     return await db.transaction(async (tx) => {
       const [order] = await tx.select().from(orders).where(eq(orders.id, orderId)).for('update');
       if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+      if (order.batchId)
+        throw new AppError(
+          'CONFLICT',
+          'This card is one row of a bulk batch. Report the payment on the batch, not on the card.',
+        );
       // ETH: deposit and fee are always two transactions. USDG: one (atomic batch) or two (deposit, fee).
       if (order.payWith === 'ETH' && hashes.length !== 2)
         throw new AppError('VALIDATION', 'An ETH payment has two transactions.');
@@ -500,7 +608,11 @@ export async function updateCardStatus(
     .where(eq(cards.providerCardId, providerCardId))
     .returning({ id: cards.id, orderId: cards.orderId, status: cards.status });
   // card.delivered / card.activated / card.failed webhooks when the status changed (never throws)
-  if (after && before?.status !== after.status) await emitCardStatus(after);
+  if (after && before?.status !== after.status) {
+    await emitCardStatus(after);
+    const [o] = await db.select({ batchId: orders.batchId }).from(orders).where(eq(orders.id, after.orderId));
+    await rollupAfter(o?.batchId);
+  }
 }
 
 /** Stores a sanitized Provider event once (the event id is the key). True when it was new. */

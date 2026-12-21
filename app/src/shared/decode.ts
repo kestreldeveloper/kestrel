@@ -291,3 +291,97 @@ export function decodeCheckoutBatch(
   if (totalOut > shownTotal) refuse('more than the total shown');
   return { lines, totalOut };
 }
+
+/** Most rows one bulk payment may carry (the batch stays one wallet call bundle well under the block gas limit). */
+export const BULK_MAX_ROWS = 200;
+/** One row of a bulk payment: the Relay deposit id its depositErc20 must carry and its exact USDG amount. */
+export type BulkRow = { depositId: Hex; amount: bigint };
+/** What the server stored for a bulk payment: the rows in order and the summed Kestrel fee. */
+export type BulkExpect = { rows: BulkRow[]; fee: bigint };
+
+/**
+ * Bulk mode (one atomic wallet batch for many cards, USDG only): USDG approvals to allowed depositories first, then
+ * exactly one depositErc20 per row in row order (depositor = buyer, token = USDG, amount and deposit id = the row's),
+ * then at most one USDG fee transfer to the fee Safe of exactly the summed fee. Per depository the approvals must equal
+ * the deposits into it (nothing is left approved), and deposits plus fee must not exceed the total shown.
+ * The lines come back one per call, in call order.
+ */
+export function decodeBulkBatch(
+  calls: Call[],
+  allowed: Allowed,
+  shownTotal: bigint,
+  expect: BulkExpect,
+): DecodedBatch {
+  const refuse = (why: string): never => {
+    throw new DecodeRefused(why);
+  };
+  const rows = expect.rows;
+  if (rows.length === 0 || rows.length > BULK_MAX_ROWS) refuse('unexpected number of rows');
+  if (calls.length < rows.length + 1 || calls.length > rows.length * 2 + 1)
+    refuse('unexpected number of calls');
+  const isDepository = (a: string) => allowed.depositories.some((x) => eq(x, a));
+  const lines: DecodedBatch['lines'] = [];
+  const approvedTo = new Map<string, bigint>();
+  const depositedTo = new Map<string, bigint>();
+  let row = 0;
+  let deposited = 0n;
+  let fee = 0n;
+  let fees = 0;
+  for (const call of calls) {
+    if (call.value !== 0n) refuse('sends ETH');
+    if (eq(call.to, allowed.usdg)) {
+      let d: ReturnType<typeof decodeFunctionData<typeof erc20Abi>>;
+      try {
+        d = decodeFunctionData({ abi: erc20Abi, data: call.data });
+      } catch {
+        return refuse('unknown USDG call');
+      }
+      if (d.functionName === 'approve') {
+        const [spender, amount] = d.args as readonly [string, bigint];
+        if (!isDepository(spender)) refuse('approval for an unknown spender');
+        if (row > 0) refuse('approval after a deposit');
+        const k = spender.toLowerCase();
+        approvedTo.set(k, (approvedTo.get(k) ?? 0n) + amount);
+        lines.push({ kind: 'approve', amount });
+      } else if (d.functionName === 'transfer') {
+        const [to, amount] = d.args as readonly [string, bigint];
+        if (!eq(to, allowed.feeSafe)) refuse('USDG sent to an unknown address');
+        if (row !== rows.length) refuse('fee before the last deposit');
+        fees += 1;
+        if (fees > 1) refuse('more than one fee transfer');
+        fee += amount;
+        lines.push({ kind: 'fee', amount });
+      } else refuse(`USDG ${d.functionName} is not allowed`);
+    } else if (isDepository(call.to)) {
+      let d: ReturnType<typeof decodeFunctionData<typeof depositoryAbi>>;
+      try {
+        d = decodeFunctionData({ abi: depositoryAbi, data: call.data });
+      } catch {
+        return refuse('unknown depository call');
+      }
+      if (d.functionName !== 'depositErc20') return refuse('not a USDG deposit');
+      const [depositor, token, amount, id] = d.args as readonly [string, string, bigint, string];
+      const want = rows[row];
+      if (!want) return refuse('more deposits than rows');
+      if (!eq(depositor, allowed.buyer)) refuse('deposit for someone else');
+      if (!eq(token, allowed.usdg)) refuse('deposit of another token');
+      if (!eq(id, want.depositId)) refuse(`deposit ${row + 1} is not for its row`);
+      if (amount !== want.amount) refuse(`deposit ${row + 1} amount differs from its row`);
+      if (amount === 0n) refuse('no deposit');
+      const k = call.to.toLowerCase();
+      depositedTo.set(k, (depositedTo.get(k) ?? 0n) + amount);
+      deposited += amount;
+      row += 1;
+      lines.push({ kind: 'deposit', amount });
+    } else refuse('call to an unknown contract');
+  }
+  if (row !== rows.length) refuse('fewer deposits than rows');
+  for (const [k, amount] of approvedTo)
+    if (amount !== (depositedTo.get(k) ?? 0n)) refuse('approval differs from the deposits');
+  for (const [k, amount] of depositedTo)
+    if (amount !== (approvedTo.get(k) ?? 0n)) refuse('approval differs from the deposits');
+  if (fee !== expect.fee) refuse('fee differs from the summed fee');
+  const totalOut = deposited + fee;
+  if (totalOut > shownTotal) refuse('more than the total shown');
+  return { lines, totalOut };
+}

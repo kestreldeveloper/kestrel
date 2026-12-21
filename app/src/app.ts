@@ -5,6 +5,7 @@ import { type Env, jsonError, notFound, requestId } from './lib/http';
 import { idempotency } from './lib/idempotency';
 import { apiDocs } from './modules/api/openapi';
 import { authRoutes } from './modules/auth/routes';
+import { batchRoutes } from './modules/batches/routes';
 import { checkoutRoutes } from './modules/checkout/routes';
 import { apiKeyAuthorizer } from './modules/orgs/apikeys';
 import { orgRoutes } from './modules/orgs/routes';
@@ -40,6 +41,7 @@ export function createApp() {
   checkoutRoutes(app);
   authRoutes(app);
   orgRoutes(app);
+  batchRoutes(app);
   webhookRoutes(app);
   mountLedgerRoutes(app, { authorize: apiKeyAuthorizer('ledger:read') });
   apiDocs(app);

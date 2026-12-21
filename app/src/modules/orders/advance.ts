@@ -1,6 +1,8 @@
+import { eq, inArray } from 'drizzle-orm';
 import { decodeFunctionData, type Hex } from 'viem';
 import { config } from '../../config';
-import type { OrderStatus } from '../../db/schema';
+import { type DbOrTx, getDb } from '../../db/client';
+import { batches, builtOps, type OrderStatus } from '../../db/schema';
 import { sendAlert } from '../../lib/alerts';
 import { logger } from '../../lib/logger';
 import { getRedis } from '../../lib/redis';
@@ -10,6 +12,7 @@ import { depositoryAbi } from '../checkout/guard';
 import { type CardProvider, getProvider, ProviderError } from '../provider';
 import { type RelayRequestState, relayRequestStatus } from '../relay/client';
 import {
+  checkBatchLanded,
   checkContractLanded,
   checkLanded,
   checkNativeLanded,
@@ -26,6 +29,7 @@ import {
   getOpenBuiltOp,
   getOrder,
   insertCard,
+  listBatchOrders,
   type OrderRow,
   postLedger,
   recordRelayRefund,
@@ -126,10 +130,159 @@ function contractOrderHash(order: OrderRow, op: BuiltOpRow): { orderHash: Hex; d
 
 const ageSec = (since: Date | null) => (since ? (orderDeps.now() - since.getTime()) / 1000 : 0);
 
+/** Records how the payment landed (built_ops.pay_path), inside the landed transition. */
+const setPayPath = (tx: DbOrTx, opId: bigint, path: 'batch' | 'contract') =>
+  tx.update(builtOps).set({ payPath: path }).where(eq(builtOps.id, opId));
+
+/** Ledger rows when a payment lands: the deposit into Relay and the Kestrel fee, both from the buyer. */
+async function postLanded(tx: DbOrTx, order: OrderRow, op: BuiltOpRow): Promise<void> {
+  await postLedger(tx, {
+    ref: `deposit:${order.id}`,
+    orderId: order.id,
+    orgId: order.orgId,
+    debitAccount: 'relay_in_flight',
+    creditAccount: 'buyer',
+    usdMicros: depositUsd(order),
+    assetAmt: order.amountIn,
+    asset: order.payWith,
+  });
+  if (op.feeAmount > 0n)
+    await postLedger(tx, {
+      ref: `fee:${order.id}`,
+      orderId: order.id,
+      orgId: order.orgId,
+      debitAccount: 'fee_safe',
+      creditAccount: 'buyer',
+      usdMicros: order.kestrelFeeMicros,
+      assetAmt: op.feeAmount,
+      asset: order.payWith,
+    });
+}
+
+/** The row's Relay deposit id, read from its stored depositErc20 call; null if unreadable. */
+function depositIdOf(op: BuiltOpRow): string | null {
+  const deposit = (op.calls as { data: Hex }[])[0];
+  if (!deposit) return null;
+  try {
+    const d = decodeFunctionData({ abi: depositoryAbi, data: deposit.data });
+    if (d.functionName !== 'depositErc20') return null;
+    return (d.args as readonly [string, string, bigint, Hex])[3].toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * built, one row of a bulk batch: the batch's ONE transaction pays every row, so the landed check runs on the whole
+ * batch (every row's deposit by id, the summed fee) and each row lands on its own once that passes.
+ */
+async function stepBuiltBatch(order: OrderRow, op: BuiltOpRow): Promise<OrderRow | null> {
+  const [batch] = await getDb()
+    .select({ payTxHash: batches.payTxHash, payFeeTxHash: batches.payFeeTxHash, payFee: batches.payFee })
+    .from(batches)
+    .where(eq(batches.id, order.batchId as string));
+  if (!batch) return null;
+  const expired = orderDeps.now() >= order.invoiceExpiresAt.getTime();
+  if (batch.payTxHash && (op.txState === 'submitted' || op.txState === 'none')) {
+    let receipt = await readReceipt(orderDeps.receipts(), batch.payTxHash as Hex);
+    // a 1-row batch paid call by call: the deposit and the fee are two transactions, checked together
+    if (receipt && batch.payFeeTxHash) {
+      const feeReceipt = await readReceipt(orderDeps.receipts(), batch.payFeeTxHash as Hex);
+      receipt =
+        feeReceipt && feeReceipt.status === 'success'
+          ? { ...receipt, logs: [...receipt.logs, ...feeReceipt.logs] }
+          : feeReceipt
+            ? { ...receipt, status: 'reverted' }
+            : null;
+    }
+    let result: LandedResult | null = null;
+    if (receipt) {
+      const rows: { depositId: string; depository: string; amount: bigint }[] = [];
+      let fee = 0n;
+      const siblings = await listBatchOrders(order.batchId as string);
+      // every row's op, open or not: a sibling may already have landed and moved on, its deposit is in the same receipt
+      const ops = await getDb()
+        .select()
+        .from(builtOps)
+        .where(
+          inArray(
+            builtOps.orderId,
+            siblings.map((o) => o.id),
+          ),
+        );
+      for (const o of siblings) {
+        const rowOp = o.id === order.id ? op : ops.find((x) => x.orderId === o.id);
+        const id = rowOp ? depositIdOf(rowOp) : null;
+        if (!rowOp || !id) {
+          result = { landed: false, reason: 'deposit_mismatch' };
+          break;
+        }
+        rows.push({ depositId: id, depository: rowOp.depository, amount: rowOp.amountIn });
+        fee += rowOp.feeAmount;
+      }
+      if (!result && batch.payFee !== null && fee !== batch.payFee)
+        result = { landed: false, reason: 'fee_amount_mismatch' };
+      result ??= checkBatchLanded(receipt, {
+        usdg: orderSettings.usdg(),
+        buyer: order.payerAddress,
+        rows,
+        feeSafe: op.feeRecipient,
+        fee,
+        allowedDepositories: orderSettings.allowedDepositories(),
+      });
+    }
+    if (!result) {
+      if (expired && ageSec(order.invoiceExpiresAt) > orderSettings.stuckSec)
+        return toReview(order, 'submitted_tx_missing_after_expiry', { txHash: batch.payTxHash });
+      return null;
+    }
+    if (!result.landed) {
+      await setTxState(op.id, result.reason === 'reverted' ? 'reverted' : 'refused', result.reason);
+      if (result.reason !== 'reverted')
+        await orderDeps.alert(
+          `order-refused-tx:${order.id}`,
+          'warning',
+          'Submitted batch payment failed the landed check.',
+          { orderId: order.id, batchId: order.batchId, reason: result.reason, path: 'batch' },
+        );
+      return getOrder(order.id);
+    }
+    await setTxState(op.id, 'landed', null);
+    const landed = await transition(order.id, 'built', 'landed', {
+      actor: 'worker',
+      detail: {
+        txHash: batch.payTxHash,
+        block: result.blockNumber.toString(),
+        path: 'batch',
+        batchId: order.batchId,
+      },
+      also: async (tx) => {
+        await setPayPath(tx, op.id, 'batch');
+        await postLanded(tx, order, op);
+      },
+    });
+    if (expired) return toReview(landed, 'landed_after_expiry');
+    return landed;
+  }
+  if (expired || op.txState === 'reverted' || op.txState === 'refused') {
+    let state: Awaited<ReturnType<CardProvider['invoiceState']>> | null = null;
+    try {
+      state = await orderDeps.provider().invoiceState(order.providerInvoiceId);
+    } catch {
+      state = null;
+    }
+    if (state === 'paid') return toReview(order, 'paid_without_landed_payment');
+    if (expired || state === 'expired')
+      return transition(order.id, 'built', 'expired', { actor: 'worker', detail: { invoiceState: state } });
+  }
+  return null;
+}
+
 /** built: landed check on the submitted tx, else expiry. */
 async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
   const op = await getOpenBuiltOp(order.id);
   if (!op) return null;
+  if (order.batchId) return stepBuiltBatch(order, op);
   const expired = orderDeps.now() >= order.invoiceExpiresAt.getTime();
 
   if (op.txHash && (op.txState === 'submitted' || op.txState === 'none')) {
@@ -219,30 +372,11 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
     await setTxState(op.id, 'landed', null);
     const landed = await transition(order.id, 'built', 'landed', {
       actor: 'worker',
-      // which way it was paid (batch or KestrelCheckout); built_ops has no column for it yet
+      // which way it was paid (batch or KestrelCheckout), also kept in built_ops.pay_path
       detail: { txHash: op.txHash, feeTxHash: op.feeTxHash, block: result.blockNumber.toString(), path },
       also: async (tx) => {
-        await postLedger(tx, {
-          ref: `deposit:${order.id}`,
-          orderId: order.id,
-          orgId: order.orgId,
-          debitAccount: 'relay_in_flight',
-          creditAccount: 'buyer',
-          usdMicros: depositUsd(order),
-          assetAmt: order.amountIn,
-          asset: order.payWith,
-        });
-        if (op.feeAmount > 0n)
-          await postLedger(tx, {
-            ref: `fee:${order.id}`,
-            orderId: order.id,
-            orgId: order.orgId,
-            debitAccount: 'fee_safe',
-            creditAccount: 'buyer',
-            usdMicros: order.kestrelFeeMicros,
-            assetAmt: op.feeAmount,
-            asset: order.payWith,
-          });
+        await setPayPath(tx, op.id, path);
+        await postLanded(tx, order, op);
       },
     });
     if (expired) return toReview(landed, 'landed_after_expiry');

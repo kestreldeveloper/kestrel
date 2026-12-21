@@ -9,6 +9,7 @@ import {
   type WireContract,
 } from './decode';
 
+export * from './batches';
 export {
   type Allowed,
   type Call,

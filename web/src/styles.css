@@ -148,6 +148,7 @@ p {
 }
 .nav a {
   color: var(--muted);
+  white-space: nowrap;
   text-decoration: none;
   font-size: 0.925rem;
   padding: 0.25rem 0;
@@ -461,6 +462,31 @@ tr.total td {
   }
 }
 
+/* bulk order */
+.table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.bulk .facts dd.mono {
+  overflow-wrap: anywhere;
+}
+.bulk td:first-child.num {
+  width: 4ch;
+}
+.bulk-section {
+  margin-top: 2.5rem;
+}
+.bulk-rows tbody td {
+  white-space: nowrap;
+}
+.bulk-rows td:nth-child(4) {
+  white-space: normal;
+  min-width: 14ch;
+}
+.bulk .review .btn-block + .btn-block {
+  margin-top: 0.75rem;
+}
+
 /* notices */
 .notice {
   border: 1px solid var(--line-2);
@@ -553,6 +579,17 @@ select {
   border-radius: var(--radius);
   font: 1rem var(--sans);
 }
+textarea {
+  width: 100%;
+  padding: 0.6rem 0.75rem;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  font: 0.9rem / 1.5 var(--mono);
+  resize: vertical;
+}
+textarea:focus,
 input:focus,
 select:focus {
   border-color: var(--accent);

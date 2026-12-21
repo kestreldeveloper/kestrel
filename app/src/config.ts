@@ -193,6 +193,21 @@ const envSchema = z.object({
         (/^[A-Za-z0-9+/_-]{43}=?$/.test(v) && Buffer.from(v, 'base64').length === 32),
       'WEBHOOK_SECRET_KEY: 32 bytes as hex or base64',
     ),
+
+  // Bulk card batches (spec section 5). Recipient emails wait encrypted (AES-256-GCM) between upload and payment, then
+  // are cleared; this is that key: 32 bytes as 64 hex characters or base64. Empty: bulk uploads are refused.
+  BATCH_EMAIL_KEY: z
+    .string()
+    .default('')
+    .refine(
+      (v) =>
+        v === '' ||
+        /^[0-9a-fA-F]{64}$/.test(v) ||
+        (/^[A-Za-z0-9+/_-]{43}=?$/.test(v) && Buffer.from(v, 'base64').length === 32),
+      'BATCH_EMAIL_KEY: 32 bytes as hex or base64',
+    ),
+  /** Most rows in one batch (one payment); 200 at most so the one wallet batch stays far under the gas limit. */
+  BATCH_MAX_ROWS: z.coerce.number().int().min(1).max(200).default(200),
 });
 
 type Env = z.infer<typeof envSchema>;
@@ -205,6 +220,7 @@ const SECRET_KEYS = [
   'TELEGRAM_BOT_TOKEN',
   'BUNDLER_URL',
   'WEBHOOK_SECRET_KEY',
+  'BATCH_EMAIL_KEY',
 ] as const;
 
 type SecretKey = (typeof SECRET_KEYS)[number];

@@ -219,3 +219,67 @@ export function checkContractLanded(
 /** True when a receipt carries any log from the checkout: the order was paid (or claims to be) on the contract path. */
 export const touchesCheckout = (logs: readonly { address: string }[], checkout: string) =>
   !!checkout && logs.some((l) => eq(l.address, checkout));
+
+export type BatchLandedExpect = {
+  usdg: string;
+  /** The paying account: every deposit's depositor and the sender of every USDG transfer. */
+  buyer: string;
+  /** Every row of the batch: the deposit id its depositErc20 carried, the depository and the exact amount. */
+  rows: readonly { depositId: string; depository: string; amount: bigint }[];
+  feeSafe: string;
+  /** The summed Kestrel fee of the batch (one USDG transfer). */
+  fee: bigint;
+  allowedDepositories: readonly string[];
+};
+
+/**
+ * The bulk landed check, on the ONE success receipt that pays a whole batch: for every row, the depository's
+ * RelayErc20Deposit with that row's id (depositor = buyer, USDG, exact amount), once; the USDG the buyer sent to the
+ * depositories adds up to exactly the rows; and one USDG transfer of exactly the summed fee from the buyer to the fee
+ * Safe. A row is landed only when the whole batch passes: no row is judged on its own.
+ */
+export function checkBatchLanded(
+  receipt: Pick<TransactionReceipt, 'status' | 'logs' | 'blockNumber'>,
+  x: BatchLandedExpect,
+): LandedResult {
+  if (receipt.status !== 'success') return { landed: false, reason: 'reverted' };
+  if (x.rows.length === 0) return { landed: false, reason: 'no_deposit_event' };
+  const depositories = [...new Set(x.rows.map((r) => r.depository.toLowerCase()))];
+  if (!depositories.every((d) => x.allowedDepositories.some((a) => eq(a, d))))
+    return { landed: false, reason: 'depository_not_allowed' };
+  const events = parseEventLogs({
+    abi: depositoryEventsAbi,
+    eventName: 'RelayErc20Deposit',
+    logs: receipt.logs.filter((l) => depositories.some((d) => eq(l.address, d))),
+    strict: true,
+  });
+  const used = new Set<number>();
+  for (const row of x.rows) {
+    const i = events.findIndex(
+      (e, k) => !used.has(k) && eq(e.address, row.depository) && eq(e.args.id, row.depositId),
+    );
+    if (i < 0) return { landed: false, reason: 'no_deposit_event' };
+    const e = events[i] as (typeof events)[number];
+    if (!eq(e.args.from, x.buyer) || !eq(e.args.token, x.usdg) || e.args.amount !== row.amount)
+      return { landed: false, reason: 'deposit_mismatch' };
+    used.add(i);
+  }
+  const transfers = parseEventLogs({
+    abi: erc20Abi,
+    eventName: 'Transfer',
+    logs: receipt.logs.filter((l) => eq(l.address, x.usdg)),
+    strict: true,
+  }).filter((t) => eq(t.args.from, x.buyer));
+  const intoDepositories = transfers
+    .filter((t) => depositories.some((d) => eq(t.args.to, d)))
+    .reduce((s, t) => s + t.args.value, 0n);
+  if (intoDepositories !== x.rows.reduce((s, r) => s + r.amount, 0n))
+    return { landed: false, reason: 'deposit_amount_mismatch' };
+  if (x.fee > 0n) {
+    const toFee = transfers.filter((t) => eq(t.args.to, x.feeSafe));
+    if (toFee.length === 0) return { landed: false, reason: 'no_fee_transfer' };
+    if (toFee.length !== 1 || (toFee[0] as (typeof toFee)[number]).args.value !== x.fee)
+      return { landed: false, reason: 'fee_amount_mismatch' };
+  }
+  return { landed: true, blockNumber: receipt.blockNumber };
+}

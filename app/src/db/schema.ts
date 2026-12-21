@@ -3,6 +3,7 @@ import {
   bigint,
   bigserial,
   boolean,
+  check,
   index,
   integer,
   jsonb,
@@ -48,6 +49,8 @@ export const orders = pgTable(
     kind: text('kind', { enum: ['single', 'batch'] })
       .notNull()
       .default('single'),
+    /** The bulk batch this order is one row of (kind batch); null for a single order. */
+    batchId: text('batch_id'),
     status: orderStatus('status').notNull(),
     /** Bumped on every transition: the optimistic check. */
     version: integer('version').notNull().default(0),
@@ -94,6 +97,7 @@ export const orders = pgTable(
     uniqueIndex('orders_provider_invoice_id_uq').on(t.providerInvoiceId),
     uniqueIndex('orders_tx_hash_uq').on(t.txHash),
     index('orders_status_idx').on(t.status),
+    index('orders_batch_idx').on(t.batchId),
   ],
 );
 
@@ -123,10 +127,14 @@ export const builtOps = pgTable(
     feeTxHash: text('fee_tx_hash'),
     txState: txState('tx_state').notNull().default('none'),
     txReason: text('tx_reason'),
+    /** How the payment landed: `batch` (the signed calls: one atomic wallet batch or user operation, or a bulk
+     * batch) or `contract` (KestrelCheckout.payWithPermit). Null until it lands. */
+    payPath: text('pay_path', { enum: ['batch', 'contract'] }),
     submittedAt: ts('submitted_at'),
     createdAt: ts('created_at').notNull().defaultNow(),
   },
   (t) => [
+    check('built_ops_pay_path_ck', sql`${t.payPath} in ('batch', 'contract')`),
     uniqueIndex('built_ops_one_open_per_order').on(t.orderId).where(sql`${t.open}`),
     uniqueIndex('built_ops_hash_uq').on(t.hash),
     uniqueIndex('built_ops_tx_hash_uq').on(t.txHash),
@@ -527,7 +535,23 @@ export const webhookDeliveries = pgTable(
   ],
 );
 
-/** A bulk CSV order (filled by the bulk lane). */
+export const BATCH_STATUSES = [
+  'building',
+  'awaiting_approval',
+  'awaiting_payment',
+  'paid',
+  'delivering',
+  'completed',
+  'partial',
+  'failed',
+] as const;
+export type BatchStatus = (typeof BATCH_STATUSES)[number];
+
+/**
+ * A bulk CSV order (the bulk lane). `building` holds the validated rows (or the row report when some are invalid);
+ * approval binds to the batch hash; ONE payment (one atomic wallet batch) pays every row; then each row is an order
+ * (orders.batch_id) and the status rolls up from them. completed_at is set once, when batch.completed was emitted.
+ */
 export const batches = pgTable(
   'batches',
   {
@@ -542,26 +566,35 @@ export const batches = pgTable(
     ok: integer('ok').notNull().default(0),
     failed: integer('failed').notNull().default(0),
     totalMicros: micros('total_micros').notNull().default(sql`0`),
-    status: text('status', {
-      enum: [
-        'draft',
-        'validated',
-        'awaiting_approval',
-        'approved',
-        'paying',
-        'fulfilling',
-        'completed',
-        'failed',
-      ],
-    })
-      .notNull()
-      .default('draft'),
+    status: text('status', { enum: BATCH_STATUSES }).notNull().default('building'),
     approvalRequestId: text('approval_request_id'),
     reportRef: text('report_ref'),
+    /** The paying account (lower case) once the payment is built. */
+    payer: text('payer'),
+    /** Batch hash of the calls the payer signs (one per batch). */
+    payHash: text('pay_hash'),
+    /** The exact calls, as returned to the payer. */
+    payCalls: jsonb('pay_calls'),
+    /** Deposits plus the summed Kestrel fee, in USDG micros. */
+    payTotal: units('pay_total'),
+    payFee: units('pay_fee'),
+    payLockedUntil: ts('pay_locked_until'),
+    /** The one transaction (atomic batch or user operation bundle) that pays every row. */
+    payTxHash: text('pay_tx_hash'),
+    /** A one-row batch sent call by call (no atomic batching): the fee transaction; null otherwise. */
+    payFeeTxHash: text('pay_fee_tx_hash'),
+    paySubmittedAt: ts('pay_submitted_at'),
+    completedAt: ts('completed_at'),
     createdAt: ts('created_at').notNull().defaultNow(),
     updatedAt: ts('updated_at').notNull().defaultNow(),
   },
-  (t) => [index('batches_org_idx').on(t.orgId), uniqueIndex('batches_org_csv_uq').on(t.orgId, t.csvHash)],
+  (t) => [
+    index('batches_org_idx').on(t.orgId),
+    uniqueIndex('batches_org_csv_uq').on(t.orgId, t.csvHash),
+    uniqueIndex('batches_pay_hash_uq').on(t.payHash),
+    uniqueIndex('batches_pay_tx_hash_uq').on(t.payTxHash),
+    uniqueIndex('batches_pay_fee_tx_hash_uq').on(t.payFeeTxHash),
+  ],
 );
 
 /** One CSV row of a batch. The recipient email is only hashed here. */
@@ -579,6 +612,11 @@ export const batchRows = pgTable(
     name: text('name'),
     memo: text('memo'),
     costCenter: text('cost_center'),
+    /** The card region the row asked for (or the product's), as validated. */
+    region: text('region'),
+    /** The recipient email, AES-256-GCM under BATCH_EMAIL_KEY bound to (batch, row); cleared once the row's invoice
+     * is created (the Provider then holds it, Kestrel keeps the hash only). */
+    emailEnc: text('email_enc'),
     status: text('status', {
       enum: ['pending', 'invalid', 'invoiced', 'paid', 'fulfilled', 'failed', 'review', 'refunded'],
     })

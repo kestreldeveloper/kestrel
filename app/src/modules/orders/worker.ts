@@ -51,6 +51,13 @@ export async function enqueueAdvance(orderId: string): Promise<void> {
 export async function sweepActive(): Promise<number> {
   const rows = await listByStatus([...ACTIVE]);
   for (const r of rows) await enqueueAdvance(r.id);
+  // bulk batches whose rows moved without a roll-up (a crash between commit and roll-up) catch up here
+  try {
+    const { sweepBatches } = await import('../batches/rollup');
+    await sweepBatches();
+  } catch {
+    // retried on the next sweep
+  }
   return rows.length;
 }
 

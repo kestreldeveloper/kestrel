@@ -8,6 +8,8 @@ import {
   checkoutPayAbi,
   contractFromWire,
   DecodeRefused,
+  type BulkExpect,
+  decodeBulkBatch,
   decodeCheckoutBatch,
   PERMIT_TYPES,
   type WireContract,
@@ -58,7 +60,15 @@ const withCall = (i: number, c: Call, base = good()) => {
 const dirty = (data: Hex, wordStart: number) =>
   `${data.slice(0, 10 + wordStart * 64)}ff${data.slice(12 + wordStart * 64)}` as Hex;
 
-type Case = { name: string; unit: 'USDG' | 'ETH'; calls: Call[]; allowed: Allowed; shownTotal: bigint; contract?: WireContract };
+type Case = {
+  name: string;
+  unit: 'USDG' | 'ETH';
+  calls: Call[];
+  allowed: Allowed;
+  shownTotal: bigint;
+  contract?: WireContract;
+  bulk?: BulkExpect;
+};
 const cases: Case[] = [];
 const add = (
   name: string,
@@ -225,6 +235,65 @@ addC('hex amount', [payCall()], { contract: wc(wOrder({ deadline: '0x6b49d200' }
 
 // Calldata as [selector, word, word, ...] with the words unprefixed: easier to read than one long string, and no
 // 32-byte 0x value for the repository's key scanner to stop on. tests/test_decode.py joins it back.
+// bulk mode: one approve per depository, a deposit per row (its own id and amount), one summed fee
+const BID = (n: number) => pad(`0x${n.toString(16)}`, { size: 32 });
+const depRow = (n: number, amount: bigint, o: { depositor?: Hex; token?: Hex; to?: Hex } = {}): Call => ({
+  to: o.to ?? DEP,
+  data: encodeFunctionData({
+    abi,
+    functionName: 'depositErc20',
+    args: [o.depositor ?? BUYER, o.token ?? USDG, amount, BID(n)],
+  }),
+  value: 0n,
+});
+const R1 = 10_000_000n;
+const R2 = 25_500_000n;
+const R3 = 40_000_000n;
+const BF = 1_130_000n;
+const bulkExpect: BulkExpect = {
+  rows: [
+    { depositId: BID(1), amount: R1 },
+    { depositId: BID(2), amount: R2 },
+    { depositId: BID(3), amount: R3 },
+  ],
+  fee: BF,
+};
+const bulkGood = () => [approve(DEP, R1 + R2 + R3), depRow(1, R1), depRow(2, R2), depRow(3, R3), transfer(SAFE, BF)];
+const addBulk = (name: string, calls: Call[], o: { shown?: bigint; bulk?: BulkExpect } = {}) =>
+  cases.push({
+    name: `bulk: ${name}`,
+    unit: 'USDG',
+    calls,
+    allowed,
+    shownTotal: o.shown ?? R1 + R2 + R3 + BF,
+    bulk: o.bulk ?? bulkExpect,
+  });
+const bw = (i: number, c: Call) => withCall(i, c, bulkGood());
+addBulk('good', bulkGood());
+addBulk('good, no fee expected and none sent', bulkGood().slice(0, 4), { bulk: { ...bulkExpect, fee: 0n } });
+addBulk('approvals split in two', [approve(DEP, R1), approve(DEP, R2 + R3), ...bulkGood().slice(1)]);
+addBulk('shown total one short', bulkGood(), { shown: R1 + R2 + R3 + BF - 1n });
+addBulk('no rows', bulkGood(), { bulk: { rows: [], fee: BF } });
+addBulk('too few calls', [approve(DEP, R1 + R2 + R3), depRow(1, R1), depRow(2, R2)]);
+addBulk('rows swapped', bw(1, depRow(2, R1)));
+addBulk('amount off by one', bw(2, depRow(2, R2 + 1n)));
+addBulk('deposit for someone else', bw(1, depRow(1, R1, { depositor: OTHER })));
+addBulk('deposit of another token', bw(1, depRow(1, R1, { token: OTHER })));
+addBulk('deposit to an unknown contract', bw(1, depRow(1, R1, { to: OTHER })));
+addBulk('depositNative', bw(1, depNative(BUYER, 0n)));
+addBulk('fee to someone else', bw(4, transfer(OTHER, BF)));
+addBulk('fee differs from the sum', bw(4, transfer(SAFE, BF + 1n)), { shown: 10n ** 30n });
+addBulk('fee before the last deposit', [approve(DEP, R1 + R2 + R3), depRow(1, R1), depRow(2, R2), transfer(SAFE, BF), depRow(3, R3)]);
+addBulk('two fee transfers', [...bulkGood().slice(0, 4), transfer(SAFE, 1n), transfer(SAFE, BF - 1n)]);
+addBulk('approval after a deposit', [depRow(1, R1), approve(DEP, R1 + R2 + R3), depRow(2, R2), depRow(3, R3), transfer(SAFE, BF)]);
+addBulk('approval above the deposits', bw(0, approve(DEP, R1 + R2 + R3 + 1n)));
+addBulk('approval below the deposits', bw(0, approve(DEP, R1 + R2 + R3 - 1n)));
+addBulk('approve unknown spender', bw(0, approve(OTHER, R1 + R2 + R3)));
+addBulk('fewer deposits than rows', [approve(DEP, R1 + R2), depRow(1, R1), depRow(2, R2), transfer(SAFE, BF)]);
+addBulk('more deposits than rows', [approve(DEP, R1 + R2 + R3), depRow(1, R1), depRow(2, R2), depRow(3, R3), depRow(4, 1n)], { bulk: { ...bulkExpect, fee: 0n } });
+addBulk('call with ETH', bw(4, { ...transfer(SAFE, BF), value: 1n }));
+addBulk('USDG transferFrom', bw(4, { to: USDG, data: encodeFunctionData({ abi: erc20Abi, functionName: 'transferFrom', args: [BUYER, SAFE, BF] }), value: 0n }));
+
 const splitData = (data: Hex): string[] => {
   const rest = data.slice(10);
   const words: string[] = [data.slice(0, 10)];
@@ -242,13 +311,15 @@ const splitContract = (w: WireContract) => ({
 const out = cases.map((c) => {
   let expect: unknown;
   try {
-    const r = decodeCheckoutBatch(
-      c.calls,
-      c.allowed,
-      c.shownTotal,
-      c.unit,
-      c.contract ? contractFromWire(c.contract) : undefined,
-    );
+    const r = c.bulk
+      ? decodeBulkBatch(c.calls, c.allowed, c.shownTotal, c.bulk)
+      : decodeCheckoutBatch(
+          c.calls,
+          c.allowed,
+          c.shownTotal,
+          c.unit,
+          c.contract ? contractFromWire(c.contract) : undefined,
+        );
     expect = { ok: { lines: r.lines.map((l) => ({ kind: l.kind, amount: l.amount.toString() })), totalOut: r.totalOut.toString() } };
   } catch (e) {
     if (!(e instanceof DecodeRefused)) throw e;
@@ -261,6 +332,14 @@ const out = cases.map((c) => {
     allowed: c.allowed,
     shownTotal: c.shownTotal.toString(),
     ...(c.contract ? { contract: splitContract(c.contract) } : {}),
+    ...(c.bulk
+      ? {
+          bulk: {
+            rows: c.bulk.rows.map((r) => ({ depositId: half(r.depositId), amount: r.amount.toString() })),
+            fee: c.bulk.fee.toString(),
+          },
+        }
+      : {}),
     expect,
   };
 });
