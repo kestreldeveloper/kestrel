@@ -14,7 +14,7 @@ Status: scaffold. Modules land one todo at a time.
 - `sdk-python/`: Python client with the same check (not published)
 
 ## Requirements
-Bun 1.4.5, Foundry 1.8.4, Postgres (kestrel_test) and Redis on localhost for the app tests.
+Bun 1.4.5, Foundry 1.8.4, Node 24 (site), Python 3.12 (Python SDK); pinned in `.tool-versions` and `web/.nvmrc`; Postgres (kestrel_test) and Redis on localhost for the app tests.
 
 ### Configuration
 All settings are environment variables read in `app/src/config.ts`. The card Provider runs as a mock until
