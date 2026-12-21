@@ -29,8 +29,11 @@ export const ORDER_STATUSES = [
   'expired',
   'review',
   // Two-step card Provider (izipay): the card is issued at 0 and waits for its face-value top-up (a second payment,
-  // its own order row with leg = 'topup'); `unfunded` is the stated end when the top-up was never paid in time.
+  // its own order row with leg = 'topup'). An issued card stays open for top-ups with no deadline.
   'issued',
+  // UNUSED: kept only because migration 0010 added it to the database enum (Postgres cannot drop an enum value).
+  // No transition leads here (orders/states.ts; checkout/card-topup.test.ts proves it): a card is never cut off for
+  // an unpaid top-up.
   'unfunded',
 ] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
@@ -106,9 +109,9 @@ export const orders = pgTable(
     parentOrderId: text('parent_order_id'),
     /** leg 'card': the Provider issues the card at 0 and the face value is a second, top-up payment. */
     topupRequired: boolean('topup_required').notNull().default(false),
-    /** leg 'card': top-up payments built for this card (capped by TOPUP_LEG_MAX_ATTEMPTS). */
+    /** leg 'card': top-up payments built for this card (a count only: there is no cap on top-ups). */
     topupAttempts: integer('topup_attempts').notNull().default(0),
-    /** leg 'card', topupRequired: when the Provider issued the card (the top-up window runs from here). */
+    /** leg 'card', topupRequired: when the Provider issued the card (top-ups may be built from here on). */
     issuedAt: ts('issued_at'),
     landedAt: ts('landed_at'),
     bridgedAt: ts('bridged_at'),

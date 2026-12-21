@@ -256,7 +256,7 @@ export function createIzipayMock(opts: IzipayMockOptions) {
       if (t?.status !== 'pending') throw new Error('izipay mock: top-up not open');
       t.status = 'completed';
       const c = card(t.card_id);
-      const bps = BigInt(opts.topupFeeBps ?? 300);
+      const bps = BigInt(opts.topupFeeBps ?? 250);
       c.balance += t.amount - (t.amount * bps) / 10_000n - 100_000n;
       await webhook('topup.completed', { card_id: c.card_id, topup_id: t.topup_id });
     },

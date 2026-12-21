@@ -96,24 +96,30 @@ export type Order = {
   /**
    * Two-step card Provider: 'card' is the order you quoted; when `topupRequired` it pays the Provider's issue invoice
    * only (no Kestrel fee) and the card's face value is a second payment, built with `cardTopup` once the card is
-   * issued. 'topup' is that second payment (`parentOrderId` = the card order).
+   * issued. 'topup' is a payment onto the card (`parentOrderId` = the card order): the first one, and any later one.
    */
   leg?: 'card' | 'topup';
   parentOrderId?: string;
   topupRequired?: boolean;
   /** What the second payment is expected to cost (USD micros), shown with the first. */
   topupEstimate?: { providerMicros: string; kestrelFeeMicros: string };
-  /** GET only: where the order is now; for a two-step card, whether its top-up is due and until when. */
+  /** Shown with a two-step card quote: the card is issued first and loaded by a second payment. */
+  topupNote?: string;
+  /** GET only: where the order is now; for a two-step card, whether a top-up is due or can be built. */
   progress?: OrderProgress;
 };
 export type OrderProgress = {
   status: string;
   leg: 'card' | 'topup';
   supportId: string | null;
+  /** Two-step card only. There is no deadline: an issued card stays open for top-ups. */
   topup?: {
+    /** The first top-up (the face value) is still to pay. */
     due: boolean;
-    deadline: string | null;
-    attemptsLeft: number;
+    /** A top-up can be built now (the card is issued and none is open). */
+    available: boolean;
+    /** Top-ups credited to the card so far. */
+    credited: number;
     latest: { orderId: string; status: string } | null;
   };
 };
@@ -207,10 +213,12 @@ export class Kestrel {
     return this.req<Order>('GET', `/v1/checkout/${encodeURIComponent(id)}`);
   }
   /**
-   * The second payment of a two-step card (the card order's `progress.topup.due` is true): the card's face value onto
-   * the issued card. Only the card order's payer. Check it with verifyCardTopup before signing.
+   * A top-up of a two-step card (the card order's `progress.topup.available` is true). The first one puts the card's
+   * face value on it (leave `amountUsd` out); after that the payer may top it up again with an `amountUsd` of their
+   * choice, within the daily caps. Only the card order's payer. Check it with verifyCardTopup before signing (for a
+   * repeat top-up, `cardMicros` is its amount).
    */
-  cardTopup(orderId: string, p: { buyer: `0x${string}`; payWith?: 'USDG' | 'ETH' }) {
+  cardTopup(orderId: string, p: { buyer: `0x${string}`; payWith?: 'USDG' | 'ETH'; amountUsd?: string }) {
     return this.req<Order>('POST', `/v1/checkout/${encodeURIComponent(orderId)}/topup`, p);
   }
   topup(p: { buyer: `0x${string}`; originChainId: number; amountUsd: string }) {
@@ -393,11 +401,12 @@ export function verifyContractOrder(
   return checkFee(d, order, 'USDG', e);
 }
 
-/** What the caller knows about a card's top-up payment: the card order it tops up and that card's face value. */
+/** What the caller knows about a card's top-up payment: the card order it tops up and the amount it puts on the card. */
 export type CardTopupExpect = VerifyExpect & {
   /** The card order (the order you quoted): the top-up must name exactly this one. */
   parentOrderId: string;
-  /** The card amount you asked for, in USD micros (required here). */
+  /** The amount this top-up puts on the card, in USD micros (required here): the face value for the first top-up, the
+   * amount you asked for on a later one. */
   cardMicros: bigint | string;
   /**
    * The Kestrel fee the card's first payment already charged (USD micros; 0 for a two-step card payment, which

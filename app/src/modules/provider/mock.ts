@@ -226,9 +226,9 @@ export const mockControl = {
 
 // ------------------------------------------------------------------------------------- two-step mock (izipay shape)
 
-/** The two-step mock's issue fee (izipay: 10 USD) and top-up fee rule (izipay: 300 bps plus 0.10 USD network). */
+/** The two-step mock's issue fee (izipay: 10 USD) and top-up fee rule (izipay: 250 bps plus 0.10 USD network). */
 export const TWO_STEP_ISSUE_FEE_MICROS = 10_000_000n;
-export const TWO_STEP_TOPUP_FEE_BPS = 300n;
+export const TWO_STEP_TOPUP_FEE_BPS = 250n;
 export const TWO_STEP_NETWORK_FEE_MICROS = 100_000n;
 /** What the two-step mock charges to land `faceMicros` on a card (smallest amount, izipay's rule). */
 export const twoStepTopupCharge = (faceMicros: bigint) =>

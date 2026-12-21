@@ -52,6 +52,11 @@ const CardTopupBody = z
     buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
     payWith: z.enum(['USDG', 'ETH']).default('USDG'),
     atomic: z.boolean().optional(),
+    /** USD to put on the card, up to 2 decimals. The first top-up is the card's face value (may be left out). */
+    amountUsd: z
+      .string()
+      .regex(/^\d{1,6}(\.\d{1,2})?$/)
+      .optional(),
   })
   .strict();
 
@@ -65,6 +70,10 @@ export const usdToMicros = (s: string) => {
   const [w = '0', f = ''] = s.split('.');
   return BigInt(w) * 1_000_000n + BigInt(f.padEnd(6, '0'));
 };
+
+/** Said with every two-step card quote, before the first signature. */
+export const TOPUP_NOTE =
+  'This card is issued first, with a zero balance. Its amount is loaded by a second payment once the card is issued.';
 
 /** What the buyer sees before signing: every fee, the total, the exact calls. */
 export function view(o: CheckoutOrder) {
@@ -92,14 +101,19 @@ export function view(o: CheckoutOrder) {
     leg: o.leg ?? 'card',
     ...(o.parentOrderId ? { parentOrderId: o.parentOrderId } : {}),
     ...(o.topupRequired
-      ? { topupRequired: true, ...(o.topupEstimate ? { topupEstimate: o.topupEstimate } : {}) }
+      ? {
+          topupRequired: true,
+          ...(o.topupEstimate ? { topupEstimate: o.topupEstimate } : {}),
+          topupNote: TOPUP_NOTE,
+        }
       : {}),
   };
 }
 
 /**
  * Where the order is now (from the order record the worker moves; the quote copy above never changes). A two-step
- * card order also says whether its top-up payment is due, until when, and the latest top-up payment's state.
+ * card order also says whether its first top-up is due, whether a top-up can be built now, how many were credited, and
+ * the latest top-up payment's state. There is no deadline: an issued card stays open for top-ups.
  */
 const OPEN_LEG: ReadonlySet<string> = new Set(['built', 'landed', 'bridged', 'paid', 'review']);
 
@@ -108,16 +122,16 @@ export async function progressOf(orderId: string) {
   if (!row) return null;
   const base = { status: row.status, leg: row.leg, supportId: row.supportId };
   if (row.leg !== 'card' || !row.topupRequired) return base;
-  const [latest] = await topupLegsOf(row.id);
-  const deadline = row.issuedAt
-    ? new Date(row.issuedAt.getTime() + config.TOPUP_LEG_WINDOW_SEC * 1000).toISOString()
-    : null;
+  const legs = await topupLegsOf(row.id);
+  const latest = legs[0];
+  const open = legs.some((l) => OPEN_LEG.has(l.status));
+  const loaded = row.status === 'issued' || row.status === 'fulfilled';
   return {
     ...base,
     topup: {
-      due: row.status === 'issued' && !(latest && OPEN_LEG.has(latest.status)),
-      deadline,
-      attemptsLeft: Math.max(0, config.TOPUP_LEG_MAX_ATTEMPTS - row.topupAttempts),
+      due: row.status === 'issued' && !open,
+      available: loaded && !open,
+      credited: legs.filter((l) => l.status === 'fulfilled').length,
       latest: latest ? { orderId: latest.id, status: latest.status } : null,
     },
   };
@@ -269,8 +283,9 @@ export function checkoutRoutes(app: Hono<Env>): void {
     const progress = await progressOf(order.orderId);
     return c.json({ ...view(order), ...(progress ? { progress } : {}) });
   });
-  // The second payment of a two-step card: only the card order's payer, only once the card is issued (card-topup.ts).
-  // Not closed by a wind-down (it completes an open order), but limited per client network like a quote.
+  // A top-up of a two-step card: only the card order's payer, only once the card is issued (card-topup.ts). Not closed
+  // by the wind-down middleware (the first top-up completes an open order; card-topup.ts refuses a repeat top-up while
+  // orders are closed), but limited per client network like a quote.
   app.post('/v1/checkout/:id/topup', async (c) => {
     c.header('cache-control', 'no-store');
     const ip = clientIpFrom(c, peerOf(c));
@@ -283,6 +298,7 @@ export function checkoutRoutes(app: Hono<Env>): void {
       parentOrderId: c.req.param('id'),
       buyer: parsed.data.buyer as `0x${string}`,
       payWith: parsed.data.payWith,
+      ...(parsed.data.amountUsd !== undefined ? { amountMicros: usdToMicros(parsed.data.amountUsd) } : {}),
       ip: ip || null,
     });
     return c.json(view(order), 201);

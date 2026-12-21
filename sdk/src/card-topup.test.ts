@@ -68,4 +68,10 @@ test('Kestrel.cardTopup posts to the card order', async () => {
   expect(o.leg).toBe('topup');
   expect(seen[0]?.url).toBe('https://api.example.test/v1/checkout/ord_1/topup');
   expect(JSON.parse(seen[0]?.body ?? '{}')).toEqual({ buyer: '0x1111111111111111111111111111111111111111' });
+  // a repeat top-up names its amount
+  await k.cardTopup('ord_1', { buyer: '0x1111111111111111111111111111111111111111', amountUsd: '25.50' });
+  expect(JSON.parse(seen[1]?.body ?? '{}')).toEqual({
+    buyer: '0x1111111111111111111111111111111111111111',
+    amountUsd: '25.50',
+  });
 });

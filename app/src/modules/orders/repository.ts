@@ -338,6 +338,20 @@ export async function listByStatus(statuses: OrderStatus[], db: DbOrTx = getDb()
   return db.select().from(orders).where(inArray(orders.status, statuses)).orderBy(asc(orders.createdAt));
 }
 
+/** Card orders still `issued` although one of their top-ups is fulfilled (the sweep's catch-up for a crash). */
+export async function listIssuedWithCreditedTopup(db: DbOrTx = getDb()): Promise<{ id: string }[]> {
+  return db
+    .select({ id: orders.id })
+    .from(orders)
+    .where(
+      and(
+        eq(orders.status, 'issued'),
+        sql`exists (select 1 from orders t where t.parent_order_id = ${orders.id} and t.leg = 'topup' and t.status = 'fulfilled')`,
+      ),
+    )
+    .orderBy(asc(orders.createdAt));
+}
+
 const STAMP: Partial<Record<OrderStatus, keyof OrderRow>> = {
   landed: 'landedAt',
   bridged: 'bridgedAt',

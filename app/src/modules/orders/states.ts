@@ -13,7 +13,9 @@ import type { OrderStatus } from '../../db/schema';
 // Two-step card Provider (izipay: the card is issued at 0, the face value is a second payment):
 //   paid -> issued                       (card order: the Provider issued the card; it waits for its top-up)
 //   issued -> fulfilled                  (a top-up payment of this card was credited by the Provider)
-//   issued -> unfunded                   (no top-up credited and none open when the top-up window or attempts ran out)
+// An issued card has no deadline: it waits for its first top-up for as long as it takes, and its payer may top it up
+// again after that (issued or fulfilled), each top-up a separate payment. Nothing moves a card order to `unfunded`
+// (the enum value is left in the database only; no transition names it).
 // The top-up payment itself is its own order row (leg 'topup') and runs the same machine as any order:
 //   built -> landed -> bridged -> paid -> fulfilled, with expired, review and refunded exactly as above.
 //
@@ -29,7 +31,8 @@ export const TRANSITIONS: Readonly<Record<OrderStatus, readonly OrderStatus[]>> 
   refunded: [],
   expired: [],
   review: ['refunded', 'paid', 'fulfilled', 'landed'],
-  issued: ['fulfilled', 'unfunded'],
+  issued: ['fulfilled'],
+  // unused (see schema.ts): no move into it and none out of it
   unfunded: [],
 };
 

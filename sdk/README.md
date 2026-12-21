@@ -19,10 +19,13 @@ verifyOrder(await k.order(order.orderId), buyer, feeSafe, { depositId: order.dep
 const t = await k.topup({ buyer, originChainId: 42161, amountUsd: '50' });
 verifyTopup(t, buyer, walletChainId);
 
-// a two-step card (order.topupRequired): the first payment issues the card with no Kestrel fee; once
-// (await k.order(id)).progress?.topup?.due, build and check the second payment (the card balance) the same way
+// a two-step card (order.topupRequired): the card is issued first, with no Kestrel fee, and loaded by a second
+// payment. Once (await k.order(id)).progress?.topup?.due, build and check that payment (the card balance) the same way
 const leg = await k.cardTopup(order.orderId, { buyer });
 verifyCardTopup(leg, buyer, feeSafe, { parentOrderId: order.orderId, cardMicros: 50_000_000n, asset: 'USDG' });
+// the same card can be topped up again later (progress.topup.available), any number of times within the daily caps
+const more = await k.cardTopup(order.orderId, { buyer, amountUsd: '25' });
+verifyCardTopup(more, buyer, feeSafe, { parentOrderId: order.orderId, cardMicros: 25_000_000n, asset: 'USDG' });
 ```
 
 What the check refuses:

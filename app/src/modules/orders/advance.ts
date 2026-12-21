@@ -689,34 +689,22 @@ async function settleCardOrder(parentOrderId: string): Promise<void> {
   }
 }
 
-const OPEN_TOPUP: OrderStatus[] = ['built', 'landed', 'bridged', 'paid', 'review'];
-
 /**
- * issued (a two-step card waiting for its face value): fulfilled once a top-up payment of it is fulfilled; with none
- * open, `unfunded` once the top-up window has passed or every top-up attempt is used. The card stays issued at 0
- * and its issue fee is spent (the Provider keeps it once the card exists).
+ * issued (a two-step card waiting for its face value): fulfilled once a top-up payment of it is fulfilled. There is no
+ * deadline and no attempt cap: with no top-up credited the card order stays `issued` (the card exists at 0) and its
+ * payer may build a top-up at any time.
  */
 async function stepIssued(order: OrderRow): Promise<OrderRow | null> {
-  const legs = await getDb()
-    .select({ id: orders.id, status: orders.status })
+  const [credited] = await getDb()
+    .select({ id: orders.id })
     .from(orders)
-    .where(and(eq(orders.parentOrderId, order.id), eq(orders.leg, 'topup')));
-  const credited = legs.find((l) => l.status === 'fulfilled');
-  if (credited)
-    return transition(order.id, 'issued', 'fulfilled', {
-      actor: 'worker',
-      proof: { topupCredited: true },
-      detail: { topupOrderId: credited.id },
-    });
-  if (legs.some((l) => OPEN_TOPUP.includes(l.status))) return null;
-  const windowEnd = (order.issuedAt?.getTime() ?? orderDeps.now()) + config.TOPUP_LEG_WINDOW_SEC * 1000;
-  const windowPassed = orderDeps.now() > windowEnd;
-  const attemptsUsed = order.topupAttempts >= config.TOPUP_LEG_MAX_ATTEMPTS;
-  if (!windowPassed && !attemptsUsed) return null;
-  return transition(order.id, 'issued', 'unfunded', {
+    .where(and(eq(orders.parentOrderId, order.id), eq(orders.leg, 'topup'), eq(orders.status, 'fulfilled')))
+    .limit(1);
+  if (!credited) return null;
+  return transition(order.id, 'issued', 'fulfilled', {
     actor: 'worker',
-    reason: windowPassed ? 'topup_window_passed' : 'topup_attempts_used',
-    detail: { topups: legs.length },
+    proof: { topupCredited: true },
+    detail: { topupOrderId: credited.id },
   });
 }
 

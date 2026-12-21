@@ -348,7 +348,7 @@ export async function runReconcile(
       mismatches.push({ kind: 'refund_row_order_not_refunded', orderId: o.id, detail: { status: o.status } });
     const cs = cardsBy.get(o.id) ?? [];
     // a top-up payment puts money on its card order's card and never has a card of its own; a two-step card order
-    // holds its card from issue on (issued, then fulfilled or unfunded)
+    // holds its card from issue on (issued, then fulfilled; `unfunded` is unused and only listed for the enum)
     const cardStates: OrderStatus[] = ['fulfilled', 'review', 'issued', 'unfunded'];
     if (o.leg === 'topup' && cs.length > 0) mismatches.push({ kind: 'card_on_topup_payment', orderId: o.id });
     if (o.leg !== 'topup' && ['fulfilled', 'issued', 'unfunded'].includes(o.status) && cs.length !== 1)

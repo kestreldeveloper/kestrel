@@ -210,9 +210,10 @@ and the app tests replay it through both ports).
   ETH fee is checked against the deposit with 1% slack for the ETH price. Values the integrator does not pin (the card
   amount when not given) still come from the API.
 
-- **A card's second payment** (two-step Provider). `verifyCardTopup` / `verify_card_topup` and the site's
-  `decodeCardTopup` refuse a top-up that is not marked as one, names another card order, or shows another card amount,
-  and hold the top-up's fee plus the fee the card payment already carried to 1.5% of the card. The card payment itself
+- **A card's top-up payments** (two-step Provider). `verifyCardTopup` / `verify_card_topup` and the site's
+  `decodeCardTopup` refuse a top-up that is not marked as one, names another card order, or shows another amount than
+  the one pinned (`cardMicros`: the face value for the first top-up, the amount asked for on a later one), and hold
+  the top-up's fee plus the fee the card payment already carried to 1.5% of that amount. The card payment itself
   carries no fee and passes the normal check (`sdk-python/tests/vectors.json` has the fee-less cases).
 
 ### What the check still takes on the API's word
@@ -355,27 +356,39 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   decode, which refuses a deposit carrying any other id, approvals above the deposits into the same depository, and a
   permit whose EIP-712 domain is not USDG's ("Global Dollar", version "1").
 
-## Card top-up payment (API)
+## Card top-up payments (API)
 
-A two-step card (README, Order flow) is a card order plus a top-up order (`app/src/modules/checkout/card-topup.ts`).
+A two-step card (README, Order flow) is a card order plus one top-up order per payment onto the card
+(`app/src/modules/checkout/card-topup.ts`). An issued card stays open for top-ups with no deadline and no attempt cap;
+after the first (the face value) its payer may top it up again any number of times.
 
-- **Who can build it.** Only the card order's payer: any other wallet gets the same `404` as an unknown order. The
+- **Who can build one.** Only the card order's payer: any other wallet gets the same `404` as an unknown order. The
   order id is the capability (as for `GET /v1/checkout/:id`), and the route is rate limited per IP like a quote.
-- **Bound to one card.** The top-up asks izipay for a top-up of the card stored for that order, with the top-up's own
-  order id as idempotency key, and refuses an invoice that would land less than the card amount, is already paid, or
-  is funded from the izipay balance (`FUNDED_FROM_BALANCE`). One open top-up per card (unique index
-  `orders_one_open_topup_leg_uq`); building again returns the open one.
-- **Paid by the buyer.** The top-up lands only on the payer's own funded Relay deposit (MON-01), the same matcher as
-  every payment, and a fee-less card payment still needs that deposit. The top-up reserves no limits of its own:
-  the card order reserved them for the whole card amount, and only the card order's payment is counted as paid.
+- **Bound to one card.** Each top-up asks izipay for a top-up of the card stored for that order, with the top-up's own
+  order id as idempotency key, and refuses an invoice that would land less than the amount, is already paid, or is
+  funded from the izipay balance (`FUNDED_FROM_BALANCE`). One open top-up per card (unique index
+  `orders_one_open_topup_leg_uq`); building again returns the open one. One top-up is prepared per payer wallet at a
+  time (a Redis lock around the cap check and the izipay call).
+- **Paid by the buyer.** A top-up lands only on the payer's own funded Relay deposit (MON-01), the same matcher as every
+  payment, with the Kestrel fee in the same operation. The first top-up reserves no limits of its own: the card order
+  reserved the velocity windows for the face value. A repeat top-up names its amount (whole cents, inside the
+  product's range) and is held to three caps per UTC day on top-ups opened that day, unpaid ones included until they
+  expire, expired and refunded ones excluded: per payer wallet (`CARD_TOPUP_PAYER_DAY_MICROS`, 250 USD), per org
+  (`CARD_TOPUP_ORG_DAY_MICROS`, 1,250 USD) and across everyone (`CARD_TOPUP_GLOBAL_DAY_MICROS`, 5,000 USD). Builds by
+  different payers at the same moment are not serialised, so the org and global caps can be passed by the builds in
+  flight at once (each is still a real payment by its payer). A repeat top-up is refused while orders are closed.
+- **Fee once.** Each top-up's fee is 1.5% of its amount less the card's credit: fees this card paid and kept (the card
+  payment's fee, fulfilled top-ups' fees, and refunded top-ups' fees a refund did not return) less the fee due on its
+  delivered top-ups. A refunded top-up's kept fee is used once, by the next top-up.
 - **Credited, not just paid.** The card order becomes `fulfilled` only from a top-up izipay reports as credited
-  (`completed`); paid but not credited goes to review. Reconcile flags a card on a top-up order and a fulfilled,
-  issued or unfunded card order without exactly one card.
-- **Griefing.** Each build costs an attempt (`TOPUP_LEG_MAX_ATTEMPTS`), so a leaked order id lets someone burn the
-  buyer's attempts only by building top-ups from the buyer's own wallet, which only the buyer can sign. An open top-up
-  is offered again rather than counted twice, and each izipay invoice lasts about 30 minutes.
-- **Accepted.** The issue fee is spent once the card is issued: a buyer who never pays the top-up keeps a zero-balance
-  card (`unfunded`) and is told the fee is not refundable.
+  (`completed`); paid but not credited 30 minutes after bridging goes to review with a critical alert. Reconcile flags
+  a card on a top-up order and a fulfilled or issued card order without exactly one card. `unfunded` is no longer
+  reachable: it is left in the database enum (migration 0010) and no transition names it (a test proves it).
+- **Griefing.** Whoever holds the order id and knows the payer's address can build (never sign) a repeat top-up. Its
+  unpaid izipay invoice counts on the payer's day cap until it expires (about 30 minutes), so such a person can hold a
+  payer's top-up room for that long at a time, from rate-limited networks; they can never move money or end the card.
+- **Accepted.** The issue fee is spent once the card is issued; a buyer who never pays the first top-up keeps a
+  zero-balance card that can still be loaded at any time.
 
 ## Velocity and rate limits (API)
 

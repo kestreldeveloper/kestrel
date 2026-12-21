@@ -9,7 +9,7 @@ import { isSettlementJob, runSettlementJob, scheduleSettlementJobs } from '../se
 import { isWebhookJob, runWebhookJob, scheduleWebhookJobs } from '../webhooks/jobs';
 import { advanceOrder, orderSettings } from './advance';
 import { drainProviderEvents } from './events';
-import { listByStatus } from './repository';
+import { listByStatus, listIssuedWithCreditedTopup } from './repository';
 import { pollTopups } from './topups';
 
 // BullMQ wiring for the order lane, split into three queues (lib/queue.ts) so that customer and public load cannot
@@ -37,13 +37,20 @@ export const SCHEDULERS = {
   topups: ['topups-poll'],
 } as const;
 
-/** Statuses the sweep keeps moving (review is left for the owner; issued waits for its top-up or its window). */
-export const ACTIVE = ['built', 'landed', 'bridged', 'paid', 'issued'] as const;
+/**
+ * Statuses the sweep keeps moving (review is left for the owner). An `issued` card order has no deadline, so it is not
+ * swept for ever: its top-up moves it on (advance.ts stepPaidTopup), and the sweep picks up only an issued card order
+ * whose top-up is already fulfilled (a crash between the two moves).
+ */
+export const ACTIVE = ['built', 'landed', 'bridged', 'paid'] as const;
 
 /** Injectable for the isolation property test. */
 export const moneyDeps = {
   advance: (orderId: string): Promise<unknown> => advanceOrder(orderId),
-  listActive: async (): Promise<{ id: string }[]> => listByStatus([...ACTIVE]),
+  listActive: async (): Promise<{ id: string }[]> => [
+    ...(await listByStatus([...ACTIVE])),
+    ...(await listIssuedWithCreditedTopup()),
+  ],
 };
 
 /** The queue each job name runs on. */

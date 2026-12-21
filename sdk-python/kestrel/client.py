@@ -93,13 +93,16 @@ class _OrderBase(TypedDict):
 class Order(_OrderBase, total=False):
     ethUsdPrice8: str
     #: Two-step card Provider: "card" is the order you quoted; with ``topupRequired`` it pays the issue invoice only
-    #: (no Kestrel fee) and the face value is a second payment (``card_topup``) once the card is issued. "topup" is
-    #: that second payment, ``parentOrderId`` = the card order.
+    #: (no Kestrel fee) and the face value is a second payment (``card_topup``) once the card is issued. "topup" is a
+    #: payment onto the card (the first one, or any later one), ``parentOrderId`` = the card order.
     leg: str
     parentOrderId: str
     topupRequired: bool
     topupEstimate: dict
-    #: GET only: where the order is now (for a two-step card: whether its top-up is due and until when).
+    #: Shown with a two-step card quote: the card is issued first and loaded by a second payment.
+    topupNote: str
+    #: GET only: where the order is now. For a two-step card, ``progress["topup"]`` has ``due`` (the first top-up is
+    #: still to pay), ``available`` (a top-up can be built now), ``credited`` and ``latest``. There is no deadline.
     progress: dict
 
 
@@ -241,13 +244,23 @@ class Kestrel:
         return self._req("GET", f"/v1/checkout/{urllib.parse.quote(order_id, safe='')}")
 
     def card_topup(
-        self, order_id: str, *, buyer: str, pay_with: PayWith | None = None, idempotency_key: str | None = None
+        self,
+        order_id: str,
+        *,
+        buyer: str,
+        pay_with: PayWith | None = None,
+        amount_usd: str | None = None,
+        idempotency_key: str | None = None,
     ) -> Order:
-        """The second payment of a two-step card (``order(...)["progress"]["topup"]["due"]``): the face value onto the
-        issued card. Only the card order's payer. Check it with verify_card_topup before signing."""
+        """A top-up of a two-step card (``order(...)["progress"]["topup"]["available"]``). The first one puts the face
+        value on the card (leave ``amount_usd`` out); after that the payer may top it up again with an ``amount_usd`` of
+        their choice, within the daily caps. Only the card order's payer. Check it with verify_card_topup before signing
+        (for a repeat top-up, ``card_micros`` is its amount)."""
         body: dict[str, Any] = {"buyer": buyer}
         if pay_with is not None:
             body["payWith"] = pay_with
+        if amount_usd is not None:
+            body["amountUsd"] = amount_usd
         path = f"/v1/checkout/{urllib.parse.quote(order_id, safe='')}/topup"
         return self._req("POST", path, body, idempotency_key)
 

@@ -423,7 +423,7 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
           PROVIDER_API_SECRET: 'izps_fork_run_only',
           IZIPAY_CARDHOLDER_EMAILS: 'cards1@example.com,cards2@example.com',
           IZIPAY_DAILY_CARD_LIMIT: '100',
-          // the run makes a minute's worth of izipay calls in seconds (eight cards plus a top-up): room for them
+          // the run makes a minute's worth of izipay calls in seconds (eight cards plus two top-ups): room for them
           PROVIDER_RATE_PER_MIN: '240',
         }
       : {}),
@@ -769,6 +769,100 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
       s3 = (await getOrder(o.orderId))!.status;
       if (s3 !== 'fulfilled') s3 = await advance(o.orderId);
       check(area, 'the card order is fulfilled once its top-up is', 'fulfilled', s3);
+
+      // a second top-up onto the same card, later, for an amount the payer names: its own payment with its own fee
+      const moreArea = 'buyer: card top-up again (same card)';
+      const MORE = 20_000_000n;
+      const more = await createCardTopup({
+        parentOrderId: o.orderId,
+        buyer,
+        payWith: 'USDG',
+        amountMicros: MORE,
+      });
+      const moreWire = JSON.parse(JSON.stringify(view(more))) as any;
+      const moreQuote = relay.quotes[relay.quotes.length - 1]!;
+      check(moreArea, 'a new top-up order on the same card order', o.orderId, moreWire.parentOrderId);
+      check(
+        moreArea,
+        'the amount the payer named goes on the card',
+        MORE.toString(),
+        moreWire.fees.cardMicros,
+      );
+      const moreLines = sdk.verifyCardTopup(moreWire, buyer, d.feeSafe, {
+        parentOrderId: o.orderId,
+        cardMicros: MORE,
+        depositId: moreQuote.depositId,
+        asset: 'USDG',
+      }).lines;
+      check(
+        moreArea,
+        'SDK verifyCardTopup lines (default 1.5% ceiling)',
+        'approve,deposit,fee',
+        moreLines.map((l: any) => l.kind).join(),
+      );
+      const moreFee = moreLines.find((l: any) => l.kind === 'fee')!.amount as bigint;
+      check(
+        moreArea,
+        'top-up fee = 1.5% of this top-up',
+        ((MORE * 150n + 9_999n) / 10_000n).toString(),
+        moreFee.toString(),
+      );
+      check(
+        moreArea,
+        'SDK refuses it as a top-up of another amount',
+        'refused',
+        refused(() =>
+          sdk.verifyCardTopup(moreWire, buyer, d.feeSafe, { parentOrderId: o.orderId, cardMicros: CARD }),
+        ).split(':')[0]!,
+      );
+      decodeCheckoutBatch(
+        callsFromWire(moreWire.calls),
+        allowed(buyer, moreQuote.depositId),
+        BigInt(moreWire.pay.amount),
+        'USDG',
+      );
+      const moreHashes: Hex[] = [];
+      for (const [i, c] of (moreWire.calls as { to: Address; data: Hex; value: string }[]).entries())
+        moreHashes.push(
+          (
+            await fork.send(moreArea, names[i] ?? `call ${i}`, a.buyerPermit, {
+              to: c.to,
+              data: c.data,
+              value: BigInt(c.value),
+            })
+          ).hash,
+        );
+      await submitTx(more.orderId, moreHashes.slice(1));
+      const m1 = await advance(more.orderId);
+      relay.status.set(more.relayRequestId.toLowerCase(), 'success');
+      const m2 = await advance(more.orderId);
+      await izipay.control.payTopup(more.invoiceId);
+      const m3 = await advance(more.orderId);
+      check(
+        moreArea,
+        'landed, bridged, then izipay credited the card: fulfilled',
+        'landed,bridged,fulfilled',
+        [m1, m2, m3].join(),
+      );
+      check(
+        moreArea,
+        'the card order stays fulfilled',
+        'fulfilled',
+        String((await getOrder(o.orderId))!.status),
+      );
+      meta.cardTopupAgain = {
+        topupOrder: more.orderId,
+        amountMicros: MORE.toString(),
+        total: moreWire.pay.amount,
+        feeMicros: moreFee.toString(),
+        providerFeeMicros: moreWire.fees.providerFeeMicros,
+        relayFeeMicros: moreWire.fees.relayFeeMicros,
+        status: m3,
+      };
+      say(
+        moreHashes,
+        `card top-up again: ${MORE / 1_000_000n} USD onto the same card, SDK verifyCardTopup, sent one by one, landed, bridged, izipay topup.completed, top-up ${m3}; card order fulfilled`,
+      );
       const legRow = await getOrder(leg.orderId);
       meta.cardTopup = {
         cardOrder: o.orderId,
@@ -1279,8 +1373,8 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
     };
     check(
       'provider: izipay (live adapter)',
-      'the face value went on the card through a top-up invoice',
-      '1',
+      'the face value and a second top-up went on the card through two top-up invoices',
+      '2',
       String(st.topups.filter((t) => t.status === 'completed').length),
     );
     check(

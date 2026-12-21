@@ -137,14 +137,14 @@ const envSchema = z.object({
     }),
   /** Cards one cardholder email may hold (0 = no cap). */
   IZIPAY_CARDS_PER_EMAIL: z.coerce.number().int().min(0).max(100_000).default(0),
-  /** izipay's cards-per-day account limit (10 on the shared account); new invoices stop at it, per UTC day. */
-  IZIPAY_DAILY_CARD_LIMIT: z.coerce.number().int().min(1).max(10_000).default(10),
+  /** izipay's cards-per-day account limit (live plan read 2026-12-21: 50); new invoices stop at it, per UTC day. */
+  IZIPAY_DAILY_CARD_LIMIT: z.coerce.number().int().min(1).max(10_000).default(50),
   /** izipay card types sold as products; online types only (mastercard_applepay is closed, kept as an option). */
   IZIPAY_CARD_TYPES: csv,
   /** izipay issue fee per online card (10 USD). */
   IZIPAY_ISSUE_FEE_MICROS: z.coerce.bigint().min(0n).max(100_000_000n).default(10_000_000n),
-  /** izipay top-up fee (fee_pct) in basis points. */
-  IZIPAY_TOPUP_FEE_BPS: z.coerce.number().int().min(0).max(2000).default(300),
+  /** izipay top-up fee (fee_pct) in basis points (live plan read 2026-12-21: 2.5% top-up commission). */
+  IZIPAY_TOPUP_FEE_BPS: z.coerce.number().int().min(0).max(2000).default(250),
   /** Largest card face value sold (USD micros). izipay's smallest top-up is 5 USD. */
   IZIPAY_MAX_CARD_MICROS: z.coerce.bigint().min(5_000_000n).max(10_000_000_000n).default(1_000_000_000n),
 
@@ -170,17 +170,16 @@ const envSchema = z.object({
   /** Never build a payment with less than this left on the Provider invoice (spec: 10 min). */
   MIN_INVOICE_LEFT_SEC: z.coerce.number().int().min(60).max(3600).default(600),
   /**
-   * Two-step card Provider (izipay): how long after the card is issued its buyer may still pay the face-value top-up.
-   * With no top-up credited and none open past this, the card order ends `unfunded` (the issue fee is spent).
+   * Two-step card Provider (izipay): an issued card stays open for top-ups with no deadline and no attempt cap; each
+   * top-up is a separate payment by the card order's payer. Repeat top-ups (after the first, which loads the face value
+   * the card was quoted and velocity-checked for) are capped per UTC day, in USD micros of the amount put on the card:
+   * per payer wallet, per org (an org's cards together), and across everyone. Every top-up opened that day counts
+   * toward them, the first ones too, except those that expired or were refunded. Defaults: 250 USD per payer and 5,000
+   * USD in all per day; an org 5 times a payer.
    */
-  TOPUP_LEG_WINDOW_SEC: z.coerce
-    .number()
-    .int()
-    .min(3600)
-    .max(90 * 24 * 3600)
-    .default(7 * 24 * 3600),
-  /** Top-up payments one card order may open (each is a Provider top-up invoice); past this it ends `unfunded`. */
-  TOPUP_LEG_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
+  CARD_TOPUP_PAYER_DAY_MICROS: z.coerce.bigint().positive().default(250_000_000n),
+  CARD_TOPUP_ORG_DAY_MICROS: z.coerce.bigint().positive().default(1_250_000_000n),
+  CARD_TOPUP_GLOBAL_DAY_MICROS: z.coerce.bigint().positive().default(5_000_000_000n),
 
   /** Chainlink ETH/USD on Robinhood Chain (8 decimals, no sequencer feed). */
   CHAINLINK_ETH_USD: address.default('0x78F3556b67E17Df817D51Ef5a990cDaF09E8d3A9'),

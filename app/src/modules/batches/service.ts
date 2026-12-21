@@ -877,7 +877,7 @@ export function rowState(
       return 'review';
     case 'expired':
     case 'refunded':
-    // two-step card issued at 0 whose top-up was never paid in time
+    // unused status (no transition reaches it; kept for the database enum)
     case 'unfunded':
       return 'failed';
     case 'fulfilled':

@@ -70,6 +70,9 @@ class CardTopupParity(unittest.TestCase):
         self.assertEqual(k.card_topup("ord_1", buyer="0x" + "11" * 20)["leg"], "topup")
         self.assertEqual(seen[0][:2], ("POST", "https://api.example.test/v1/checkout/ord_1/topup"))
         self.assertEqual(seen[0][2], {"buyer": "0x" + "11" * 20})
+        # a repeat top-up names its amount
+        k.card_topup("ord_1", buyer="0x" + "11" * 20, amount_usd="25.50")
+        self.assertEqual(seen[1][2], {"buyer": "0x" + "11" * 20, "amountUsd": "25.50"})
 
 
 if __name__ == "__main__":

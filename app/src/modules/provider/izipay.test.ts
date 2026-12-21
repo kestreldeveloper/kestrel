@@ -170,7 +170,8 @@ describe('izipay catalog and quote', () => {
     expect(catalog.map((p) => p.id)).toEqual(['mastercard_online', 'visa_online']);
     expect(catalog[0]).toMatchObject({ network: 'mastercard', minUsdMicros: usd(5), applePay: false });
     const q = await izipayProvider.quote('mastercard_online', usd(50));
-    expect(q.wholesaleMicros).toBe(usd(10) + usd(51.65));
+    // live plan: 2.5% top-up commission plus 0.10 USD network fee
+    expect(q.wholesaleMicros).toBe(usd(10) + usd(51.38));
     expect(q.feeMicros).toBe(q.wholesaleMicros - usd(50));
     await rejects(izipayProvider.quote('mastercard_online', usd(4.99)), 'rejected', 'AMOUNT_OUT_OF_RANGE');
     await rejects(izipayProvider.quote('nope', usd(50)), 'rejected', 'UNKNOWN_PRODUCT');
