@@ -1,18 +1,23 @@
 import { decodeFunctionData, encodeFunctionData, type Hex, parseSignature } from 'viem';
 import {
   type Allowed,
-  type Call,
+  amountFromWire,
+  callsFromWire,
   checkoutPayAbi,
   contractFromWire,
   DecodeRefused,
   decodeCheckoutBatch,
+  decodeTopupBatch,
+  topupSource,
   type WireContract,
 } from './decode';
 
 export * from './batches';
 export {
   type Allowed,
+  amountFromWire,
   type Call,
+  callsFromWire,
   type ContractMode,
   type ContractOrder,
   checkoutPayAbi,
@@ -20,8 +25,12 @@ export {
   type DecodedBatch,
   DecodeRefused,
   decodeCheckoutBatch,
+  decodeTopupBatch,
+  MAX_UINT256,
   PERMIT_TYPES,
   type PermitTypedData,
+  TOPUP_SOURCES,
+  topupSource,
   type WireContract,
 } from './decode';
 export { DEFAULT_TOLERANCE_SEC, parseSignatureHeader, signWebhook, verifyWebhook } from './webhooks';
@@ -60,6 +69,8 @@ export type Order = {
   pay: { asset: 'USDG' | 'ETH'; amount: string; decimals: number };
   ethUsdPrice8?: string;
   relayRequestId: string;
+  /** The Relay deposit id (protocol order id) every deposit call carries: which Relay order the money pays. */
+  depositId: string;
   batchHash: string;
   calls: WireCall[];
   /**
@@ -84,6 +95,8 @@ export type Topup = {
   amountIn: string;
   decimals: number;
   relayRequestId: string;
+  /** The Relay deposit id the deposit call carries. */
+  depositId: string;
   batchHash: string;
   calls: WireCall[];
 };
@@ -124,6 +137,8 @@ export class Kestrel {
         ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      // never follow a redirect with the API key: a 3xx is an error here
+      redirect: 'error',
     });
     const json = (await res.json().catch(() => null)) as {
       error?: { code?: string; message?: string };
@@ -161,32 +176,64 @@ export class Kestrel {
   }
 }
 
-const toCalls = (calls: WireCall[]): Call[] =>
-  calls.map((c) => ({ to: c.to, data: c.data, value: BigInt(c.value) }));
+const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/**
+ * The deposit id to bind the deposit to: the one in the response, which must equal `expectDepositId` when the caller
+ * holds one already (the id from the quote it asked for, when it fetches the order again). The API is still trusted to
+ * name the right Relay order in the first quote: see the SDK README, "What the check cannot see".
+ */
+function depositIdFor(fromResponse: unknown, expectDepositId?: string): string {
+  if (typeof fromResponse !== 'string') throw new DecodeRefused('no deposit id to check the deposit against');
+  if (expectDepositId !== undefined && !eq(fromResponse, expectDepositId))
+    throw new DecodeRefused('deposit is not for this order');
+  return fromResponse;
+}
 
 /**
  * Check an order's calls before asking anyone to sign: only USDG, the Relay depository and the fee Safe, for this
- * buyer, and no more than the amount shown. Throws DecodeRefused otherwise. Returns the lines to show.
+ * buyer, every deposit paying the Relay order `order.depositId` (and `expectDepositId`, when given), and no more than
+ * the amount shown. Values must be canonical decimal strings. Throws DecodeRefused otherwise. Returns the lines to show.
  */
-export function verifyOrder(order: Order, buyer: string, feeSafe: string) {
+export function verifyOrder(order: Order, buyer: string, feeSafe: string, expectDepositId?: string) {
+  const asset = order.pay?.asset;
+  if (asset !== 'USDG' && asset !== 'ETH') throw new DecodeRefused('unknown payment asset');
   const allowed: Allowed = {
     buyer,
     usdg: ROBINHOOD.usdg,
     depositories: [ROBINHOOD.relayDepository],
     feeSafe,
+    depositId: depositIdFor(order.depositId, expectDepositId),
   };
-  return decodeCheckoutBatch(toCalls(order.calls), allowed, BigInt(order.pay.amount), order.pay.asset);
+  return decodeCheckoutBatch(
+    callsFromWire(order.calls),
+    allowed,
+    amountFromWire(order.pay.amount, 'the total shown'),
+    asset,
+  );
 }
 
-/** The same check for a top-up signed on the source chain. */
-export function verifyTopup(t: Topup, buyer: string) {
-  const allowed: Allowed = {
-    buyer,
-    usdg: t.token,
-    depositories: [ROBINHOOD.relayDepository],
-    feeSafe: '0x0000000000000000000000000000000000000000',
-  };
-  return decodeCheckoutBatch(toCalls(t.calls), allowed, BigInt(t.amountIn));
+/**
+ * The same check for a top-up signed on the source chain. `walletChainId` is the chain the buyer's wallet is on (read
+ * from the wallet, not from the response): the token and decimals come from the pinned TOPUP_SOURCES for that chain,
+ * every call must be for that chain, and the response's own chain, token and decimals must agree with the pin.
+ */
+export function verifyTopup(t: Topup, buyer: string, walletChainId: number, expectDepositId?: string) {
+  const source = topupSource(walletChainId);
+  if (!source) throw new DecodeRefused('top-up from a chain that is not supported');
+  if (t.originChainId !== walletChainId) throw new DecodeRefused('top-up for another chain');
+  if (typeof t.token !== 'string' || !eq(t.token, source.token)) throw new DecodeRefused('top-up of another token');
+  if (t.decimals !== source.decimals) throw new DecodeRefused('top-up token decimals differ');
+  return decodeTopupBatch(
+    callsFromWire(t.calls),
+    {
+      buyer,
+      depositories: [ROBINHOOD.relayDepository],
+      depositId: depositIdFor(t.depositId, expectDepositId),
+    },
+    amountFromWire(t.amountIn, 'the amount shown'),
+    walletChainId,
+  );
 }
 
 /**
@@ -200,6 +247,7 @@ export function verifyContractOrder(
   feeSafe: string,
   checkout: string,
   call: WireCall | undefined = order.contract?.call,
+  expectDepositId?: string,
 ) {
   const c = order.contract;
   const allowed: Allowed = {
@@ -208,10 +256,17 @@ export function verifyContractOrder(
     depositories: [ROBINHOOD.relayDepository],
     feeSafe,
     checkout,
+    depositId: depositIdFor(order.depositId, expectDepositId),
   };
   const mode = c ? contractFromWire({ order: c.order, permitTypedData: c.permitTypedData }) : undefined;
   if (!mode || !call) throw new DecodeRefused('this order has no contract payment');
-  return decodeCheckoutBatch(toCalls([call]), allowed, BigInt(order.pay.amount), 'USDG', mode);
+  return decodeCheckoutBatch(
+    callsFromWire([call]),
+    allowed,
+    amountFromWire(order.pay.amount, 'the total shown'),
+    'USDG',
+    mode,
+  );
 }
 
 /** Puts the buyer's permit signature (65 bytes, hex) into the payWithPermit call template. */

@@ -1,6 +1,6 @@
 // Bulk card batches: upload CSV text or rows for an organization, read the per-row report, and check the ONE payment
 // (every deposit against its row, the summed fee) before anything is signed. Uses an org API key with batches:write.
-import { type Allowed, type DecodedBatch, decodeBulkBatch } from './decode';
+import { type Allowed, amountFromWire, callsFromWire, type DecodedBatch, decodeBulkBatch } from './decode';
 
 export { BULK_MAX_ROWS, type BulkExpect, type BulkRow, decodeBulkBatch } from './decode';
 
@@ -123,10 +123,8 @@ export async function createBatch(o: CreateBatchOptions): Promise<BatchUpload> {
  * must be the summed fee, and the total must not exceed what was shown. Throws DecodeRefused otherwise.
  */
 export function verifyBatchPayment(p: BatchPayment, allowed: Allowed): DecodedBatch {
-  return decodeBulkBatch(
-    p.calls.map((c) => ({ to: c.to, data: c.data, value: BigInt(c.value) })),
-    allowed,
-    BigInt(p.total),
-    { rows: p.rows.map((r) => ({ depositId: r.depositId, amount: BigInt(r.amountIn) })), fee: BigInt(p.fee) },
-  );
+  return decodeBulkBatch(callsFromWire(p.calls), allowed, amountFromWire(p.total, 'the total shown'), {
+    rows: p.rows.map((r) => ({ depositId: r.depositId, amount: amountFromWire(r.amountIn, 'a row amount') })),
+    fee: amountFromWire(p.fee, 'the fee'),
+  });
 }

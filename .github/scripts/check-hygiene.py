@@ -10,6 +10,7 @@ Rules (the name in brackets is printed in each FAIL line):
                        is checked against a SHA-256
   [ci_mirrors_local]   every job name in ci-local.sh JOBS exists in ci.yml and carries the private-repo skip condition
   [security_sections]  SECURITY.md has every required section and the privileged and invariants table markers
+  [one_lockfile]       each JS package (app, web, sdk) has bun.lock and no package-lock.json / yarn.lock / pnpm-lock.yaml
 
 Usage: check-hygiene.py [--root DIR]"""
 import json
@@ -153,7 +154,19 @@ def security_sections():
             bad("security_sections", f"SECURITY.md: table marker {marker} is missing")
 
 
-for rule in (exact_pins, fixed_pragma, vendored_libs, actions_pinned, ci_mirrors_local, security_sections):
+def one_lockfile():
+    for pkg in ("app", "web", "sdk"):
+        d = ROOT / pkg
+        if not (d / "package.json").exists():
+            continue
+        if not (d / "bun.lock").exists():
+            bad("one_lockfile", f"{pkg}/bun.lock is missing")
+        for other in ("package-lock.json", "yarn.lock", "pnpm-lock.yaml"):
+            if (d / other).exists():
+                bad("one_lockfile", f"{pkg}/{other} must not exist (bun.lock is the only lockfile)")
+
+
+for rule in (exact_pins, fixed_pragma, vendored_libs, actions_pinned, ci_mirrors_local, security_sections, one_lockfile):
     rule()
 for p in problems:
     print(p)

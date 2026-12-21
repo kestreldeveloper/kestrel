@@ -21,8 +21,12 @@ from .decode import (
     DecodedBatch,
     DecodeRefused,
     Line,
+    TOPUP_SOURCES,
+    amount_from_wire,
+    calls_from_wire,
     decode_bulk_batch,
     decode_checkout_batch,
+    decode_topup_batch,
 )
 
 __all__ = [
@@ -41,9 +45,13 @@ __all__ = [
     "Product",
     "Response",
     "Submitted",
+    "TOPUP_SOURCES",
     "Topup",
+    "amount_from_wire",
+    "calls_from_wire",
     "decode_bulk_batch",
     "decode_checkout_batch",
+    "decode_topup_batch",
     "verify_order",
     "verify_topup",
 ]

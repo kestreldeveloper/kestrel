@@ -11,7 +11,13 @@ import { ErrorBox, Loading, Notice } from '../components/ui';
 import { WalletButton } from '../components/WalletButton';
 import { CHAIN_ID, config } from '../config';
 import { ApiError, api, type PayAsset, type Checkout as Quote } from '../lib/api';
-import { type Allowed, type DecodedBatch, DecodeRefused, decodeCheckoutBatch } from '../lib/decode';
+import {
+  type Allowed,
+  amountFromWire,
+  type DecodedBatch,
+  DecodeRefused,
+  decodeCheckoutBatch,
+} from '../lib/decode';
 import { describeFee, eth, ethWithUsd, parseUsd, usd, usdg } from '../lib/money';
 import {
   decodeAndSend,
@@ -27,22 +33,27 @@ const EMAIL_RE = /^[^\s@,]{1,64}@[^\s@,]+\.[^\s@,]{2,}$/;
 
 type Phase = 'form' | 'quoting' | 'review' | 'signing';
 
+// amounts parse strictly (SDK-01, L-5): anything but a canonical decimal string is a refusal, never a guess
 function shownTotalOf(q: Quote): { unit: PayAsset; total: bigint } {
   const unit: PayAsset = q.pay?.asset ?? 'USDG';
-  if (unit === 'ETH') return { unit, total: BigInt(q.pay?.amount ?? '0') };
-  const fromFees = BigInt(q.fees.totalMicros);
+  if (unit !== 'USDG' && unit !== 'ETH') throw new DecodeRefused('unknown payment asset');
+  if (unit === 'ETH') return { unit, total: amountFromWire(q.pay?.amount, 'the total shown') };
+  const fromFees = amountFromWire(q.fees.totalMicros, 'the total shown');
   // the smaller of the two USDG figures is the one the buyer sees as the most they pay
-  const fromPay = q.pay ? BigInt(q.pay.amount) : fromFees;
+  const fromPay = q.pay ? amountFromWire(q.pay.amount, 'the total shown') : fromFees;
   // biome-ignore lint/complexity/useMathMinMax: bigint, Math.min does not take bigints
   return { unit, total: fromPay < fromFees ? fromPay : fromFees };
 }
 
-const allowedFor = (buyer: string): Allowed => ({
+// SDK-02: the deposit must pay the Relay order named in the quote this page asked for (the decode refuses without it).
+// The quote itself is the API's word; SECURITY.md lists that trust.
+const allowedFor = (buyer: string, q: Quote): Allowed => ({
   buyer,
   usdg: config.usdg,
   depositories: config.relayDepositories,
   feeSafe: config.feeSafe ?? '',
   checkout: config.checkout,
+  ...(q.depositId !== undefined ? { depositId: q.depositId } : {}),
 });
 
 export function Checkout() {
@@ -146,11 +157,15 @@ export function Checkout() {
   // decode before sign: run on the exact calls the API returned, for the wallet that is connected now
   const decode = useMemo((): { ok: DecodedBatch } | { refused: string } | null => {
     if (!quote || !address) return null;
-    const { unit, total } = shownTotalOf(quote);
     try {
-      if (contractPath && quote.contract)
-        return { ok: decodeContract(quote.contract, allowedFor(address), total).decoded };
-      return { ok: decodeCheckoutBatch(toCalls(quote.calls), allowedFor(address), total, unit) };
+      const { unit, total } = shownTotalOf(quote);
+      if (contractPath && quote.contract) {
+        // contract mode checks the order's Relay id against the quote's deposit id; refuse a quote without one
+        if (quote.depositId === undefined)
+          throw new DecodeRefused('no deposit id to check the deposit against');
+        return { ok: decodeContract(quote.contract, allowedFor(address, quote), total).decoded };
+      }
+      return { ok: decodeCheckoutBatch(toCalls(quote.calls), allowedFor(address, quote), total, unit) };
     } catch (e) {
       return {
         refused:
@@ -196,7 +211,7 @@ export function Checkout() {
               account: address,
               chainId: CHAIN_ID,
               contract: quote.contract,
-              allowed: allowedFor(address),
+              allowed: allowedFor(address, quote),
               shownTotal: total,
               stillValid,
               onStep: setStep,
@@ -205,7 +220,7 @@ export function Checkout() {
               account: address,
               chainId: CHAIN_ID,
               calls: quote.calls,
-              allowed: allowedFor(address),
+              allowed: allowedFor(address, quote),
               shownTotal: total,
               unit,
               stillValid,
@@ -255,7 +270,15 @@ export function Checkout() {
     );
 
   const locked = phase === 'review' || phase === 'signing' || phase === 'quoting';
-  const unit = quote ? shownTotalOf(quote).unit : payWith;
+  // the decode already refused a quote whose amounts do not parse; the balance hint must not throw on one
+  const shown = (() => {
+    try {
+      return quote ? shownTotalOf(quote) : null;
+    } catch {
+      return null;
+    }
+  })();
+  const unit = shown?.unit ?? quote?.pay?.asset ?? payWith;
   const balance =
     unit === 'ETH'
       ? ethBal.data
@@ -265,10 +288,10 @@ export function Checkout() {
         ? usdg(usdgBal.data)
         : undefined;
   const short =
-    quote &&
+    shown &&
     (unit === 'ETH'
-      ? ethBal.data !== undefined && ethBal.data.value < shownTotalOf(quote).total
-      : usdgBal.data !== undefined && usdgBal.data < shownTotalOf(quote).total);
+      ? ethBal.data !== undefined && ethBal.data.value < shown.total
+      : usdgBal.data !== undefined && usdgBal.data < shown.total);
 
   return (
     <div className="page checkout">

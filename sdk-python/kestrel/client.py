@@ -13,7 +13,17 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Sequence, TypedDict
 
-from .decode import Allowed, Call, DecodedBatch, decode_checkout_batch
+from .decode import (
+    Allowed,
+    DecodedBatch,
+    DecodedTopup,
+    DecodeRefused,
+    amount_from_wire,
+    calls_from_wire,
+    decode_checkout_batch,
+    decode_topup_batch,
+    topup_source,
+)
 
 PayWith = Literal["USDG", "ETH"]
 
@@ -74,6 +84,8 @@ class _OrderBase(TypedDict):
     fees: Fees
     pay: Pay
     relayRequestId: str
+    #: The Relay deposit id (protocol order id) every deposit call carries: which Relay order the money pays.
+    depositId: str
     batchHash: str
     calls: list[WireCall]
 
@@ -91,6 +103,8 @@ class Topup(TypedDict):
     amountIn: str
     decimals: int
     relayRequestId: str
+    #: The Relay deposit id the deposit call carries.
+    depositId: str
     batchHash: str
     calls: list[WireCall]
 
@@ -126,18 +140,45 @@ class Response:
 Transport = Callable[[str, str, dict[str, str], "bytes | None"], Response]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib would resend the Authorization header to whatever host it names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _urllib_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> Response:
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=30) as res:  # noqa: S310 (the base URL is the caller's)
+        with _OPENER.open(req, timeout=30) as res:  # the base URL is the caller's
             return Response(res.status, res.read())
     except urllib.error.HTTPError as e:
-        return Response(e.code, e.read())
+        # a 3xx lands here too (not followed) and is returned as an error status
+        try:
+            return Response(e.code, e.read())
+        finally:
+            e.close()
+
+
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _check_base_url(base_url: str) -> str:
+    """https only, except a local development host: the API key must not travel in clear text."""
+    u = urllib.parse.urlsplit(base_url)
+    if u.scheme == "https" and u.hostname:
+        return base_url.rstrip("/")
+    if u.scheme == "http" and u.hostname in _LOCAL_HOSTS:
+        return base_url.rstrip("/")
+    raise ValueError("base_url must be https:// (http:// only for localhost)")
 
 
 class Kestrel:
     def __init__(self, base_url: str, api_key: str | None = None, transport: Transport | None = None) -> None:
-        self._base = base_url.rstrip("/")
+        self._base = _check_base_url(base_url)
         self._key = api_key
         self._send = transport or _urllib_transport
 
@@ -214,25 +255,57 @@ class Kestrel:
         return self._req("POST", path, body, idempotency_key) or {}
 
 
-def _to_calls(calls: Sequence[WireCall]) -> list[Call]:
-    return [Call(to=c["to"], data=c["data"], value=int(c["value"])) for c in calls]
+def _deposit_id_for(from_response: Any, expect_deposit_id: str | None) -> str:
+    """The deposit id to bind the deposit to: the response's, which must equal ``expect_deposit_id`` when the caller
+    already holds one. The first quote's id is still the API's word: see the SDK README, "What the check cannot see"."""
+    if not isinstance(from_response, str):
+        raise DecodeRefused("no deposit id to check the deposit against")
+    if expect_deposit_id is not None and from_response.lower() != expect_deposit_id.lower():
+        raise DecodeRefused("deposit is not for this order")
+    return from_response
 
 
-def verify_order(order: Order, buyer: str, fee_safe: str) -> DecodedBatch:
+def verify_order(order: Order, buyer: str, fee_safe: str, expect_deposit_id: str | None = None) -> DecodedBatch:
     """Check an order's calls before asking anyone to sign: only USDG, the Relay depository and the fee Safe, for this
-    buyer, and no more than the amount shown. Raises DecodeRefused otherwise. Returns the lines to show."""
-    allowed = Allowed(
-        buyer=buyer, usdg=ROBINHOOD["usdg"], depositories=[ROBINHOOD["relayDepository"]], fee_safe=fee_safe
-    )
-    return decode_checkout_batch(_to_calls(order["calls"]), allowed, int(order["pay"]["amount"]), order["pay"]["asset"])
-
-
-def verify_topup(t: Topup, buyer: str) -> DecodedBatch:
-    """The same check for a top-up signed on the source chain."""
+    buyer, every deposit paying the Relay order ``order["depositId"]`` (and ``expect_deposit_id`` when given), and no
+    more than the amount shown. Values must be canonical decimal strings. Raises DecodeRefused otherwise."""
+    pay = order.get("pay") if isinstance(order, dict) else None
+    asset = pay.get("asset") if isinstance(pay, dict) else None
+    if asset not in ("USDG", "ETH"):
+        raise DecodeRefused("unknown payment asset")
     allowed = Allowed(
         buyer=buyer,
-        usdg=t["token"],
+        usdg=ROBINHOOD["usdg"],
         depositories=[ROBINHOOD["relayDepository"]],
-        fee_safe="0x0000000000000000000000000000000000000000",
+        fee_safe=fee_safe,
+        deposit_id=_deposit_id_for(order.get("depositId"), expect_deposit_id),
     )
-    return decode_checkout_batch(_to_calls(t["calls"]), allowed, int(t["amountIn"]))
+    return decode_checkout_batch(
+        calls_from_wire(order.get("calls")), allowed, amount_from_wire(pay.get("amount"), "the total shown"), asset
+    )
+
+
+def verify_topup(t: Topup, buyer: str, wallet_chain_id: int, expect_deposit_id: str | None = None) -> DecodedTopup:
+    """The same check for a top-up signed on the source chain. ``wallet_chain_id`` is the chain the buyer's wallet is
+    on (from the wallet, not the response): token and decimals come from the pinned TOPUP_SOURCES for that chain, every
+    call must be for it, and the response's own chain, token and decimals must agree with the pin."""
+    source = topup_source(wallet_chain_id)
+    if source is None:
+        raise DecodeRefused("top-up from a chain that is not supported")
+    origin = t.get("originChainId")
+    if type(origin) is not int or origin != wallet_chain_id:
+        raise DecodeRefused("top-up for another chain")
+    token = t.get("token")
+    if not isinstance(token, str) or token.lower() != source.token.lower():
+        raise DecodeRefused("top-up of another token")
+    decimals = t.get("decimals")
+    if type(decimals) is not int or decimals != source.decimals:
+        raise DecodeRefused("top-up token decimals differ")
+    return decode_topup_batch(
+        calls_from_wire(t.get("calls")),
+        buyer,
+        [ROBINHOOD["relayDepository"]],
+        _deposit_id_for(t.get("depositId"), expect_deposit_id),
+        amount_from_wire(t.get("amountIn"), "the amount shown"),
+        wallet_chain_id,
+    )

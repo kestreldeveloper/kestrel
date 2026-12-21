@@ -5,10 +5,11 @@ import { checkContractLanded, type ReceiptView, type TxView } from './landed';
 // Payment attribution (security review r1b-money-01..03): ONE matcher for every pay path (USDG atomic batch, USDG
 // deposit and fee sent one by one, ETH deposit plus ETH fee, KestrelCheckout payWithPermit, bulk batch). An order is
 // paid only by on-chain logs that name it: the Relay depository's deposit event carrying the order's own deposit id
-// (depositor = payer, exact amount, USDG or ETH), plus the exact Kestrel fee to the fee Safe from the payer (from the
-// checkout on the contract path). Every log used comes back as a claim (tx hash, log index); the caller writes the
-// claims in the same database transaction as the landed move, under a unique index, so no log pays twice.
-// Transaction hashes a client reports are only places to look: the logs decide.
+// (depositor = payer, exact amount, USDG or ETH) FUNDED by the payer in that same transaction (audit MON-01), plus the
+// exact Kestrel fee to the fee Safe from the payer (from the checkout on the contract path). Every log used comes back
+// as a claim (tx hash, log index); the caller writes the claims in the same database transaction as the landed move,
+// under a unique index, so no log pays twice. Transaction hashes a client reports are only places to look: the logs
+// decide.
 
 export type Sent = { hash: Hex; tx: TxView | null; receipt: ReceiptView };
 
@@ -160,20 +161,69 @@ export function matchPayment(
   const used = new Set<string>();
   const claims: ClaimSpec[] = [];
   let idSeen = false;
+  // Audit MON-01 (M-1): the deposit event's `from` is the depositor ARGUMENT, which anyone may set to anyone. A deposit
+  // counts only when the payer's own funds paid it, in the deposit's own transaction:
+  //  - USDG: an exact USDG Transfer(payer -> that depository, amount) logged before the deposit event (the depository
+  //    pulls from its caller, so this holds for an EOA and for a smart account alike); each Transfer funds one row;
+  //  - ETH: the deposit transaction's sender is the payer (a plain transfer leaves no log; the ETH fee already needs
+  //    tx.from == payer, and the ETH path is EOA-only);
+  //  - KestrelCheckout: a receipt from the configured checkout is judged by checkContractLanded below (CheckoutReceipt
+  //    payer == buyer, which the contract sets to msg.sender, the account whose USDG it pulled).
+  // So a stranger can no longer land an order that names someone else as buyer, and with it can no longer pair a
+  // victim's standalone fee with a deposit the stranger paid for.
+  const txOf = (h: string) => sent.find((s) => eq(s.hash, h));
+  const funding = parseEventLogs({
+    abi: erc20Abi,
+    eventName: 'Transfer',
+    logs: sent.flatMap((s) => s.receipt.logs).filter((l) => eq(l.address, x.usdg)),
+    strict: true,
+  }).filter((t) => eq(t.args.from, x.payer));
+  const fundUsed = new Set<string>();
+  const checkoutAddr = x.contract?.checkout;
+  const contractShaped = (e: DepositEvent) =>
+    !!checkoutAddr &&
+    x.rows.length === 1 &&
+    x.asset === 'USDG' &&
+    !!txOf(e.txHash)?.receipt.logs.some((l) => eq(l.address, checkoutAddr));
+  /** The funding log key for a deposit event, '' when funded without a log, null when not funded by the payer. */
+  const fundedBy = (e: DepositEvent, amount: bigint, depository: string): string | null => {
+    if (x.asset === 'ETH') {
+      const t = txOf(e.txHash)?.tx;
+      return t && eq(t.from, x.payer) ? '' : null;
+    }
+    if (contractShaped(e)) return '';
+    const f = funding
+      .filter(
+        (t) =>
+          t.transactionHash.toLowerCase() === e.txHash &&
+          t.logIndex < e.logIndex &&
+          eq(t.args.to, depository) &&
+          t.args.value === amount &&
+          !fundUsed.has(key(t.transactionHash, t.logIndex)),
+      )
+      .sort((a, b) => b.logIndex - a.logIndex)[0];
+    return f ? key(f.transactionHash, f.logIndex) : null;
+  };
   for (const row of x.rows) {
     const withId = all.filter(
       (e) => e.id === row.depositId.toLowerCase() && eq(e.depository, row.depository),
     );
     if (withId.length) idSeen = true;
-    const hit = withId.find(
-      (e) =>
-        !used.has(key(e.txHash, e.logIndex)) &&
-        !taken(e.txHash, e.logIndex) &&
-        eq(e.from, x.payer) &&
-        e.amount === row.amount &&
-        (x.asset === 'ETH' ? e.token === null : e.token !== null && eq(e.token, x.usdg)),
-    );
+    let fundKey: string | null = null;
+    const hit = withId.find((e) => {
+      if (
+        used.has(key(e.txHash, e.logIndex)) ||
+        taken(e.txHash, e.logIndex) ||
+        !eq(e.from, x.payer) ||
+        e.amount !== row.amount ||
+        !(x.asset === 'ETH' ? e.token === null : e.token !== null && eq(e.token, x.usdg))
+      )
+        return false;
+      fundKey = fundedBy(e, row.amount, row.depository);
+      return fundKey !== null;
+    });
     if (!hit) return { ok: false, reason: idSeen ? 'deposit_mismatch' : 'no_deposit_event' };
+    if (fundKey) fundUsed.add(fundKey);
     used.add(key(hit.txHash, hit.logIndex));
     claims.push({
       txHash: hit.txHash,

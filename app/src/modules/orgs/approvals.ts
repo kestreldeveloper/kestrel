@@ -1,9 +1,15 @@
 import { isoBase64URL } from '@simplewebauthn/server/helpers';
-import { and, eq, gt, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { encodeAbiParameters, type Hex, hexToBytes, keccak256, toHex, verifyMessage } from 'viem';
 import { config } from '../../config';
 import { type DbOrTx, getDb } from '../../db/client';
-import { type ApprovalStatus, approvalRequests, approvals, memberCredentials } from '../../db/schema';
+import {
+  type ApprovalStatus,
+  approvalRequests,
+  approvals,
+  memberCredentials,
+  orgMembers,
+} from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import { type AuthenticationResponseJSON, challengeOf } from '../accounts/webauthn';
 import { verifyPasskeyAssertion } from '../auth/service';
@@ -122,6 +128,47 @@ export function liveStatus(r: RequestRow, now = new Date()): ApprovalStatus {
   return r.status;
 }
 
+/**
+ * Audit ACC-01: the approvals that still count. Only signatures by members who are, NOW, active (not removed, not a
+ * pending invite) owners or approvers of the org, and never the requester's own. An approval by a member who was
+ * removed or demoted since is ignored (its row stays, as the record of what happened).
+ */
+export async function liveApprovalCount(
+  r: Pick<RequestRow, 'id' | 'orgId' | 'requestedBy'>,
+  db: DbOrTx = getDb(),
+): Promise<number> {
+  const [row] = await db
+    .select({ n: sql<number>`count(distinct ${approvals.memberId})::int` })
+    .from(approvals)
+    .innerJoin(orgMembers, eq(orgMembers.id, approvals.memberId))
+    .where(
+      and(
+        eq(approvals.requestId, r.id),
+        eq(orgMembers.orgId, r.orgId),
+        inArray(orgMembers.role, ['owner', 'approver']),
+        isNull(orgMembers.removedAt),
+        isNull(orgMembers.inviteHash),
+        ne(approvals.memberId, r.requestedBy),
+      ),
+    );
+  return row?.n ?? 0;
+}
+
+/**
+ * The status as of now, judged against the members as they are now (ACC-01): an approved request whose live
+ * approvals fell below its threshold (an approver was removed or demoted) is pending again, and can take new approvals.
+ */
+export async function standingStatus(
+  r: RequestRow,
+  now = new Date(),
+  db: DbOrTx = getDb(),
+): Promise<{ status: ApprovalStatus; live: number }> {
+  const status = liveStatus(r, now);
+  const live = await liveApprovalCount(r, db);
+  if (status === 'approved' && live < r.threshold) return { status: 'pending', live };
+  return { status, live };
+}
+
 export async function getApprovalRequest(orgId: string, id: string, db: DbOrTx = getDb()) {
   if (!APPROVAL_ID.test(id)) return null;
   const [r] = await db
@@ -170,7 +217,7 @@ export async function approveRequest(input: {
     if (locked.length === 0) throw new AppError('NOT_FOUND', 'Approval request not found.');
     const [r] = await tx.select().from(approvalRequests).where(eq(approvalRequests.id, input.requestId));
     if (!r) throw new AppError('NOT_FOUND', 'Approval request not found.');
-    const status = liveStatus(r, now);
+    const { status } = await standingStatus(r, now, tx);
     if (status === 'expired') throw new AppError('CONFLICT', 'This approval request has expired. Ask again.');
     if (status !== 'pending') throw new AppError('CONFLICT', `This approval request is already ${status}.`);
     if (r.requestedBy === member.id)
@@ -226,29 +273,44 @@ export async function approveRequest(input: {
       .onConflictDoNothing()
       .returning({ id: approvals.id });
     if (inserted.length === 0) throw new AppError('CONFLICT', 'You have already approved this request.');
-    const [count] = await tx
-      .select({ n: sql<number>`count(*)::int` })
-      .from(approvals)
-      .where(eq(approvals.requestId, r.id));
-    const n = count?.n ?? 0;
-    let next: ApprovalStatus = 'pending';
-    if (n >= r.threshold) {
-      await tx.update(approvalRequests).set({ status: 'approved' }).where(eq(approvalRequests.id, r.id));
-      next = 'approved';
-    }
+    // ACC-01: only approvals by current owners and approvers count
+    const n = await liveApprovalCount(r, tx);
+    const next: ApprovalStatus = n >= r.threshold ? 'approved' : 'pending';
+    if (next !== r.status)
+      await tx.update(approvalRequests).set({ status: next }).where(eq(approvalRequests.id, r.id));
     return { status: next, approvals: n, threshold: r.threshold };
   });
 }
 
 /**
  * Spends an approved request on one order, inside the caller's transaction. Refuses unless it is approved, unused,
- * unexpired, of this org, and bound to the same proposal hash.
+ * unexpired, of this org, bound to the same proposal hash, asked for by the member who spends it (L-1), and still
+ * carried by enough current approvers (ACC-01; `need` is the current policy's n when that is higher).
  */
 export async function spendApproval(
   tx: DbOrTx,
-  input: { orgId: string; requestId: string; subjectHash: Hex; orderId: string; now?: Date },
+  input: {
+    orgId: string;
+    requestId: string;
+    subjectHash: Hex;
+    orderId: string;
+    memberId?: string;
+    need?: number;
+    now?: Date;
+  },
 ): Promise<void> {
   const now = input.now ?? new Date();
+  const [held] = await tx.execute(
+    sql`select id from approval_requests where id = ${input.requestId} and org_id = ${input.orgId} for update`,
+  );
+  const [r] = held
+    ? await tx.select().from(approvalRequests).where(eq(approvalRequests.id, input.requestId))
+    : [];
+  if (!r) throw new AppError('CONFLICT', 'The approval for this order is no longer valid.');
+  if (input.memberId !== undefined && r.requestedBy !== input.memberId)
+    throw new AppError('FORBIDDEN', 'This approval was given to another member. Ask for approval yourself.');
+  if ((await liveApprovalCount(r, tx)) < Math.max(r.threshold, input.need ?? 0))
+    throw new AppError('CONFLICT', 'The approval for this order is no longer valid.');
   const spent = await tx
     .update(approvalRequests)
     .set({ status: 'used', usedAt: now, orderId: input.orderId })

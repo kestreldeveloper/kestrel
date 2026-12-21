@@ -30,6 +30,9 @@ import { getRedis } from '../../lib/redis';
 //                                          expiry (at most VELOCITY_WALLET_QUOTE_HOLD_MAX_SEC ahead); wallet and cap windows
 //   c|<orderId>|<micros>                   committed, scored by commit time; counts for the window (24 h)
 // `src` is who reserved: `pub` (public routes) or `o.<orgId>` (an org quote or batch, behind a session).
+// Audit LIM-01: the recipient EMAIL window works like the wallet window. Unpaid quotes hold it only until their invoice
+// expires (`q`), public holds on one email are cut to VELOCITY_EMAIL_HOLD_BUDGET_MIN minutes of each 24 h, an org's own
+// routes count only paid cards plus their own holds, and a card is committed (`c`, 24 h) when its payment lands.
 
 const DAY_MS = 24 * 3_600_000;
 const HOUR_MS = 3_600_000;
@@ -48,6 +51,11 @@ export const orgPaidKey = (orgId: string) => `fraud:vel:orgpaid:${orgId}`;
 export const holdBudgetKey = (wallet: string) => `fraud:vel:wh:${wallet.toLowerCase()}`;
 /** Until when the wallet is already held by some quote (time before it costs nothing more). */
 const holdUntilKey = (wallet: string) => `fraud:vel:whu:${wallet.toLowerCase()}`;
+/** LIM-01: the same hold ledger and held-until time for one recipient email window (public holds only). */
+export const emailHoldBudgetKey = (emailId: string) => `fraud:vel:eh:${emailId}`;
+const emailHoldUntilKey = (emailId: string) => `fraud:vel:ehu:${emailId}`;
+/** The email windows a built order holds, so its payment can commit the card there (LIM-01). */
+const orderEmailsKey = (orderId: string) => `fraud:vel:oe:${orderId}`;
 
 export type VelocityLimits = {
   wallet: { cards: number; usd: bigint };
@@ -65,6 +73,8 @@ export type VelocityLimits = {
   shares?: Partial<UnpaidShares>;
   /** Quote-hold minutes per wallet per 24 h from every source together (absent: config). */
   walletHoldBudgetMin?: number;
+  /** Public quote-hold minutes per recipient email per 24 h (absent: config). */
+  emailHoldBudgetMin?: number;
 };
 
 export type UnpaidShares = {
@@ -101,6 +111,7 @@ export const velocitySettings = {
     unpaidPerHourOrg: config.UNPAID_ORDERS_PER_HOUR_ORG,
     shares: configShares(),
     walletHoldBudgetMin: config.VELOCITY_WALLET_HOLD_BUDGET_MIN,
+    emailHoldBudgetMin: config.VELOCITY_EMAIL_HOLD_BUDGET_MIN,
   }),
   /** Called with the number of units of every granted reservation (tests count them). */
   onGrant: (_units: number, _kind: 'cards' | 'topup'): void => undefined,
@@ -226,23 +237,25 @@ return { 1 }
 `;
 
 /**
- * KEYS: the windows, then (when ARGV[2] is set) the buyer wallet's hold ledger and its held-until time. ARGV: hold cutoff; budget as
- * "wallet window index,budget ms,day cutoff,now" or ''; then per window: key TTL ms, "pending>member>score,...". Every
- * pending member must still be live, or nothing is committed (returns 0): a reservation that expired may have been
- * counted out, and committing it then could pass a limit. r3-money-04: the wallet counts as held while any quote hold
- * on it is live; a new hold spends only the time it adds past what is already held, and is cut short when the wallet's
- * daily budget runs out (none left: no hold). So quotes from anyone hold a wallet at most the budget's minutes a day.
+ * KEYS: the windows, then for each hold budget its ledger and its held-until time. ARGV: hold cutoff; budgets as
+ * "window index,budget ms,day cutoff,now" joined by ';' (or ''); then per window: key TTL ms,
+ * "pending>member>score,...". Every pending member must still be live, or nothing is committed (returns 0): a
+ * reservation that expired may have been counted out, and committing it then could pass a limit. r3-money-04: the
+ * wallet counts as held while any quote hold on it is live; a new hold spends only the time it adds past what is
+ * already held, and is cut short when the wallet's daily budget runs out (none left: no hold). So quotes from anyone
+ * hold a wallet at most the budget's minutes a day.
  */
 const COMMIT = `
 local holdCut = tonumber(ARGV[1])
-local nw = #KEYS
-local bIdx, bMs, bCut, bNow = 0, 0, 0, 0
-local ledger, untilKey
-if ARGV[2] ~= '' then
-  local a, b, c, d = string.match(ARGV[2], '^(%d+),(%d+),(%d+),(%d+)$')
-  bIdx, bMs, bCut, bNow = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
-  nw = nw - 2
-  ledger, untilKey = KEYS[#KEYS - 1], KEYS[#KEYS]
+local budgets = {}
+for a, b, c, d in string.gmatch(ARGV[2], '(%d+),(%d+),(%d+),(%d+)') do
+  budgets[#budgets + 1] = { idx = tonumber(a), ms = tonumber(b), cut = tonumber(c), now = tonumber(d) }
+end
+local nw = #KEYS - 2 * #budgets
+local byIdx = {}
+for j, bg in ipairs(budgets) do
+  bg.ledger, bg.untilKey = KEYS[nw + 2 * j - 1], KEYS[nw + 2 * j]
+  byIdx[bg.idx] = bg
 end
 for i = 1, nw do
   for p in string.gmatch(ARGV[2 + (i - 1) * 2 + 2], '([^,>]+)>[^,>]+>[^,]+') do
@@ -250,31 +263,32 @@ for i = 1, nw do
     if not s or tonumber(s) < holdCut then return 0 end
   end
 end
-local used, covered = 0, 0
-if bIdx > 0 then
-  redis.call('ZREMRANGEBYSCORE', ledger, '-inf', '(' .. bCut)
-  for _, m in ipairs(redis.call('ZRANGE', ledger, 0, -1)) do
-    used = used + (tonumber(string.match(m, '|(%d+)$')) or 0)
+for _, bg in ipairs(budgets) do
+  bg.used = 0
+  redis.call('ZREMRANGEBYSCORE', bg.ledger, '-inf', '(' .. bg.cut)
+  for _, m in ipairs(redis.call('ZRANGE', bg.ledger, 0, -1)) do
+    bg.used = bg.used + (tonumber(string.match(m, '|(%d+)$')) or 0)
   end
-  covered = tonumber(redis.call('GET', untilKey) or '0') or 0
+  bg.covered = tonumber(redis.call('GET', bg.untilKey) or '0') or 0
 end
 for i = 1, nw do
+  local bg = byIdx[i]
   for p, c, sc in string.gmatch(ARGV[2 + (i - 1) * 2 + 2], '([^,>]+)>([^,>]+)>([^,]+)') do
     redis.call('ZREM', KEYS[i], p)
-    if i == bIdx and string.sub(c, 1, 2) == 'q|' then
-      -- the wallet counts as held while any quote hold is live: only time past what is already covered is spent
+    if bg and string.sub(c, 1, 2) == 'q|' then
+      -- the window counts as held while any quote hold is live: only time past what is already covered is spent
       local want = tonumber(sc)
-      local from = math.max(covered, bNow)
-      local ext = math.min(math.max(0, want - from), math.max(0, bMs - used))
+      local from = math.max(bg.covered, bg.now)
+      local ext = math.min(math.max(0, want - from), math.max(0, bg.ms - bg.used))
       local ends = want
       if want > from then ends = from + ext end
-      if ends > bNow then
+      if ends > bg.now then
         redis.call('ZADD', KEYS[i], ends, c)
         if ext > 0 then
-          redis.call('ZADD', ledger, bNow, c .. '|' .. math.floor(ext))
-          used = used + ext
+          redis.call('ZADD', bg.ledger, bg.now, c .. '|' .. math.floor(ext))
+          bg.used = bg.used + ext
         end
-        if ends > covered then covered = ends end
+        if ends > bg.covered then bg.covered = ends end
       end
     else
       redis.call('ZADD', KEYS[i], sc, c)
@@ -282,19 +296,22 @@ for i = 1, nw do
   end
   redis.call('PEXPIRE', KEYS[i], ARGV[2 + (i - 1) * 2 + 1])
 end
-if bIdx > 0 then
-  redis.call('PEXPIRE', ledger, 90000000)
-  redis.call('SET', untilKey, math.floor(covered), 'PX', 90000000)
+for _, bg in ipairs(budgets) do
+  redis.call('PEXPIRE', bg.ledger, 90000000)
+  redis.call('SET', bg.untilKey, math.floor(bg.covered), 'PX', 90000000)
 end
 return 1
 `;
 
 /**
- * A payment landed. KEYS: 1 the BUYER wallet's window, 2 the order's marker, 3 the org's paid marker, 4.. the global
- * unpaid windows. ARGV: order id, micros, now, day cutoff, card limit, USD limit (-1 = none), key TTL ms, marker TTL ms,
- * '1' when the owner attached the payment, '1' when the order is an org's, org marker TTL ms. Drops the order's quote
- * hold and its unpaid-order members, marks the org as paid, then commits one card to the buyer wallet unless that would
- * pass the wallet's limit on paid cards. Idempotent: the marker keeps the first answer. Returns 1 counted, 2 over.
+ * A payment landed. KEYS: 1 the BUYER wallet's window, 2 the order's marker, 3 the org's paid marker, 4..6 the global
+ * unpaid windows, 7.. the recipient email windows the order held (LIM-01: the paid card is committed there, and a card
+ * past an email's daily limit in PAID cards is held for review like one past the wallet's). ARGV: order id, micros,
+ * now, day cutoff, card limit, USD limit (-1 = none), key TTL ms, marker TTL ms, '1' when the owner attached the
+ * payment, '1' when the order is an org's, org marker TTL ms, email card limit, email USD limit. Drops the order's
+ * quote hold and its unpaid-order members, marks the org as paid, then commits one card to the buyer wallet unless that
+ * would pass the wallet's limit on paid cards. Idempotent: the marker keeps the first answer. Returns 1 counted, 2
+ * over.
  */
 const PAY = `
 local orderId, micros, now = ARGV[1], ARGV[2], tonumber(ARGV[3])
@@ -320,7 +337,21 @@ for _, m in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
   end
 end
 local usdLimit = tonumber(ARGV[6])
-if n + 1 > tonumber(ARGV[5]) or (usdLimit >= 0 and usd + tonumber(micros) > usdLimit) then
+local over = n + 1 > tonumber(ARGV[5]) or (usdLimit >= 0 and usd + tonumber(micros) > usdLimit)
+-- LIM-01: the email windows cap PAID cards too (a stranger's unpaid holds no longer do it for them)
+local eLimit, eUsd = tonumber(ARGV[12]), tonumber(ARGV[13])
+for i = 7, #KEYS do
+  redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', '(' .. ARGV[4])
+  local en, eu = 0, 0
+  for _, m in ipairs(redis.call('ZRANGE', KEYS[i], 0, -1)) do
+    if string.sub(m, 1, 2) == 'c|' then
+      en = en + 1
+      eu = eu + (tonumber(string.match(m, '(%d+)$')) or 0)
+    end
+  end
+  if en + 1 > eLimit or (eUsd >= 0 and eu + tonumber(micros) > eUsd) then over = true end
+end
+if over then
   local mark = 'over'
   if ARGV[9] == '1' then mark = 'owner_over' end
   redis.call('SET', KEYS[2], mark, 'PX', ARGV[8])
@@ -328,6 +359,10 @@ if n + 1 > tonumber(ARGV[5]) or (usdLimit >= 0 and usd + tonumber(micros) > usdL
 end
 redis.call('ZADD', KEYS[1], now, 'c|' .. orderId .. '|' .. micros)
 redis.call('PEXPIRE', KEYS[1], ARGV[7])
+for i = 7, #KEYS do
+  redis.call('ZADD', KEYS[i], now, 'c|' .. orderId .. '|' .. micros)
+  redis.call('PEXPIRE', KEYS[i], ARGV[7])
+end
 redis.call('SET', KEYS[2], 'counted', 'PX', ARGV[8])
 return 1
 `;
@@ -405,7 +440,7 @@ async function reserve(
   micros: bigint[],
   kind: 'cards' | 'topup',
   src: string,
-  budget: { wallet: string; ms: number } | null = null,
+  budgets: readonly { kind: WindowKind; key: string; ledger: string; until: string; ms: number }[] = [],
 ): Promise<VelocityHold> {
   const now = velocitySettings.now();
   const hold = velocitySettings.holdMs();
@@ -443,7 +478,9 @@ async function reserve(
   }
   velocitySettings.onGrant(micros.length, kind);
   const pending = (u: number) => `p|${src}|${rid}|${u}|${micros[u]}`;
-  const budgetIdx = budget ? windows.findIndex((w) => w.kind === 'w') + 1 : 0;
+  const plan = budgets
+    .map((b) => ({ ...b, idx: windows.findIndex((w) => w.kind === b.kind && w.key === b.key) + 1 }))
+    .filter((b) => b.idx > 0);
   let done = false;
   return {
     id: rid,
@@ -461,10 +498,19 @@ async function reserve(
       for (const w of windows)
         perKey.push(w.windowMs + 3_600_000, w.units.map((u) => `${pending(u)}>${member(w, u)}`).join(','));
       const keys = windows.map((w) => w.key);
-      let budgetArg = '';
-      if (budget && budgetIdx > 0) {
-        keys.push(holdBudgetKey(budget.wallet), holdUntilKey(budget.wallet));
-        budgetArg = `${budgetIdx},${Math.max(0, Math.floor(budget.ms))},${at - DAY_MS},${at}`;
+      for (const b of plan) keys.push(b.ledger, b.until);
+      const budgetArg = plan
+        .map((b) => `${b.idx},${Math.max(0, Math.floor(b.ms))},${at - DAY_MS},${at}`)
+        .join(';');
+      // LIM-01: remember which email windows each order holds (before the commit: a failure here commits nothing)
+      const emails = windows.filter((w) => w.kind === 'e');
+      if (emails.length) {
+        const m = getRedis().multi();
+        orderIds.forEach((id, u) => {
+          const ks = emails.filter((w) => w.units.includes(u)).map((w) => w.key);
+          if (ks.length) m.set(orderEmailsKey(id), ks.join(' '), 'PX', 3 * DAY_MS);
+        });
+        await bounded(m.exec());
       }
       const r = await bounded(getRedis().eval(COMMIT, keys.length, ...keys, at - hold, budgetArg, ...perKey));
       done = true;
@@ -560,6 +606,8 @@ export async function reserveCards(r: CardReservation): Promise<VelocityHold> {
     const id = emailWindowId(c.email);
     byEmail.set(id, [...(byEmail.get(id) ?? []), i]);
   });
+  // LIM-01: like the wallet window. An unpaid card holds the email only until its invoice expires (`q`), an org's own
+  // routes ignore every other party's holds on it, and its payment commits the card for 24 h (countPaidCard)
   for (const [id, units] of byEmail)
     windows.push({
       kind: 'e',
@@ -567,7 +615,9 @@ export async function reserveCards(r: CardReservation): Promise<VelocityHold> {
       cards: lim.email.cards,
       usd: lim.email.usd,
       units,
-      ...day,
+      windowMs: DAY_MS,
+      scope: r.orgId ? src : '',
+      onCommit: 'q',
     });
   // r3-money-02: the unpaid-order caps, each client's share first (so a client past its share gets its own 429, not
   // everyone's 503); members leave at their invoice expiry
@@ -615,7 +665,28 @@ export async function reserveCards(r: CardReservation): Promise<VelocityHold> {
       `At most ${most} unpaid cards can be ordered at once${newOrg ? ' until this organization has a landed payment' : ''}. Order fewer cards at once.`,
     );
   const budgetMin = lim.walletHoldBudgetMin ?? config.VELOCITY_WALLET_HOLD_BUDGET_MIN;
-  return reserve(windows, micros, 'cards', src, { wallet: r.buyer, ms: budgetMin * 60_000 });
+  const emailMin = lim.emailHoldBudgetMin ?? config.VELOCITY_EMAIL_HOLD_BUDGET_MIN;
+  const wKey = velocityKey('w', r.buyer.toLowerCase());
+  const budgets: { kind: WindowKind; key: string; ledger: string; until: string; ms: number }[] = [
+    {
+      kind: 'w',
+      key: wKey,
+      ledger: holdBudgetKey(r.buyer),
+      until: holdUntilKey(r.buyer),
+      ms: budgetMin * 60_000,
+    },
+  ];
+  // LIM-01: public holds on one email are bounded per 24 h (an org's holds are bounded by its own org windows)
+  if (!r.orgId)
+    for (const id of byEmail.keys())
+      budgets.push({
+        kind: 'e',
+        key: velocityKey('e', id),
+        ledger: emailHoldBudgetKey(id),
+        until: emailHoldUntilKey(id),
+        ms: emailMin * 60_000,
+      });
+  return reserve(windows, micros, 'cards', src, budgets);
 }
 
 /** Reserves one top-up quote on the buyer's and the network's daily top-up windows (each quote is a Relay call). */
@@ -640,13 +711,13 @@ export async function reserveTopup(r: {
 export type PaymentCount = 'counted' | 'over_limit';
 
 /**
- * A payment for `orderId` landed (r3-money-01). The card is committed to the order's BUYER wallet for 24 h, always:
- * a landed payment proves the buyer's own funds moved, and the transaction's sender (a bundler, a relayer, the
- * checkout contract) is never a key. Drops the order's quote hold and its places in the unpaid-order caps, and marks
- * the org as paid. `over_limit` when the wallet already has its daily cards or USD in paid cards: nothing is committed
- * then and the caller holds the order for review (`owner`: the owner attached it and already decided; the landed step
- * then does not send it back). Idempotent per order (the first answer is kept for two days). Throws (503) when Redis
- * does not answer: the caller retries.
+ * A payment for `orderId` landed (r3-money-01). The card is committed to the order's BUYER wallet for 24 h, always: a
+ * landed payment proves the buyer's own funds moved, and the transaction's sender (a bundler, a relayer, the checkout
+ * contract) is never a key. Drops the order's quote hold and its places in the unpaid-order caps, and marks the org as
+ * paid. `over_limit` when the wallet (or, LIM-01, a recipient email the order holds) already has its daily cards or USD
+ * in paid cards: nothing is committed then and the caller holds the order for review (`owner`: the owner attached it
+ * and already decided; the landed step then does not send it back). Idempotent per order (the first answer is kept for
+ * two days). Throws (503) when Redis does not answer: the caller retries.
  */
 export async function countPaidCard(p: {
   orderId: string;
@@ -657,16 +728,20 @@ export async function countPaidCard(p: {
 }): Promise<PaymentCount> {
   const lim = velocitySettings.limits();
   const now = velocitySettings.now();
+  const emailKeys = ((await bounded(getRedis().get(orderEmailsKey(p.orderId)))) ?? '')
+    .split(' ')
+    .filter((k) => k.startsWith('fraud:vel:e:'));
   const r = await bounded(
     getRedis().eval(
       PAY,
-      6,
+      6 + emailKeys.length,
       velocityKey('w', p.buyer.toLowerCase()),
       paidMarkerKey(p.orderId),
       orgPaidKey(p.orgId ?? '-'),
       unpaidKey('pub'),
       unpaidKey('org'),
       unpaidKey('orgnew'),
+      ...emailKeys,
       p.orderId,
       p.micros.toString(),
       now,
@@ -678,6 +753,8 @@ export async function countPaidCard(p: {
       p.owner ? '1' : '0',
       p.orgId ? '1' : '0',
       400 * DAY_MS,
+      lim.email.cards,
+      lim.email.usd.toString(),
     ),
   );
   return Number(r) === 2 ? 'over_limit' : 'counted';
@@ -718,6 +795,17 @@ export async function windowUsage(
     usd += BigInt(m.match(/(\d+)$/)?.[1] ?? '0');
   }
   return { n, usd };
+}
+
+/**
+ * LIM-01: the cards an email window counts for a route: paid cards plus live holds; an org route (`orgId`) sees only
+ * paid cards plus its own holds, never a stranger's public quotes.
+ */
+export async function emailCardsToday(email: string, orgId?: string | null): Promise<number> {
+  const scope = orgId ? velocitySource(orgId) : undefined;
+  return (
+    await bounded(windowUsage(velocityKey('e', emailWindowId(email)), velocitySettings.now(), { scope }))
+  ).n;
 }
 
 /** Quote-hold milliseconds a wallet has given out in the last 24 h (r3-money-04). For tests and ops. */

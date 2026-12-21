@@ -175,7 +175,8 @@ describe('r3-money-01: a paid card counts on the order buyer, never on tx.from',
       () => false,
     );
     expect(m.ok).toBe(false);
-    if (!m.ok) expect(m.reason).toBe('no_fee_transfer');
+    // since audit MON-01 the deposit itself is refused first: the stranger, not the victim, funded it
+    if (!m.ok) expect(m.reason).toBe('deposit_mismatch');
   });
 
   test('PoC: production refuses to boot with KESTREL_FEE_BPS=0 (a zero fee proves nothing about who paid)', () => {
@@ -577,8 +578,11 @@ describe('r3-money-04/09: quote holds on a wallet are bounded per day, whoever q
     );
     expect(a.status).toBe(201);
     expect(b.status).toBe(429);
-    // the email window counts the built card for 24 h: the honest answer is about a day
-    expect(Number(b.headers.get('retry-after'))).toBeGreaterThan(23 * 3600); // 5f6b967: no Retry-After
+    // audit LIM-01: an unpaid card holds the email window only until its invoice expires (30 min), so the honest
+    // answer is that expiry, not a day (5f6b967: no Retry-After; 9cc5830: a day)
+    const retry = Number(b.headers.get('retry-after'));
+    expect(retry).toBeGreaterThan(0);
+    expect(retry).toBeLessThanOrEqual(30 * 60);
   });
 });
 

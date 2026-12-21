@@ -54,6 +54,9 @@ export type CheckoutOrder = {
   ethUsdPrice8?: string;
   total: string;
   relayRequestId: string;
+  /** The Relay deposit id (protocol order id) the deposit call carries; clients bind their decode to it (SDK-02).
+   * Always set on a new order; optional in the type for rows stored before it existed. */
+  depositId?: string;
   amountIn: string;
   providerFeeMicros: string;
   relayFeeMicros: string;
@@ -271,6 +274,7 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       invoiceId: invoice.invoiceId,
       invoiceExpiresAt: invoice.expiresAt.getTime(),
       relayRequestId: checked.requestId,
+      depositId: checked.depositId,
       payWith,
       ...(payWith === 'ETH' ? { ethUsdPrice8: price8.toString() } : {}),
       total: total.toString(),
@@ -361,6 +365,7 @@ async function buildContractPath(p: {
       depositories: config.RELAY_ALLOWED_TARGETS,
       feeSafe: p.feeSafe,
       checkout,
+      depositId,
     },
     p.total,
     'USDG',

@@ -319,6 +319,8 @@ const envSchema = z.object({
   /** Self-serve org creations (POST /v1/orgs) per rolling day per network, and per IPv6 /48. */
   ORG_CREATE_PER_IP_DAY: z.coerce.number().int().min(1).max(10_000).default(5),
   ORG_CREATE_PER_48_DAY: z.coerce.number().int().min(1).max(10_000).default(20),
+  /** Minutes of PUBLIC unpaid-quote holds one recipient email takes per rolling 24 h (after that: no hold). Audit LIM-01. */
+  VELOCITY_EMAIL_HOLD_BUDGET_MIN: z.coerce.number().int().min(0).max(1440).default(60),
 });
 
 type Env = z.infer<typeof envSchema>;

@@ -1,5 +1,6 @@
 import { decodeFunctionData, encodeFunctionData, type Hex, parseSignature } from 'viem';
 import {
+  getAccount,
   getCapabilities,
   sendCalls,
   sendTransaction,
@@ -12,16 +13,19 @@ import {
   type Allowed,
   type Call,
   type ContractMode,
+  callsFromWire,
   checkoutPayAbi,
   contractFromWire,
   type DecodedBatch,
   decodeCheckoutBatch,
+  decodeTopupBatch,
   PERMIT_TYPES,
 } from './decode';
 import { wagmiConfig } from './wagmi';
 
-export const toCalls = (calls: ApiCall[]): Call[] =>
-  calls.map((c) => ({ to: c.to, data: c.data, value: BigInt(c.value) }));
+/** Wire calls to the decode's form, strictly (SDK-01, L-5): a canonical decimal value, even-length hex data. Throws
+ * DecodeRefused on anything else, so a value like "-1", "0x10" or "1_0" never reaches the decode or the wallet. */
+export const toCalls = (calls: (ApiCall & { chainId?: number })[]): Call[] => callsFromWire(calls);
 
 /** `contract`: the one KestrelCheckout transaction (its hash is the payment). */
 export type SendResult = { hashes: `0x${string}`[]; batched: boolean; contract?: boolean };
@@ -51,11 +55,22 @@ export async function decodeAndSend(opts: {
   allowed: Allowed;
   shownTotal: bigint;
   unit: 'USDG' | 'ETH';
+  /**
+   * A top-up from another chain: the chain the buyer picked on this site. The token and decimals come from the
+   * pinned table for it (SDK-03), every call must be for it, and the wallet must be on it before each prompt.
+   */
+  topupFrom?: number;
   stillValid: () => boolean;
   onStep: Step;
 }): Promise<SendResult> {
   const calls = toCalls(opts.calls);
-  const check = (): DecodedBatch => decodeCheckoutBatch(calls, opts.allowed, opts.shownTotal, opts.unit);
+  const topupFrom = opts.topupFrom;
+  const check = (): DecodedBatch => {
+    if (topupFrom === undefined) return decodeCheckoutBatch(calls, opts.allowed, opts.shownTotal, opts.unit);
+    if (getAccount(wagmiConfig).chainId !== topupFrom)
+      throw new Error('Your wallet is on another chain than the one this top-up is for. Nothing was sent.');
+    return decodeTopupBatch(calls, opts.allowed, opts.shownTotal, topupFrom);
+  };
   check();
   if (!opts.stillValid()) throw new Error('The price lock ended before signing. Get a new quote.');
 

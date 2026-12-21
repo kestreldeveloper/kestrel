@@ -35,6 +35,7 @@ const order = (fee = 750_000n): Order => ({
   },
   pay: { asset: 'USDG', amount: (52_290_000n + fee).toString(), decimals: 6 },
   relayRequestId: `0x${'ab'.repeat(32)}`,
+  depositId: `0x${'ab'.repeat(32)}`,
   batchHash: '0x',
   calls: [
     {

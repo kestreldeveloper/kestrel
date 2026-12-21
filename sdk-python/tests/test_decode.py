@@ -1,4 +1,8 @@
-"""Replays tests/vectors.json (produced by the TypeScript decode check) through the Python port."""
+"""Replays tests/vectors.json (produced by the TypeScript decode check) through the Python port.
+
+Every case is in wire form: the calls and the shown total go through calls_from_wire / amount_from_wire first, as the
+TypeScript side ran callsFromWire / amountFromWire. app/src/shared/decode.test.ts replays the same file through the
+server's TypeScript copy, so the two ports agree on every case, malformed input included (audit SDK-04, L-5)."""
 
 import json
 import unittest
@@ -10,9 +14,12 @@ from kestrel.decode import (
     BulkRow,
     Call,
     DecodeRefused,
+    amount_from_wire,
+    calls_from_wire,
     contract_from_wire,
     decode_bulk_batch,
     decode_checkout_batch,
+    decode_topup_batch,
 )
 
 VECTORS = json.loads((Path(__file__).parent / "vectors.json").read_text())
@@ -45,6 +52,15 @@ def _bulk(b: dict) -> BulkExpect:
     )
 
 
+def _wire_calls(v: dict) -> list[dict]:
+    """Calldata is stored as [selector, word, ...] (see gen_vectors.ts); join it back, keep everything else as sent."""
+    return [{**c, "data": "".join(c["data"])} if isinstance(c.get("data"), list) else c for c in v["calls"]]
+
+
+def _calls(v: dict) -> list[Call]:
+    return calls_from_wire(_wire_calls(v))
+
+
 class DecodeParity(unittest.TestCase):
     def test_there_are_vectors_for_both_units_and_both_outcomes(self) -> None:
         self.assertGreaterEqual(len(VECTORS), 30)
@@ -55,16 +71,20 @@ class DecodeParity(unittest.TestCase):
     def test_same_answer_as_typescript(self) -> None:
         for v in VECTORS:
             with self.subTest(v["name"]):
-                calls = [Call(to=c["to"], data="".join(c["data"]), value=int(c["value"])) for c in v["calls"]]
                 want = v["expect"]
                 try:
-                    if "bulk" in v:
-                        got = decode_bulk_batch(calls, _allowed(v["allowed"]), int(v["shownTotal"]), _bulk(v["bulk"]))
+                    calls = calls_from_wire(_wire_calls(v))
+                    shown = amount_from_wire(v["shownTotal"], "the total shown")
+                    a = _allowed(v["allowed"])
+                    if "topup" in v:
+                        got = decode_topup_batch(
+                            calls, a.buyer, a.depositories, a.deposit_id, shown, v["topup"]["walletChainId"]
+                        )
+                    elif "bulk" in v:
+                        got = decode_bulk_batch(calls, a, shown, _bulk(v["bulk"]))
                     else:
                         mode = contract_from_wire(_joined(v["contract"])) if "contract" in v else None
-                        got = decode_checkout_batch(
-                            calls, _allowed(v["allowed"]), int(v["shownTotal"]), v["unit"], mode
-                        )
+                        got = decode_checkout_batch(calls, a, shown, v["unit"], mode)
                 except DecodeRefused as e:
                     self.assertIn("refused", want, f"refused ({e.why}) but TypeScript accepted")
                     self.assertEqual(e.why, want["refused"])
@@ -98,7 +118,7 @@ class DecodeParity(unittest.TestCase):
         v = next(x for x in VECTORS if x["name"] == "contract: good")
         w = _joined(v["contract"])
         w["permitTypedData"] = {**w["permitTypedData"], "domain": {**w["permitTypedData"]["domain"], "chainId": "4663"}}
-        calls = [Call(to=c["to"], data="".join(c["data"]), value=int(c["value"])) for c in v["calls"]]
+        calls = _calls(v)
         with self.assertRaises(DecodeRefused) as ctx:
             decode_checkout_batch(calls, _allowed(v["allowed"]), int(v["shownTotal"]), "USDG", contract_from_wire(w))
         self.assertEqual(ctx.exception.why, "permit for another chain")
@@ -111,6 +131,25 @@ class DecodeParity(unittest.TestCase):
         with self.assertRaises(DecodeRefused) as ctx:
             decode_checkout_batch([], _allowed(VECTORS[0]["allowed"]), 1)
         self.assertEqual(str(ctx.exception), "Will not ask for a signature: unexpected number of calls")
+
+
+    def test_there_are_malformed_negative_topup_and_fuzz_vectors(self) -> None:
+        names = {v["name"] for v in VECTORS}
+        for n in ("eth M-2 shape (N+K, fee, -K)", "wire value underscore", "wire data odd length", "no deposit id given"):
+            self.assertIn(n, names)
+        self.assertGreaterEqual(sum(1 for v in VECTORS if "topup" in v), 8)
+        self.assertGreaterEqual(sum(1 for v in VECTORS if v["name"].startswith("fuzz ")), 500)
+
+    def test_a_negative_int_built_by_hand_is_refused_by_the_decode_itself(self) -> None:
+        v = next(x for x in VECTORS if x["name"] == "eth good")
+        calls = _calls(v)
+        bad = [calls[0], Call(to=calls[1].to, data=calls[1].data, value=-1)]
+        with self.assertRaises(DecodeRefused) as ctx:
+            decode_checkout_batch(bad, _allowed(v["allowed"]), 10**30, "ETH")
+        self.assertEqual(ctx.exception.why, "call value out of range")
+        with self.assertRaises(DecodeRefused) as ctx:
+            decode_checkout_batch([Call(calls[0].to, calls[0].data, True)], _allowed(v["allowed"]), 10**30, "ETH")
+        self.assertEqual(ctx.exception.why, "call value out of range")
 
 
 if __name__ == "__main__":

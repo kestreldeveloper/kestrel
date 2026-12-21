@@ -4,6 +4,11 @@ Report a vulnerability privately through this repository's security advisories. 
 
 Scope: the contracts in `contracts/src` and the API in `app/`. Kestrel stores no card numbers, CVVs or expiry dates.
 
+**Review status: not independently audited.** The review rounds named in this file (r1a, r1b, r2, r3 and their finding
+ids such as r2-money-01) are internal reviews by the team, not audits. Outside audit reports exist for commit `9cc5830`;
+their findings on the pre-signing check (SDK-01 to SDK-04, M-2, L-3 to L-5) are fixed as described under "Decode
+before sign" below. Nothing here is a third-party guarantee.
+
 ## Contracts
 
 Two contracts on Robinhood Chain (mainnet 4663, testnet 46630), source in `contracts/src`, solc 0.8.28, EVM Cancun
@@ -99,6 +104,37 @@ the owner, who can also replace the anchorer at any time); it cannot backfill, s
 - **No on-chain fee cap.** The fee is whatever the buyer signed. The server's quote guard and the site's pre-signature
   check limit it; the contract only guarantees the fee goes to the fee Safe.
 
+## Decode before sign (site and SDKs)
+
+The site, the TypeScript SDK and the Python SDK decode the exact calls the API returns before any wallet prompt
+(`app/src/shared/decode.ts`, copied byte for byte to `sdk/src/decode.ts` and `web/src/lib/decode.ts`, ported to
+`sdk-python/kestrel/decode.py`; `sdk-python/tests/vectors.json` holds the cases all of them must answer the same way,
+and the app tests replay it through both ports).
+
+- **Strict wire parsing.** Call values and every shown amount must be canonical decimal strings in `[0, 2^256)`; call
+  data must be even-length hex; addresses must be 20-byte hex. A negative, hex, padded, signed or underscored value is
+  refused before any sum is taken, and the decode refuses a negative or out-of-range bigint passed in directly.
+- **The deposit must pay the expected Relay order.** Every deposit call must carry the deposit id (`depositId` on the
+  order or top-up) the client holds; a batch-mode check without one is refused. In contract mode the order's Relay id
+  must equal it when one is given.
+- **Top-ups are pinned client side.** The source token, decimals and symbol come from a table built into the client per
+  chain id (Base, Arbitrum and Ethereum USDC, BNB Chain USDT), never from the response being checked; the chain is the
+  wallet's own, every call must be for it, and a top-up carries no fee line.
+- **The Python client** sends only to `https` (or `http` on localhost) and follows no redirect, so the API key never
+  leaves the configured host (repo audit L-4).
+
+### What the check still takes on the API's word
+
+- **Which Relay order the deposit id names.** The client checks that the deposit pays the id in the order it fetched;
+  it does not ask Relay what that order delivers (destination, recipient, amount out). A dishonest API could quote an
+  id for a Relay order that pays someone else, and the check would pass. The SDKs accept the id the integrator held
+  from the first fetch (`expectDepositId` / `expect_deposit_id`) so a re-fetched order cannot move it, but the first
+  answer is trusted. Checking the Relay order itself (`/requests` by id) is not done yet.
+- **The fee Safe, the USDG and depository addresses** are what the integrator (or the site's build config) passes in;
+  they are not fetched from the API.
+- **Prices and the card itself.** The check bounds what leaves the wallet (no more than the total shown, to the
+  allowed contracts only); it cannot see whether the Provider issues the card.
+
 ## Privileged functions
 
 Every function that changes state or is limited to a role, inherited ones included. CI fails when a contract gains one
@@ -158,6 +194,16 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   deposit in it), a whole ETH transaction from the payer, or, on the contract path, the checkout's transfer in the same
   receipt with exactly one `CheckoutReceipt` for the stored order hash. A `Transfer` to the depository alone never
   counts.
+- **The deposit must be funded by the payer** (audit MON-01). The depository's event names a depositor the caller
+  chose, so naming the buyer proves nothing. A USDG deposit counts only with a USDG `Transfer` of the exact amount
+  from the payer to that depository in the same transaction, logged before the deposit, and each such `Transfer`
+  funds one deposit (two rows need two). An ETH deposit counts only when the payer sent its transaction (`tx.from`),
+  as the ETH fee already must. On the contract path the checkout pulls the funds from `msg.sender == payer` itself.
+  A deposit a stranger funded while naming the buyer is refused (`deposit_mismatch`) on every path: hints, the
+  worker's search, the expiry search, one-row org batches and owner attach. So a stranger's deposit can never be
+  paired with the buyer's fee: the fee stays free for the buyer's own order. Smart-wallet USDG payments still land
+  (the buyer's USDG moves whoever sent the transaction); ETH from a wallet whose transactions a bundler sends does
+  not, as before.
 - **Each log pays once.** Every deposit and fee the matcher uses is written to `payment_claims` (unique on chain id,
   transaction hash, log index; an ETH fee uses log index -1) in the same database transaction that lands the order. A
   log another order or batch already holds is skipped; a race that reaches the index is a critical alert and nothing
@@ -178,11 +224,11 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
 - **Owner attach.** A payment the worker could not tie to an order (an ETH fee nobody reported: the order goes to
   review as `deposit_without_fee`) is attached with
   `bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <hash>] --reason "<text>"`, which runs the same
-  matcher and claims, and moves review to landed.
+  matcher, funding rule and claims, and moves review to landed.
 - **A paid card counts on the order's buyer** (reviews r2-money-01, r3-money-01). A landed payment proves the buyer's
-  own funds moved: the fee must come from the buyer (a USDG Transfer from the buyer, `msg.sender == payer` in
-  KestrelCheckout, or an ETH fee transaction from the buyer), so a stranger funding a deposit that names someone else
-  never lands. The API refuses to boot in production with `KESTREL_FEE_BPS=0`, where that proof would be missing.
+  own funds moved: the deposit is funded by the buyer (above) and the fee comes from the buyer (a USDG Transfer from
+  the buyer, `msg.sender == payer` in KestrelCheckout, or an ETH fee transaction from the buyer), so a stranger
+  funding a deposit that names someone else never lands, alone or with the buyer's fee. The API refuses to boot in production with `KESTREL_FEE_BPS=0`, where that proof would be missing.
   The card is committed to the buyer wallet's daily window and to nothing else: the transaction's sender (`tx.from`)
   is never a key, because for smart wallets it is a shared bundler or relayer. One Redis script also drops the
   order's quote hold and its places in the unpaid-order caps, and marks an org order's org as having a paid history.
@@ -216,14 +262,21 @@ How the API caps what one client, wallet, recipient or organization can order (`
 - **Commit, release, expiry.** A reservation is committed when the order is built, before it is stored. A build that
   fails before the Provider invoice is asked for releases it; one that fails after (the invoice exists, the upstream
   budget is spent) keeps counting until `VELOCITY_HOLD_SEC` has passed, so failing quotes cannot be repeated without
-  limit. On the network, email and org windows (and the unpaid-order cap) a built order counts for 24 h (one hour for
-  the cap) whether or not it is paid. A reservation older than the hold time is never committed: that build is refused
+  limit. On the network and org windows (and the unpaid-order cap) a built order counts for 24 h (one hour for the
+  cap) whether or not it is paid; the wallet and email windows count payments (below). A reservation older than the hold time is never committed: that build is refused
   ("took too long") instead of counted past a limit.
 - **The wallet window counts payments, not quotes** (review r2-money-01). Anyone can name any wallet as the buyer, so
   an unpaid order only holds the buyer wallet until its invoice expires (at most `VELOCITY_WALLET_QUOTE_HOLD_MAX_SEC`,
   30 minutes); the card is committed to the wallet for 24 h when a payment from it lands (see Payment attribution).
   An org quote or batch sees only the wallet's paid cards and that org's own holds, never public holds, so a stranger
   cannot stop an org paying from its known wallet at all, and a retail wallet for at most one invoice lifetime.
+- **The recipient email window counts payments too** (audit LIM-01). Anyone can name any email as the recipient, so
+  it works like the wallet window: an unpaid card holds the email only until its invoice expires, and the card is
+  committed to the email for 24 h when its payment lands (a payment that would pass the email's daily paid limit
+  lands and goes to review like one past the wallet's). Public quotes from anyone, together, hold one email at most
+  `VELOCITY_EMAIL_HOLD_BUDGET_MIN` (60) minutes in any 24 h, then hold it no longer. Org quotes and batch rows see
+  only the email's paid cards and that org's own holds, never public holds, so strangers' quotes cannot stop an org
+  paying a person at all.
 - **Unpaid-order caps, rationed per client** (reviews r2-money-02, r3-money-02). At most `UNPAID_ORDERS_PER_HOUR`
   (default 240) public orders and `UNPAID_ORDERS_PER_HOUR_ORG` (default 400) org orders and batch rows are built and
   unpaid at once. An order holds its place only until its invoice expires (30 minutes), or until its payment lands.
@@ -238,7 +291,9 @@ How the API caps what one client, wallet, recipient or organization can order (`
   it. Quotes from anyone, together, hold one wallet at most `VELOCITY_WALLET_HOLD_BUDGET_MIN` (60) minutes in any
   24 h; after that, new quotes for it are still limited by every other window but hold the wallet no longer.
 - **Self-serve orgs** (r3-money-02). `POST /v1/orgs` is limited to `ORG_CREATE_PER_IP_DAY` (5) a day per network and
-  `ORG_CREATE_PER_48_DAY` (20) a day per IPv6 /48.
+  `ORG_CREATE_PER_48_DAY` (20) a day per IPv6 /48. Day-long network limits are sliding 24 h windows keyed on a stable
+  hash of the network (audit LIM-02), not calendar days: requests just before and just after 00:00 UTC share one
+  window, and `Retry-After` is when the oldest counted request leaves it.
 - **Provider lanes for unpaid orders** (reviews r2-money-02, r3-money-03). The invoice-state read when an unpaid order
   expires runs in the `expiry` lane, at most `PROVIDER_EXPIRY_PER_MIN` (default 4) calls a minute and never from the
   fulfilment reserve, so junk orders expiring cannot take the calls a paid order needs. The lane has a floor:
@@ -287,7 +342,7 @@ then public quotes.
   could fill the org cap (100 each). While a cap is full, new public buyers (or new orgs) get 503 with an honest
   `Retry-After`; a client with share left is never refused for another client's use below these numbers.
 - **A wallet can be held up to 60 minutes a day** by strangers quoting for it (two 30-minute rounds), then not again
-  that day.
+  that day. The same holds for a recipient email on the public route; org routes are never held by strangers.
 - **Not built (owner decision):** a buyer signature on the quote (proving the named wallet asked for it) would let
   holds and shares follow the wallet instead of the network.
 
@@ -329,7 +384,14 @@ r3-auth-01, -04, -08, -09).
   step-up options (they change nothing), sign-out and sign-out-everywhere (they only end access), creating an org and
   accepting an invite (each carries a fresh, purpose-bound credential proof), and the buying routes (checkout quote,
   order proposals, batches, approval requests) that act within the policy an owner set with a step-up. Approving an
-  order carries the approver's own passkey assertion or wallet signature over it. An API key with `webhooks:write`
+  order carries the approver's own passkey assertion or wallet signature over it.
+- **Approvals count only while their approvers hold the role** (audit ACC-01). An approval counts when its member is
+  still an active owner or approver of the org (not removed, not demoted, not the requester). The count is taken
+  again when an approval is added, and again when the approved order or batch is built: a request whose live count
+  fell below its threshold is pending again, and one approved for fewer approvals than the current policy needs is
+  refused ("Ask for approval again"). Stale approvals stay in the record but are ignored.
+- **An approval is spent only by the member who asked for it** (audit L-1). Another buyer of the same org naming the
+  approval id is refused (403); the approval stays for its requester. An API key with `webhooks:write`
   manages webhooks without a step-up: creating that key needed one, and its changes are audited as the key.
 - **A new passkey joins only what its prover holds.** `passkey/add` adds the new credential only to the memberships
   the proving credential belongs to, not to every membership of the session.

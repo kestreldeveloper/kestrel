@@ -59,6 +59,39 @@ export async function hit(key: string, windowSec: number): Promise<{ count: numb
   return { count, retryAfter: ttl > 0 ? ttl : windowSec };
 }
 
+/**
+ * Sliding-window log (audit LIM-02 / L-2): a sorted set of the accepted hits' times; a hit is refused while `points`
+ * hits sit in the last `windowSec`, and refused hits are not recorded. Retry-After is when the oldest counted hit
+ * leaves. Used for every window of an hour or more, where a fixed bucket would allow twice the limit at its edge.
+ */
+const SLIDE = `
+local k, now, win, points, id = KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4]
+redis.call('ZREMRANGEBYSCORE', k, '-inf', now - win)
+local n = redis.call('ZCARD', k)
+if n >= points then
+  local first = redis.call('ZRANGE', k, n - points, n - points, 'WITHSCORES')
+  return { n + 1, math.ceil((tonumber(first[2]) + win - now) / 1000) }
+end
+redis.call('ZADD', k, now, id)
+redis.call('PEXPIRE', k, win)
+return { n + 1, 0 }
+`;
+
+export const rateLimitClock = { now: () => Date.now() };
+
+export async function slidingHit(
+  key: string,
+  windowSec: number,
+  points: number,
+): Promise<{ count: number; retryAfter: number }> {
+  const now = rateLimitClock.now();
+  const id = `${now}:${Math.random().toString(36).slice(2)}`;
+  const res = (await bounded(
+    getRedis().eval(SLIDE, 1, `rl:s:${key}`, now, windowSec * 1000, points, id),
+  )) as [number, number];
+  return { count: Number(res[0]), retryAfter: Math.max(1, Number(res[1]) || windowSec) };
+}
+
 export function rateLimit(opts: RateLimitOptions): MiddlewareHandler<Env> {
   const name = opts.name ?? `${opts.points}/${opts.windowSec}`;
   return async (c, next) => {
@@ -138,11 +171,13 @@ export function ipBucket48(ip: string): string | null {
   return `${v6Groups(ip).slice(0, 3).join(':')}::/48`;
 }
 
-/** sha256(ip + daily salt). The raw IP is never stored. */
-export function hashIp(ip: string, now = new Date()): string {
-  return createHash('sha256')
-    .update(`${ip}:${now.toISOString().slice(0, 10)}`)
-    .digest('hex');
+/**
+ * sha256 of the network with a fixed domain tag. The raw IP is never stored. Audit LIM-02 / L-2: the salt used to be
+ * the UTC date, which handed every network a fresh, empty bucket at 00:00 UTC (twice the daily limit within a minute);
+ * the key is now stable, and day-long limits are sliding windows (`slidingHit`).
+ */
+export function hashIp(ip: string): string {
+  return createHash('sha256').update(`kestrel-ratelimit:${ip}`).digest('hex');
 }
 
 export const ipKey = (c: Context<Env>): string => hashIp(ipBucket(clientIp(c)));
@@ -157,7 +192,10 @@ export async function enforceLimit(
 ): Promise<void> {
   let counted: { count: number; retryAfter: number };
   try {
-    counted = await hit(`${name}:${id}`, windowSec);
+    counted =
+      windowSec >= 3_600
+        ? await slidingHit(`${name}:${id}`, windowSec, points)
+        : await hit(`${name}:${id}`, windowSec);
   } catch (err) {
     if (rateLimitSettings.failOpen && config.NODE_ENV === 'test') return;
     throw err;

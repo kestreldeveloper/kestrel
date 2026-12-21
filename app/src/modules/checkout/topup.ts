@@ -2,7 +2,7 @@ import { type Hex, keccak256, toHex } from 'viem';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import { getRedis } from '../../lib/redis';
-import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
+import { type Call, DecodeRefused, decodeCheckoutBatch, TOPUP_SOURCES } from '../../shared/decode';
 import { assessTopup } from '../fraud';
 import { trackTopup } from '../orders/topups';
 import { quoteRelay } from '../relay/client';
@@ -13,25 +13,8 @@ import { batchHash } from './service';
 // buyer's own account on Robinhood Chain through one Relay deposit the buyer signs on the source chain. The buyer then
 // checks out with USDG as usual. Kestrel never holds the funds in between; a failed bridge refunds the buyer.
 
-export const TOPUP_SOURCES: Record<
-  number,
-  { name: string; token: `0x${string}`; symbol: string; decimals: number }
-> = {
-  8453: { name: 'Base', token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', symbol: 'USDC', decimals: 6 },
-  42161: {
-    name: 'Arbitrum',
-    token: '0xaf88d065e77c8cc2239327c5edb3a432268e5831',
-    symbol: 'USDC',
-    decimals: 6,
-  },
-  1: { name: 'Ethereum', token: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', symbol: 'USDC', decimals: 6 },
-  56: {
-    name: 'BNB Chain',
-    token: '0x55d398326f99059ff775485246999027b3197955',
-    symbol: 'USDT',
-    decimals: 18,
-  },
-};
+// The source chains, tokens and decimals live in the shared decode (SDK-03): the SDKs and the site pin the same table.
+export { TOPUP_SOURCES };
 
 export type Topup = {
   topupId: string;
@@ -42,6 +25,9 @@ export type Topup = {
   amountIn: string;
   decimals: number;
   relayRequestId: string;
+  /** The Relay deposit id the deposit call carries; clients bind their decode to it (SDK-02). Always set on a new
+   * top-up; optional in the type for top-ups stored before it existed (a client refuses those). */
+  depositId?: string;
   batchHash: Hex;
   calls: { to: `0x${string}`; data: Hex; value: string; chainId: number }[];
   createdAt: number;
@@ -102,6 +88,7 @@ export async function createTopup(req: {
         usdg: src.token,
         depositories: config.RELAY_ALLOWED_TARGETS,
         feeSafe: '0x0000000000000000000000000000000000000000',
+        depositId: checked.depositId,
       },
       checked.amountIn,
     );
@@ -114,6 +101,7 @@ export async function createTopup(req: {
       amountIn: checked.amountIn.toString(),
       decimals: src.decimals,
       relayRequestId: checked.requestId,
+      depositId: checked.depositId,
       batchHash: batchHash(calls),
       calls: calls.map((c) => ({ to: c.to, data: c.data, value: '0', chainId: req.originChainId })),
       createdAt: Date.now(),

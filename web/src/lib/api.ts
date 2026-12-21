@@ -41,6 +41,8 @@ export type Topup = {
   amountIn: string;
   decimals: number;
   relayRequestId: string;
+  /** The Relay deposit id the deposit call carries: the site binds its decode to it (SDK-02). */
+  depositId?: string;
   batchHash: `0x${string}`;
   calls: (ApiCall & { chainId: number })[];
 };
@@ -55,6 +57,8 @@ export type Checkout = {
   /** ETH/USD with 8 decimals, ETH checkouts only. */
   ethUsdPrice8?: string;
   relayRequestId: string;
+  /** The Relay deposit id every deposit call carries: which Relay order the money pays (SDK-02). */
+  depositId?: string;
   batchHash: `0x${string}`;
   calls: ApiCall[];
   /** KestrelCheckout path (USDG, once the contract is live): one permit signature, then one transaction. */

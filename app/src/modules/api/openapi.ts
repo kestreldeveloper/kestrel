@@ -82,7 +82,17 @@ const CheckoutContract = {
 
 const Order = {
   type: 'object',
-  required: ['orderId', 'status', 'lockedUntil', 'fees', 'pay', 'relayRequestId', 'batchHash', 'calls'],
+  required: [
+    'orderId',
+    'status',
+    'lockedUntil',
+    'fees',
+    'pay',
+    'relayRequestId',
+    'depositId',
+    'batchHash',
+    'calls',
+  ],
   properties: {
     orderId: str,
     status: str,
@@ -104,6 +114,7 @@ const Order = {
     },
     ethUsdPrice8: str,
     relayRequestId: str,
+    depositId: hex32,
     batchHash: str,
     calls: { type: 'array', items: call },
     contract: CheckoutContract,
@@ -121,6 +132,7 @@ const Topup = {
     amountIn: str,
     decimals: { type: 'integer' },
     relayRequestId: str,
+    depositId: hex32,
     batchHash: str,
     calls: { type: 'array', items: call },
   },

@@ -11,6 +11,11 @@
 //   I3  strangers never move an outcome: no claim rests on a stranger's transaction, an order nobody paid never
 //       lands, and (checked at the end of every run) every order its buyer paid lands on that payment
 //   I4  a refund is offered only with a proven deposit, and never for more than the chain proves
+//
+// Audit MON-01 (M-1) extension: strangers also fund deposits that NAME the buyer as depositor (USDG and ETH), forge
+// a buyer Transfer from a token that is not USDG, and pay through a proxy contract; the buyer's own standalone fee
+// transfers are on chain for them to pair with (the twoTx and ETH paths) and are reused as hints. A buyer that pays
+// through a bundler (a smart account: tx.from is not the buyer, the USDG moves from the buyer) must still land.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { sql } from 'drizzle-orm';
 import fc from 'fast-check';
@@ -38,6 +43,12 @@ const FEE_SAFE = '0x00000000000000000000000000000000000fee05' as const;
 const CHECKOUT = '0x00000000000000000000000000000000c0ffee01' as const;
 const BUYER = '0x1111111111111111111111111111111111111111' as const;
 const STRANGER = '0x9999999999999999999999999999999999999999' as const;
+/** A contract a stranger controls that funds deposits on the buyer's behalf (MON-01 "proxy payer"). */
+const PROXY = '0x7777777777777777777777777777777777777777' as const;
+/** A shared bundler that sends a smart-account buyer's transactions (honest). */
+const BUNDLER = '0x4337433743374337433743374337433743374337' as const;
+/** A fake token contract emitting Transfer logs that name the buyer. */
+const FAKE_TOKEN = '0x6666666666666666666666666666666666666666' as const;
 const AMOUNT = 52_330_000n;
 const FEE = 750_000n;
 const WEI = 17_443_333_333_333_333n;
@@ -51,7 +62,7 @@ const depositAbi = parseAbi([
 const planOpts = { usdg: USDG, chainId: 4663, safe: FEE_SAFE, nonce: 1n };
 const LANDED: OrderStatus[] = ['landed', 'bridged', 'paid', 'fulfilled'];
 
-type Path = 'atomic' | 'twoTx' | 'eth' | 'contract';
+type Path = 'atomic' | 'twoTx' | 'eth' | 'contract' | 'bundled';
 type Single = {
   id: string;
   path: Path;
@@ -86,6 +97,8 @@ const stats = {
   attached: 0,
   claims: 0,
   refundsChecked: 0,
+  /** MON-01 forgeries sent: stranger-funded deposits naming the buyer, proxy-funded ones, fake-token funding. */
+  namedDeposits: 0,
   seeds: [] as number[],
 };
 
@@ -236,7 +249,7 @@ async function newBatch(w: World): Promise<World['batch']> {
 const send = (w: World, t: Parameters<FakeChain['send']>[0]): Hex => {
   const h = w.chain.send(t);
   w.known.push(h);
-  if (t.from.toLowerCase() === STRANGER) w.strangerTxs.add(h);
+  if (t.from.toLowerCase() === STRANGER || t.from.toLowerCase() === PROXY) w.strangerTxs.add(h);
   return h;
 };
 
@@ -265,6 +278,19 @@ function honestPay(w: World, s: Single): Hex[] {
         ],
       }),
       send(w, { from: BUYER, to: USDG, logs: [logs.transfer(USDG, BUYER, FEE_SAFE, FEE)] }),
+    ];
+  if (s.path === 'bundled')
+    // a smart account: the bundler sends it, the buyer's own USDG moves (deposit and fee in one user operation)
+    return [
+      send(w, {
+        from: BUNDLER,
+        to: BUNDLER,
+        logs: [
+          logs.transfer(USDG, BUYER, DEPOSITORY, AMOUNT),
+          logs.deposit(DEPOSITORY, BUYER, USDG, AMOUNT, s.depositId),
+          logs.transfer(USDG, BUYER, FEE_SAFE, FEE),
+        ],
+      }),
     ];
   if (s.path === 'eth')
     return [
@@ -324,7 +350,43 @@ function honestBatchPay(w: World): Hex {
 
 /** A stranger's forgery aimed at order (or batch row) id: everything about it is wrong in one way. */
 function strangerTx(w: World, depositId: Hex, how: number): Hex {
-  switch (how % 6) {
+  if (how % 10 >= 6) stats.namedDeposits += 1;
+  switch (how % 10) {
+    case 6: // MON-01: the stranger's own USDG funds a deposit that names the BUYER as depositor (no fee)
+      return send(w, {
+        from: STRANGER,
+        to: DEPOSITORY,
+        logs: [
+          logs.transfer(USDG, STRANGER, DEPOSITORY, AMOUNT),
+          logs.deposit(DEPOSITORY, BUYER, USDG, AMOUNT, depositId),
+        ],
+      });
+    case 7: // MON-01 (ETH): the stranger's ETH funds a native deposit that names the buyer
+      return send(w, {
+        from: STRANGER,
+        to: DEPOSITORY,
+        value: WEI,
+        logs: [logs.nativeDeposit(DEPOSITORY, BUYER, WEI, depositId)],
+      });
+    case 8: // MON-01: a fake token emits Transfer(buyer -> depository) next to the stranger-funded deposit
+      return send(w, {
+        from: STRANGER,
+        to: DEPOSITORY,
+        logs: [
+          logs.transfer(FAKE_TOKEN, BUYER, DEPOSITORY, AMOUNT),
+          logs.transfer(USDG, STRANGER, DEPOSITORY, AMOUNT),
+          logs.deposit(DEPOSITORY, BUYER, USDG, AMOUNT, depositId),
+        ],
+      });
+    case 9: // MON-01 proxy payer: a stranger's contract funds a deposit naming the buyer, sent through it
+      return send(w, {
+        from: PROXY,
+        to: DEPOSITORY,
+        logs: [
+          logs.transfer(USDG, PROXY, DEPOSITORY, AMOUNT),
+          logs.deposit(DEPOSITORY, BUYER, USDG, AMOUNT, depositId),
+        ],
+      });
     case 0: // the order's id, but deposited by the stranger
       return send(w, {
         from: STRANGER,
@@ -381,7 +443,7 @@ type Act =
   | { k: 'relay'; state: 'pending' | 'success' | 'refund' | 'failure' }
   | { k: 'logsDown'; down: boolean };
 
-const SINGLES = 5; // index SINGLES..SINGLES+ROWS-1 address the batch rows
+const SINGLES = 6; // index SINGLES..SINGLES+ROWS-1 address the batch rows
 const anyTarget = fc.integer({ min: 0, max: SINGLES + ROWS - 1 });
 const act: fc.Arbitrary<Act> = fc.oneof(
   { weight: 6, arbitrary: fc.record({ k: fc.constant('pay' as const), i: anyTarget, report: fc.boolean() }) },
@@ -529,9 +591,9 @@ async function check(w: World): Promise<void> {
     const m = w.chain.mined.get(c.txHash);
     expect(m?.receipt.status).toBe('success');
     if (c.logIndex >= 0) expect(m?.receipt.logs[c.logIndex]).toBeDefined();
-    // I3: nothing a stranger sent is ever credited
+    // I3: nothing a stranger (or its proxy) sent is ever credited; only the buyer's own or its bundler's
     expect(w.strangerTxs.has(c.txHash)).toBe(false);
-    expect(m?.tx.from).toBe(BUYER);
+    expect([BUYER, BUNDLER]).toContain(m?.tx.from as never);
   }
   // I2 and I3 per order
   const ids = allIds(w);
@@ -653,7 +715,7 @@ async function freshWorld(): Promise<World> {
   };
   world = w;
   relayState = 'pending';
-  const paths: Path[] = ['atomic', 'twoTx', 'eth', 'contract', 'atomic'];
+  const paths: Path[] = ['atomic', 'twoTx', 'eth', 'contract', 'atomic', 'bundled'];
   for (let i = 0; i < SINGLES; i++) w.singles.push(await newSingle(w, paths[i] as Path, i));
   w.batch = await newBatch(w);
   return w;

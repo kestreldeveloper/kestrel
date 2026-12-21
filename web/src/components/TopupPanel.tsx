@@ -4,14 +4,18 @@ import { useAccount, useReadContract, useSwitchChain } from 'wagmi';
 import { readContract } from 'wagmi/actions';
 import { CHAIN_ID, config } from '../config';
 import { api, type Topup, type TopupSource } from '../lib/api';
-import { type DecodedBatch, DecodeRefused, decodeCheckoutBatch } from '../lib/decode';
+import {
+  amountFromWire,
+  type DecodedBatch,
+  DecodeRefused,
+  decodeTopupBatch,
+  topupSource,
+} from '../lib/decode';
 import { formatUnitsTrim, parseUsd, usdg } from '../lib/money';
 import { decodeAndSend, toCalls, walletError } from '../lib/pay';
 import { explorerFor, wagmiConfig } from '../lib/wagmi';
 import { DecodedLines } from './DecodedLines';
 import { ErrorBox, Notice } from './ui';
-
-const ZERO = '0x0000000000000000000000000000000000000000';
 
 /**
  * Pay from another chain: a Relay deposit on the source chain that lands as USDG in the buyer's own wallet on Robinhood
@@ -30,6 +34,9 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
   const [startBal, setStartBal] = useState<bigint | null>(null);
 
   const src = sources.find((s) => s.chainId === sourceId);
+  // SDK-03: the token, decimals and symbol shown and checked come from the table built into this site for the chain
+  // the buyer picked here, never from the catalog or the quote being checked
+  const pinned = topupSource(sourceId);
   const bal = useReadContract({
     address: config.usdg,
     abi: erc20Abi,
@@ -43,19 +50,31 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
   const allowed = useMemo(
     () =>
       topup && address
-        ? { buyer: address, usdg: topup.token, depositories: config.relayDepositories, feeSafe: ZERO }
+        ? {
+            buyer: address,
+            usdg: pinned?.token ?? '',
+            depositories: config.relayDepositories,
+            feeSafe: '',
+            // SDK-02: the deposit must pay the Relay order named in the quote this panel asked for
+            ...(topup.depositId !== undefined ? { depositId: topup.depositId } : {}),
+          }
         : null,
-    [topup, address],
+    [topup, address, pinned],
   );
   const decode = useMemo((): { ok: DecodedBatch } | { refused: string } | null => {
     if (!topup || !allowed) return null;
     try {
-      return { ok: decodeCheckoutBatch(toCalls(topup.calls), allowed, BigInt(topup.amountIn), 'USDG') };
+      if (!pinned) throw new DecodeRefused('top-up from a chain that is not supported');
+      if (topup.originChainId !== sourceId) throw new DecodeRefused('top-up for another chain');
+      if (topup.token.toLowerCase() !== pinned.token || topup.decimals !== pinned.decimals)
+        throw new DecodeRefused('top-up of another token');
+      const shown = amountFromWire(topup.amountIn, 'the amount shown');
+      return { ok: decodeTopupBatch(toCalls(topup.calls), allowed, shown, sourceId) };
     } catch (e) {
       return { refused: e instanceof DecodeRefused ? e.message : 'Will not ask for a signature.' };
     }
-  }, [topup, allowed]);
-  const wrongChainOnCall = topup?.calls.some((c) => c.chainId !== topup.originChainId);
+  }, [topup, allowed, pinned, sourceId]);
+  const wrongChainOnCall = topup?.calls.some((c) => c.chainId !== sourceId);
 
   if (sources.length === 0) return null;
 
@@ -93,17 +112,18 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
           chainId: CHAIN_ID,
         }),
       );
-      if (chainId !== topup.originChainId) {
-        setBusy(`Switch your wallet to ${src?.name ?? 'the source chain'}`);
-        await switchChainAsync({ chainId: topup.originChainId as never });
+      if (chainId !== sourceId) {
+        setBusy(`Switch your wallet to ${pinned?.name ?? 'the source chain'}`);
+        await switchChainAsync({ chainId: sourceId as never });
       }
       const res = await decodeAndSend({
         account: address,
-        chainId: topup.originChainId,
+        chainId: sourceId,
         calls: topup.calls,
         allowed,
-        shownTotal: BigInt(topup.amountIn),
+        shownTotal: amountFromWire(topup.amountIn, 'the amount shown'),
         unit: 'USDG',
+        topupFrom: sourceId,
         stillValid: () => true,
         onStep: setBusy,
       });
@@ -117,7 +137,7 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
     }
   }
 
-  const tokenUnit = topup ? { symbol: src?.symbol ?? 'tokens', decimals: topup.decimals } : 'USDG';
+  const tokenUnit = pinned ? { symbol: pinned.symbol, decimals: pinned.decimals } : 'USDG';
 
   return (
     <section className="panel topup" aria-labelledby="topup-h">
@@ -187,9 +207,9 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
               <p>
                 You send{' '}
                 <strong className="mono">
-                  {formatUnitsTrim(topup.amountIn, topup.decimals)} {src?.symbol}
+                  {pinned ? `${formatUnitsTrim(topup.amountIn, pinned.decimals)} ${pinned.symbol}` : '?'}
                 </strong>{' '}
-                on {src?.name}; <strong className="mono">{usdg(topup.usdgMicros)}</strong> arrives in your
+                on {pinned?.name}; <strong className="mono">{usdg(topup.usdgMicros)}</strong> arrives in your
                 wallet on Robinhood Chain. The difference is Relay's bridge fee.
               </p>
               {decode && 'ok' in decode && <DecodedLines decoded={decode.ok} unit={tokenUnit} />}
@@ -209,20 +229,20 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
                 disabled={!decode || !('ok' in decode) || !!busy || wrongChainOnCall || hashes.length > 0}
                 onClick={() => void send()}
               >
-                {chainId === topup.originChainId ? 'Sign the top-up' : `Switch to ${src?.name} and sign`}
+                {chainId === sourceId ? 'Sign the top-up' : `Switch to ${pinned?.name} and sign`}
               </button>
             </div>
           )}
           {busy && <p className="step">{busy}…</p>}
           {hashes.length > 0 && topup && (
             <div className="small">
-              <p>Sent on {src?.name}:</p>
+              <p>Sent on {pinned?.name}:</p>
               <ul className="plain">
                 {hashes.map((h) => (
                   <li key={h}>
                     <a
                       className="mono addr"
-                      href={`${explorerFor(topup.originChainId)}/tx/${h}`}
+                      href={`${explorerFor(sourceId)}/tx/${h}`}
                       target="_blank"
                       rel="noreferrer noopener"
                     >

@@ -65,6 +65,7 @@ export function view(o: CheckoutOrder) {
     pay: { asset: o.payWith, amount: o.total, decimals: o.payWith === 'ETH' ? 18 : 6 },
     ...(o.ethUsdPrice8 ? { ethUsdPrice8: o.ethUsdPrice8 } : {}),
     relayRequestId: o.relayRequestId,
+    ...(o.depositId ? { depositId: o.depositId } : {}),
     batchHash: o.batchHash,
     calls: o.calls,
     // wallets without atomic batching: one permit signature, then this one transaction (CHECKOUT_ADDRESS set only)

@@ -70,7 +70,10 @@ export type WireContract = {
   };
 };
 
-export type Call = { to: `0x${string}`; data: Hex; value: bigint };
+/** `chainId`: the chain the call is for, as the API names it (top-ups only; decodeTopupBatch checks it). */
+export type Call = { to: `0x${string}`; data: Hex; value: bigint; chainId?: number };
+/** A call as JSON carries it: `value` a decimal string (wei or token base units). */
+export type WireCall = { to: string; data: string; value: string; chainId?: number };
 export type Allowed = {
   buyer: string;
   usdg: string;
@@ -78,7 +81,11 @@ export type Allowed = {
   feeSafe: string;
   /** KestrelCheckout (wallet path, todo 04); empty until deployed. Contract mode refuses without it. */
   checkout?: string;
-  /** The Relay deposit id the order was quoted with; when given, every deposit call must carry exactly it. */
+  /**
+   * The Relay deposit id (which Relay order the money pays) the caller expects: the one in the quote it asked for, or
+   * the one it already holds for this order. decodeCheckoutBatch refuses without it, and every deposit (and, in
+   * contract mode, the order's relayRequestId) must carry exactly it. Bulk mode checks each row's id instead.
+   */
   depositId?: string;
 };
 export type DecodedBatch = {
@@ -97,13 +104,61 @@ export class DecodeRefused extends Error {
 
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
+/** 2^256 - 1: no EVM amount is larger. */
+export const MAX_UINT256 = (1n << 256n) - 1n;
+// Canonical forms only (SDK-01, SDK-04): no sign, no leading zero, no 0x, no whitespace, no `_`, no exponent.
+const AMOUNT_RE = /^(0|[1-9][0-9]{0,77})$/;
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const DATA_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+const ID_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/** A wire amount (decimal string) as a bigint in [0, 2^256). Anything else is refused: `what does not parse`. */
+export function amountFromWire(x: unknown, what = 'amount'): bigint {
+  if (typeof x !== 'string' || !AMOUNT_RE.test(x)) throw new DecodeRefused(`${what} does not parse`);
+  const n = BigInt(x);
+  if (n > MAX_UINT256) throw new DecodeRefused(`${what} does not parse`);
+  return n;
+}
+
+/** Wire calls to the decode's form, strictly: an address, even-length hex data, a canonical decimal value. */
+export function callsFromWire(wire: readonly WireCall[]): Call[] {
+  if (!Array.isArray(wire)) throw new DecodeRefused('the calls do not parse');
+  return wire.map((c) => {
+    if (typeof c !== 'object' || c === null) throw new DecodeRefused('the calls do not parse');
+    if (typeof c.to !== 'string' || !ADDRESS_RE.test(c.to))
+      throw new DecodeRefused('call address does not parse');
+    if (typeof c.data !== 'string' || !DATA_RE.test(c.data))
+      throw new DecodeRefused('call data does not parse');
+    const value = amountFromWire(c.value, 'call value');
+    if (c.chainId !== undefined && !(Number.isSafeInteger(c.chainId) && c.chainId > 0))
+      throw new DecodeRefused('call chain does not parse');
+    return {
+      to: c.to as `0x${string}`,
+      data: c.data as Hex,
+      value,
+      ...(c.chainId !== undefined ? { chainId: c.chainId } : {}),
+    };
+  });
+}
+
+/** Every decode path checks each call's shape first, so a caller that builds calls itself gets the same rules. */
+function checkShapes(calls: readonly Call[]): void {
+  if (!Array.isArray(calls)) throw new DecodeRefused('the calls do not parse');
+  for (const c of calls) {
+    if (typeof c?.to !== 'string' || !ADDRESS_RE.test(c.to))
+      throw new DecodeRefused('call address does not parse');
+    if (typeof c.data !== 'string' || !DATA_RE.test(c.data))
+      throw new DecodeRefused('call data does not parse');
+    // SDK-01: a negative value would lower the total checked against the one shown
+    if (typeof c.value !== 'bigint' || c.value < 0n || c.value > MAX_UINT256)
+      throw new DecodeRefused('call value out of range');
+  }
+}
+
 /** Wire form to the decode's form. A section that does not parse is refused like any other bad payment. */
 export function contractFromWire(w: WireContract): ContractMode {
-  // decimal digits only: BigInt('') is 0 and BigInt('0x10') is 16, neither is an amount
-  const num = (x: string) => {
-    if (typeof x !== 'string' || !/^[0-9]{1,78}$/.test(x)) throw new Error('not an amount');
-    return BigInt(x);
-  };
+  // canonical decimal only: BigInt('') is 0 and BigInt('0x10') is 16, neither is an amount
+  const num = (x: string) => amountFromWire(x);
   try {
     const o = w.order;
     const p = w.permitTypedData;
@@ -169,6 +224,8 @@ function decodeContract(
   const want = c.order;
   if (!eq(o.orderId, want.orderId)) refuse('order id differs');
   if (!eq(o.relayRequestId, want.relayRequestId)) refuse('order Relay request id differs');
+  if (allowed.depositId !== undefined && !eq(o.relayRequestId, allowed.depositId))
+    refuse('deposit is not for this order');
   if (!eq(o.payer, want.payer)) refuse('order payer differs');
   if (!eq(o.depository, want.depository)) refuse('order depository differs');
   if (o.depositAmount !== want.depositAmount) refuse('order deposit differs');
@@ -224,10 +281,15 @@ export function decodeCheckoutBatch(
   unit: 'USDG' | 'ETH' = 'USDG',
   contract?: ContractMode,
 ): DecodedBatch {
+  checkShapes(calls);
   if (contract) return decodeContract(calls, allowed, shownTotal, unit, contract);
   const refuse = (why: string): never => {
     throw new DecodeRefused(why);
   };
+  // SDK-02: the deposit must pay the Relay order the caller expects, never one the response alone names
+  const depositId = allowed.depositId;
+  if (typeof depositId !== 'string' || !ID_RE.test(depositId))
+    refuse('no deposit id to check the deposit against');
   if (calls.length === 0 || calls.length > 4) refuse('unexpected number of calls');
   const isDepository = (a: string) => allowed.depositories.some((x) => eq(x, a));
   const lines: DecodedBatch['lines'] = [];
@@ -235,7 +297,7 @@ export function decodeCheckoutBatch(
   const depositedTo = new Map<string, bigint>();
   const add = (m: Map<string, bigint>, k: string, v: bigint) =>
     m.set(k.toLowerCase(), (m.get(k.toLowerCase()) ?? 0n) + v);
-  const idOk = (id: string) => !allowed.depositId || eq(id, allowed.depositId);
+  const idOk = (id: string) => eq(id, depositId as string);
   let deposited = 0n;
   let fee = 0n;
   for (const call of calls) {
@@ -332,6 +394,7 @@ export function decodeBulkBatch(
   const refuse = (why: string): never => {
     throw new DecodeRefused(why);
   };
+  checkShapes(calls);
   const rows = expect.rows;
   if (rows.length === 0 || rows.length > BULK_MAX_ROWS) refuse('unexpected number of rows');
   if (calls.length < rows.length + 1 || calls.length > rows.length * 2 + 1)
@@ -401,4 +464,65 @@ export function decodeBulkBatch(
   const totalOut = deposited + fee;
   if (totalOut > shownTotal) refuse('more than the total shown');
   return { lines, totalOut };
+}
+
+/** The chains a top-up may come from, with the token and decimals pinned here (SDK-03): never read from the response
+ * being checked. The server's catalog serves this same table (app/src/modules/checkout/topup.ts imports it). */
+export const TOPUP_SOURCES: Readonly<
+  Record<
+    number,
+    {
+      readonly name: string;
+      readonly token: `0x${string}`;
+      readonly symbol: string;
+      readonly decimals: number;
+    }
+  >
+> = Object.freeze({
+  8453: { name: 'Base', token: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', symbol: 'USDC', decimals: 6 },
+  42161: {
+    name: 'Arbitrum',
+    token: '0xaf88d065e77c8cc2239327c5edb3a432268e5831',
+    symbol: 'USDC',
+    decimals: 6,
+  },
+  1: { name: 'Ethereum', token: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', symbol: 'USDC', decimals: 6 },
+  56: {
+    name: 'BNB Chain',
+    token: '0x55d398326f99059ff775485246999027b3197955',
+    symbol: 'USDT',
+    decimals: 18,
+  },
+});
+
+/** The pinned source for a chain id, or undefined. Own keys only. */
+export function topupSource(chainId: number) {
+  return Number.isSafeInteger(chainId) && Object.hasOwn(TOPUP_SOURCES, chainId)
+    ? TOPUP_SOURCES[chainId]
+    : undefined;
+}
+
+/**
+ * Top-up mode (signed on the source chain): approve + depositErc20 of the PINNED token for `walletChainId` (the chain
+ * the wallet itself is on, not the one the response names), every call for that chain, no fee, the deposit carrying
+ * `allowed.depositId`, and no more than `shownAmountIn` (in the pinned token's base units).
+ */
+export function decodeTopupBatch(
+  calls: Call[],
+  allowed: { buyer: string; depositories: string[]; depositId?: string },
+  shownAmountIn: bigint,
+  walletChainId: number,
+): DecodedBatch & { source: { name: string; token: `0x${string}`; symbol: string; decimals: number } } {
+  checkShapes(calls);
+  const source = topupSource(walletChainId);
+  if (!source) throw new DecodeRefused('top-up from a chain that is not supported');
+  for (const c of calls) if (c.chainId !== walletChainId) throw new DecodeRefused('call for another chain');
+  const d = decodeCheckoutBatch(
+    calls,
+    { ...allowed, usdg: source.token, feeSafe: '0x0000000000000000000000000000000000000000' },
+    shownAmountIn,
+    'USDG',
+  );
+  if (d.lines.some((l) => l.kind === 'fee')) throw new DecodeRefused('a top-up carries no fee');
+  return { ...d, source };
 }

@@ -153,7 +153,13 @@ describe('quote guard on the live 2026-12-19 Relay quote', () => {
 });
 
 describe('decode before sign', () => {
-  const allowed = { buyer: BUYER, usdg: USDG, depositories: [DEPOSITORY], feeSafe: FEE_SAFE };
+  const allowed = {
+    buyer: BUYER,
+    usdg: USDG,
+    depositories: [DEPOSITORY],
+    feeSafe: FEE_SAFE,
+    depositId: (base() as RelayQuote & { protocol: { v2: { orderId: string } } }).protocol.v2.orderId,
+  };
   const batch = (fee = 750_000n): Call[] => {
     const q = base();
     return [
@@ -264,7 +270,7 @@ describe('checkout service and routes (mock provider, stubbed Relay)', () => {
     expect((await getCheckout(o.orderId))?.batchHash).toBe(o.batchHash);
     const d = decodeCheckoutBatch(
       o.calls.map((c) => ({ ...c, value: BigInt(c.value) })),
-      { buyer: BUYER, usdg: USDG, depositories: [DEPOSITORY], feeSafe: FEE_SAFE },
+      { buyer: BUYER, usdg: USDG, depositories: [DEPOSITORY], feeSafe: FEE_SAFE, depositId: o.depositId },
       BigInt(o.totalMicros),
     );
     expect(d.totalOut).toBe(53_040_000n);

@@ -19,16 +19,10 @@ import { assertQuoteIsSafe, depositoryAbi, QuoteRefused } from '../checkout/guar
 import { batchHash, checkoutSettings, kestrelFee } from '../checkout/service';
 import { cardCountryAllowed } from '../fraud/geofence';
 import { isSanctioned } from '../fraud/sanctions';
-import {
-  emailWindowId,
-  reserveCards,
-  type VelocityHold,
-  velocityKey,
-  velocitySettings,
-} from '../fraud/velocity';
+import { emailCardsToday, reserveCards, type VelocityHold, velocitySettings } from '../fraud/velocity';
 import { addHints, hintBudget, liveHints } from '../orders/payments';
 import { insertBatchOrder } from '../orders/repository';
-import { batchSubjectHash, createApprovalRequest, liveStatus } from '../orgs/approvals';
+import { batchSubjectHash, createApprovalRequest, liveStatus, standingStatus } from '../orgs/approvals';
 import { BUYER_ROLES } from '../orgs/gate';
 import { evaluatePolicy, periodStart } from '../orgs/policy';
 import { approverCount, getMember, getPolicy, linkOrgOrder, newId, spentSince } from '../orgs/repository';
@@ -48,7 +42,6 @@ import { contentHash, emailHashOf, type RawRow, type RowReport, validateRows } f
 // covers every call (decodeBulkBatch). Wallets without atomic batching may pay a 1-row batch only.
 
 export const BATCH_ID = /^bat_[0-9a-f]{32}$/;
-const DAY_MS = 24 * 3_600_000;
 /** The org order lock the single-card gate uses (orgs/gate.ts): one org order or batch payment is built at a time. */
 const orgLockKey = (orgId: string) => `orgs:checkout-lock:${orgId}`;
 const UNLOCK = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`;
@@ -87,12 +80,10 @@ function countryGate(country: string | null) {
 }
 
 /** Cards each recipient already has in the email velocity window (keyed by the row's own email hash). */
-async function recentCards(emails: string[]): Promise<Map<string, number>> {
-  const redis = getRedis();
-  const since = batchSettings.now() - DAY_MS;
+/** Audit LIM-01: paid cards plus this org's own holds on each email; a stranger's public quotes never count here. */
+async function recentCards(emails: string[], orgId: string): Promise<Map<string, number>> {
   const out = new Map<string, number>();
-  for (const e of new Set(emails))
-    out.set(emailHashOf(e), await redis.zcount(velocityKey('e', emailWindowId(e)), since, '+inf'));
+  for (const e of new Set(emails)) out.set(emailHashOf(e), await emailCardsToday(e, orgId));
   return out;
 }
 
@@ -125,7 +116,7 @@ export async function createBatch(
     catalog,
     policy,
     spentInPeriodMicros: await periodSpend(input.orgId, policy),
-    recentCardsByEmail: await recentCards(emails),
+    recentCardsByEmail: await recentCards(emails, input.orgId),
     cardsPerEmailDay: velocitySettings.limits().email.cards,
     regionAllowed: (region) => region === 'GLOBAL' || cardCountryAllowed(region),
     maxRows: batchSettings.maxRows(),
@@ -404,11 +395,18 @@ export async function buildPayment(
         ? await getDb().select().from(approvalRequests).where(eq(approvalRequests.id, b.approvalRequestId))
         : [];
       if (!r) throw new AppError('FORBIDDEN', `This batch needs ${d.n} approvals. Ask for approval first.`);
-      const status = liveStatus(r, new Date(batchSettings.now()));
+      // audit ACC-01: approvals count only while their approvers are still owners or approvers, and against the
+      // policy as it is now
+      const { status } = await standingStatus(r, new Date(batchSettings.now()));
       if (status === 'pending')
         throw new AppError('FORBIDDEN', `This batch is waiting for approvers (${r.threshold} needed).`);
       if (status !== 'approved')
         throw new AppError('FORBIDDEN', `The approval request is ${status}. Ask again.`);
+      if (d.n > r.threshold)
+        throw new AppError(
+          'FORBIDDEN',
+          `The policy now needs ${d.n} approvals and this batch was approved for ${r.threshold}. Ask for approval again.`,
+        );
       if (r.kind !== 'batch' || r.batchId !== b.id || r.subjectHash !== subjectOf(b))
         throw new AppError(
           'FORBIDDEN',

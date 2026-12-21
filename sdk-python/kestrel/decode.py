@@ -70,6 +70,8 @@ class Call:
     to: str
     data: str
     value: int
+    #: The chain the call is for, as the API names it (top-ups only; decode_topup_batch checks it).
+    chain_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -80,7 +82,9 @@ class Allowed:
     fee_safe: str
     #: KestrelCheckout (wallet path); empty until deployed.
     checkout: str | None = None
-    #: The Relay deposit id the order was quoted with; when given, every deposit call must carry exactly it.
+    #: The Relay deposit id (which Relay order the money pays) the caller expects: the one in the quote it asked for,
+    #: or the one it already holds. decode_checkout_batch refuses without it; every deposit (and, in contract mode, the
+    #: order's relayRequestId) must carry exactly it. Bulk mode checks each row's id instead.
     deposit_id: str | None = None
 
 
@@ -173,16 +177,70 @@ def _uint(word: bytes) -> int:
     return int.from_bytes(word, "big")
 
 
-_AMOUNT = re.compile(r"[0-9]{1,78}")
+#: 2^256 - 1: no EVM amount is larger.
+MAX_UINT256 = (1 << 256) - 1
+# Canonical forms only (SDK-01, SDK-04), ASCII only (re.ASCII; no int() leniency: sign, "_", whitespace, 0x, exponent).
+_AMOUNT = re.compile(r"(0|[1-9][0-9]{0,77})", re.ASCII)
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}", re.ASCII)
+_DATA = re.compile(r"0x(?:[0-9a-fA-F]{2})*", re.ASCII)
+_ID = re.compile(r"0x[0-9a-fA-F]{64}", re.ASCII)
+
+
+def amount_from_wire(x: Any, what: str = "amount") -> int:
+    """A wire amount (decimal string) as an int in [0, 2^256). Anything else raises DecodeRefused."""
+    if not isinstance(x, str) or not _AMOUNT.fullmatch(x):
+        raise DecodeRefused(f"{what} does not parse")
+    n = int(x)
+    if n > MAX_UINT256:
+        raise DecodeRefused(f"{what} does not parse")
+    return n
+
+
+def _is_int(x: Any) -> bool:
+    return type(x) is int  # never a bool or a float
+
+
+def calls_from_wire(wire: Any) -> list[Call]:
+    """Wire calls (dicts with to, data, value as a decimal string, optional chainId) to the decode's form, strictly."""
+    if not isinstance(wire, (list, tuple)):
+        raise DecodeRefused("the calls do not parse")
+    out: list[Call] = []
+    for c in wire:
+        if not isinstance(c, Mapping):
+            raise DecodeRefused("the calls do not parse")
+        to, data = c.get("to"), c.get("data")
+        if not isinstance(to, str) or not _ADDRESS.fullmatch(to):
+            raise DecodeRefused("call address does not parse")
+        if not isinstance(data, str) or not _DATA.fullmatch(data):
+            raise DecodeRefused("call data does not parse")
+        value = amount_from_wire(c.get("value"), "call value")
+        chain = c.get("chainId")
+        if "chainId" in c and not (_is_int(chain) and 0 < chain <= 2**53 - 1):
+            raise DecodeRefused("call chain does not parse")
+        out.append(Call(to=to, data=data, value=value, chain_id=chain))
+    return out
+
+
+def _check_shapes(calls: Sequence[Call]) -> None:
+    """Every decode path checks each call's shape first, so a caller that builds calls itself gets the same rules."""
+    for c in calls:
+        if not isinstance(c.to, str) or not _ADDRESS.fullmatch(c.to):
+            raise DecodeRefused("call address does not parse")
+        if not isinstance(c.data, str) or not _DATA.fullmatch(c.data):
+            raise DecodeRefused("call data does not parse")
+        # SDK-01: a negative value would lower the total checked against the one shown
+        if not _is_int(c.value) or c.value < 0 or c.value > MAX_UINT256:
+            raise DecodeRefused("call value out of range")
 
 
 def contract_from_wire(w: Mapping[str, Any]) -> ContractMode:
     """The ``contract`` section of an order response (amounts as decimal strings) in the decode's form."""
 
     def num(x: Any) -> int:
-        if not isinstance(x, str) or not _AMOUNT.fullmatch(x):
-            raise ValueError("not an amount")
-        return int(x)
+        try:
+            return amount_from_wire(x)
+        except DecodeRefused:
+            raise ValueError("not an amount") from None
 
     try:
         o = w["order"]
@@ -259,6 +317,7 @@ def _decode_contract(
     checks = [
         (_eq(order_id, want.order_id), "order id differs"),
         (_eq(relay_id, want.relay_request_id), "order Relay request id differs"),
+        (allowed.deposit_id is None or _eq(relay_id, allowed.deposit_id), "deposit is not for this order"),
         (_eq(payer, want.payer), "order payer differs"),
         (_eq(depository, want.depository), "order depository differs"),
         (deposit == want.deposit_amount, "order deposit differs"),
@@ -325,12 +384,17 @@ def decode_checkout_batch(
     """USDG: approve + depositErc20 + USDG fee transfer, no ETH anywhere.
     ETH: depositNative carrying the ETH + a plain ETH transfer of the fee to the fee Safe, no token calls.
     ``contract`` given: contract mode (one KestrelCheckout.payWithPermit call and its USDG permit)."""
+    _check_shapes(calls)
     if contract is not None:
         return _decode_contract(calls, allowed, shown_total, unit, contract)
 
     def refuse(why: str) -> DecodeRefused:
         return DecodeRefused(why)
 
+    # SDK-02: the deposit must pay the Relay order the caller expects, never one the response alone names
+    deposit_id = allowed.deposit_id
+    if not isinstance(deposit_id, str) or not _ID.fullmatch(deposit_id):
+        raise refuse("no deposit id to check the deposit against")
     if len(calls) == 0 or len(calls) > 4:
         raise refuse("unexpected number of calls")
 
@@ -342,7 +406,7 @@ def decode_checkout_batch(
     deposited_to: dict[str, int] = {}
 
     def id_ok(word: bytes) -> bool:
-        return not allowed.deposit_id or _eq(_bytes32(word), allowed.deposit_id)
+        return _eq(_bytes32(word), deposit_id)
 
     deposited = 0
     fee = 0
@@ -457,6 +521,7 @@ def decode_bulk_batch(
     def refuse(why: str) -> DecodeRefused:
         return DecodeRefused(why)
 
+    _check_shapes(calls)
     rows = list(expect.rows)
     if len(rows) == 0 or len(rows) > BULK_MAX_ROWS:
         raise refuse("unexpected number of rows")
@@ -546,3 +611,61 @@ def decode_bulk_batch(
     if total_out > shown_total:
         raise refuse("more than the total shown")
     return DecodedBatch(lines=lines, total_out=total_out)
+
+
+@dataclass(frozen=True)
+class TopupSource:
+    name: str
+    token: str
+    symbol: str
+    decimals: int
+
+
+#: The chains a top-up may come from, with the token and decimals pinned here (SDK-03): never read from the response
+#: being checked. Same table as TOPUP_SOURCES in the TypeScript decode (the vectors pin both).
+TOPUP_SOURCES: Mapping[int, TopupSource] = {
+    8453: TopupSource("Base", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "USDC", 6),
+    42161: TopupSource("Arbitrum", "0xaf88d065e77c8cc2239327c5edb3a432268e5831", "USDC", 6),
+    1: TopupSource("Ethereum", "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "USDC", 6),
+    56: TopupSource("BNB Chain", "0x55d398326f99059ff775485246999027b3197955", "USDT", 18),
+}
+
+
+def topup_source(chain_id: Any) -> TopupSource | None:
+    return TOPUP_SOURCES.get(chain_id) if _is_int(chain_id) else None
+
+
+@dataclass(frozen=True)
+class DecodedTopup(DecodedBatch):
+    source: TopupSource | None = None
+
+
+def decode_topup_batch(
+    calls: Sequence[Call],
+    buyer: str,
+    depositories: Sequence[str],
+    deposit_id: str | None,
+    shown_amount_in: int,
+    wallet_chain_id: int,
+) -> DecodedTopup:
+    """Top-up mode (signed on the source chain): approve + depositErc20 of the PINNED token for ``wallet_chain_id`` (the
+    chain the wallet itself is on, not the one the response names), every call for that chain, no fee, the deposit
+    carrying ``deposit_id``, and no more than ``shown_amount_in`` (in the pinned token's base units)."""
+    _check_shapes(calls)
+    source = topup_source(wallet_chain_id)
+    if source is None:
+        raise DecodeRefused("top-up from a chain that is not supported")
+    for c in calls:
+        if not (_is_int(c.chain_id) and c.chain_id == wallet_chain_id):
+            raise DecodeRefused("call for another chain")
+    allowed = Allowed(
+        buyer=buyer,
+        usdg=source.token,
+        depositories=depositories,
+        fee_safe="0x0000000000000000000000000000000000000000",
+        deposit_id=deposit_id,
+    )
+    d = decode_checkout_batch(calls, allowed, shown_amount_in, "USDG")
+    if any(line.kind == "fee" for line in d.lines):
+        raise DecodeRefused("a top-up carries no fee")
+    return DecodedTopup(lines=d.lines, total_out=d.total_out, source=source)

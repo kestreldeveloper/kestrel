@@ -154,7 +154,13 @@ describe('ETH price', () => {
 });
 
 describe('ETH decode before sign', () => {
-  const allowed = { buyer: BUYER, usdg: USDG, depositories: [DEPOSITORY], feeSafe: FEE_SAFE };
+  const allowed = {
+    buyer: BUYER,
+    usdg: USDG,
+    depositories: [DEPOSITORY],
+    feeSafe: FEE_SAFE,
+    depositId: (eth() as RelayQuote & { protocol: { v2: { orderId: string } } }).protocol.v2.orderId,
+  };
   const dep = () => eth().steps[0]!.items[0]!.data;
   const batch = () => [
     { to: DEPOSITORY as Hex, data: dep().data as Hex, value: 33_815_285_386_836_164n },
@@ -266,7 +272,7 @@ describe('ETH checkout and top-up through the API (mock provider, stubbed Relay 
     expect(o.ethUsdPrice8).toBe(PRICE8.toString());
     const d = decodeCheckoutBatch(
       o.calls.map((c) => ({ ...c, value: BigInt(c.value) })),
-      { buyer: BUYER, usdg: USDG, depositories: [DEPOSITORY], feeSafe: FEE_SAFE },
+      { buyer: BUYER, usdg: USDG, depositories: [DEPOSITORY], feeSafe: FEE_SAFE, depositId: o.depositId },
       BigInt(o.total),
       'ETH',
     );

@@ -6,10 +6,10 @@ import { getRedis } from '../../lib/redis';
 import { getProvider } from '../provider';
 import {
   getApprovalRequest,
-  liveStatus,
   type OrderProposal,
   orderSubjectHash,
   spendApproval,
+  standingStatus,
 } from './approvals';
 import { type Decision, evaluatePolicy, periodStart } from './policy';
 import { approverCount, getMember, getPolicy, linkOrgOrder, type MemberRow, spentSince } from './repository';
@@ -99,14 +99,27 @@ export async function orgCheckoutGate(
       const found = await getApprovalRequest(input.orgId, input.approvalRequestId);
       if (found?.request.kind !== 'order')
         throw new AppError('FORBIDDEN', 'That approval request does not exist in this organization.');
-      const status = liveStatus(found.request, gateSettings.now());
+      // L-1: an approval is spent only by the member who asked for it
+      if (found.request.requestedBy !== input.memberId)
+        throw new AppError(
+          'FORBIDDEN',
+          'This approval was given to another member. Ask for approval of your own order.',
+        );
+      // ACC-01: counted against the members and the policy as they are NOW (removed or demoted approvers drop out;
+      // a policy that now asks for more approvals than the request carried needs a new request)
+      const { status, live } = await standingStatus(found.request, gateSettings.now());
       if (status === 'pending')
         throw new AppError(
           'FORBIDDEN',
-          `This order has ${found.approvals.length} of ${found.request.threshold} ${plural}. It cannot be built until all are in.`,
+          `This order has ${live} of ${found.request.threshold} ${plural}. It cannot be built until all are in.`,
         );
       if (status !== 'approved')
         throw new AppError('FORBIDDEN', `That approval request is ${status}. Ask again.`);
+      if (d.n > found.request.threshold)
+        throw new AppError(
+          'FORBIDDEN',
+          `The policy now needs ${d.n} ${plural} and this request was approved for ${found.request.threshold}. Ask for approval again.`,
+        );
       if (found.request.subjectHash !== a.subjectHash)
         throw new AppError(
           'FORBIDDEN',
@@ -132,6 +145,8 @@ export async function orgCheckoutGate(
               requestId: approvalId,
               subjectHash: a.subjectHash,
               orderId: order.orderId,
+              memberId: input.memberId,
+              need: d.decision === 'needs_approval' ? d.n : 0,
               now: gateSettings.now(),
             });
         });

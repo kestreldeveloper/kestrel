@@ -1,18 +1,18 @@
 import { encodeFunctionData, erc20Abi, type Hex, pad, parseAbi } from 'viem';
 import { describe, expect, it } from 'vitest';
-import { type Allowed, type Call, DecodeRefused, decodeCheckoutBatch } from './decode';
+import { type Allowed, type Call, DecodeRefused, decodeCheckoutBatch, decodeTopupBatch } from './decode';
 
 const buyer = '0x1111111111111111111111111111111111111111';
 const usdg = '0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168';
 const depository = '0x4cd00e387622c35bddb9b4c962c136462338bc31';
 const feeSafe = '0x2222222222222222222222222222222222222222';
 const stranger = '0x3333333333333333333333333333333333333333';
-const allowed: Allowed = { buyer, usdg, depositories: [depository], feeSafe };
+const id = pad('0x01', { size: 32 });
+const allowed: Allowed = { buyer, usdg, depositories: [depository], feeSafe, depositId: id };
 const depAbi = parseAbi([
   'function depositErc20(address depositor, address token, uint256 amount, bytes32 id)',
   'function depositNative(address depositor, bytes32 id)',
 ]);
-const id = pad('0x01', { size: 32 });
 
 const approve = (spender: string, amount: bigint): Call => ({
   to: usdg,
@@ -224,31 +224,40 @@ describe('decodeCheckoutBatch, ETH unit', () => {
   });
 });
 
-describe('decodeCheckoutBatch, top-up from another chain', () => {
+describe('decodeTopupBatch, top-up from another chain (token pinned per chain)', () => {
   const usdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
-  const zero = '0x0000000000000000000000000000000000000000';
-  const topAllowed: Allowed = { buyer, usdg: usdc, depositories: [depository], feeSafe: zero };
-  const tokenApprove = (amount: bigint): Call => ({ ...approve(depository, amount), to: usdc });
+  const base = 8453;
+  const topAllowed = { buyer, depositories: [depository], depositId: id };
+  const on = (c: Call, chainId = base): Call => ({ ...c, chainId });
+  const tokenApprove = (amount: bigint): Call => on({ ...approve(depository, amount), to: usdc });
 
   it('accepts approve + deposit of the source token for the buyer, up to amountIn', () => {
-    const r = decodeCheckoutBatch(
-      [tokenApprove(50_050_000n), deposit(buyer, usdc, 50_050_000n)],
+    const r = decodeTopupBatch(
+      [tokenApprove(50_050_000n), on(deposit(buyer, usdc, 50_050_000n))],
       topAllowed,
       50_050_000n,
+      base,
     );
     expect(r.totalOut).toBe(50_050_000n);
+    expect(r.source.decimals).toBe(6);
   });
 
-  it('refuses a USDG deposit, any fee line and an input above amountIn', () => {
-    expect(refusal(() => decodeCheckoutBatch([deposit(buyer, usdg, 1n)], topAllowed, 10n))).toBe(
+  it('refuses a USDG deposit, any fee line, an input above amountIn, a call for another chain', () => {
+    expect(refusal(() => decodeTopupBatch([on(deposit(buyer, usdg, 1n))], topAllowed, 10n, base))).toBe(
       'deposit of another token',
     );
-    const withFee = [deposit(buyer, usdc, 1n), { ...fee(stranger, 1n), to: usdc as Hex }];
-    expect(refusal(() => decodeCheckoutBatch(withFee, topAllowed, 10n))).toBe(
+    const withFee = [on(deposit(buyer, usdc, 1n)), on({ ...fee(stranger, 1n), to: usdc as Hex })];
+    expect(refusal(() => decodeTopupBatch(withFee, topAllowed, 10n, base))).toBe(
       'USDG sent to an unknown address',
     );
-    expect(refusal(() => decodeCheckoutBatch([deposit(buyer, usdc, 11n)], topAllowed, 10n))).toBe(
+    expect(refusal(() => decodeTopupBatch([on(deposit(buyer, usdc, 11n))], topAllowed, 10n, base))).toBe(
       'more than the total shown',
+    );
+    expect(refusal(() => decodeTopupBatch([on(deposit(buyer, usdc, 1n), 1)], topAllowed, 10n, base))).toBe(
+      'call for another chain',
+    );
+    expect(refusal(() => decodeTopupBatch([on(deposit(buyer, usdc, 1n))], topAllowed, 10n, 999))).toBe(
+      'top-up from a chain that is not supported',
     );
   });
 });

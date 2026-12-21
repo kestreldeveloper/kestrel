@@ -1,17 +1,26 @@
 // Writes tests/vectors.json: the TypeScript decode check (sdk/src/decode.ts, the same file the server runs) applied to
 // a set of batches, so the Python port is tested against the real thing. Regenerate after any change to decode.ts:
 //   cd backend/sdk-python && NODE_PATH=../sdk/node_modules bun tests/gen_vectors.ts > tests/vectors.json
+// Every case is stored in WIRE form (values and the shown total as JSON strings) and both sides run their strict wire
+// parsing (callsFromWire / calls_from_wire, amountFromWire / amount_from_wire) before the decode, so malformed input
+// (audit SDK-01, SDK-04, L-5) is part of the shared set. app/src/shared/decode.test.ts replays this file through the
+// server copy and tests/test_decode.py through the Python port: both must give the recorded answer for every case.
 import { encodeFunctionData, erc20Abi, type Hex, pad, parseAbi } from 'viem';
 import {
   type Allowed,
+  amountFromWire,
   type Call,
+  callsFromWire,
   checkoutPayAbi,
   contractFromWire,
   DecodeRefused,
   type BulkExpect,
   decodeBulkBatch,
   decodeCheckoutBatch,
+  decodeTopupBatch,
   PERMIT_TYPES,
+  TOPUP_SOURCES,
+  type WireCall,
   type WireContract,
 } from '../../sdk/src/decode';
 
@@ -28,7 +37,7 @@ const abi = parseAbi([
 ]);
 const A = 52_330_000n;
 const F = 750_000n;
-const allowed: Allowed = { buyer: BUYER, usdg: USDG, depositories: [DEP], feeSafe: SAFE };
+const allowed: Allowed = { buyer: BUYER, usdg: USDG, depositories: [DEP], feeSafe: SAFE, depositId: ID };
 
 const approve = (spender: Hex, amount: bigint): Call => ({
   to: USDG,
@@ -63,24 +72,29 @@ const dirty = (data: Hex, wordStart: number) =>
 type Case = {
   name: string;
   unit: 'USDG' | 'ETH';
-  calls: Call[];
+  /** wire form: what the API sends and both ports parse strictly */
+  calls: WireCall[];
   allowed: Allowed;
-  shownTotal: bigint;
+  shownTotal: string;
   contract?: WireContract;
   bulk?: BulkExpect;
+  /** top-up mode: the wallet's own chain */
+  topup?: { walletChainId: number };
 };
 const cases: Case[] = [];
+const wire = (calls: Call[]): WireCall[] =>
+  calls.map((c) => ({ to: c.to, data: c.data, value: c.value.toString(), ...(c.chainId !== undefined ? { chainId: c.chainId } : {}) }));
 const add = (
   name: string,
-  calls: Call[],
-  o: { unit?: 'USDG' | 'ETH'; allowed?: Allowed; shown?: bigint; contract?: WireContract } = {},
+  calls: Call[] | WireCall[],
+  o: { unit?: 'USDG' | 'ETH'; allowed?: Allowed; shown?: bigint | string; contract?: WireContract } = {},
 ) =>
   cases.push({
     name,
     unit: o.unit ?? 'USDG',
-    calls,
+    calls: calls.map((c) => (typeof c.value === 'bigint' ? wire([c as Call])[0]! : (c as WireCall))),
     allowed: o.allowed ?? allowed,
-    shownTotal: o.shown ?? 10n ** 30n,
+    shownTotal: (o.shown ?? 10n ** 30n).toString(),
     ...(o.contract ? { contract: o.contract } : {}),
   });
 
@@ -130,6 +144,41 @@ add('eth deposit for someone else', withCall(0, depNative(OTHER, 1n), goodEth())
 add('eth deposit without ETH', withCall(0, depNative(BUYER, 0n), goodEth()), { unit: 'ETH' });
 add('eth fee only', [{ to: SAFE, data: '0x', value: 1n }], { unit: 'ETH' });
 add('eth token call refused as unknown contract', withCall(1, transfer(SAFE, 1n), goodEth()), { unit: 'ETH' });
+
+// ---- audit SDK-01 / M-2: negative values (decimal strings with a sign never parse)
+const wireOf = (c: Call): WireCall => wire([c])[0]!;
+const withValue = (c: Call, value: string): WireCall => ({ ...wireOf(c), value });
+add('eth negative fee cancels a large deposit', [withValue(depNative(BUYER, 10n ** 19n), (10n ** 19n).toString()), withValue({ to: SAFE, data: '0x', value: 0n }, (10n ** 16n - 10n ** 19n).toString())], { unit: 'ETH', shown: 10n ** 16n });
+add('eth second deposit negative', [withValue(depNative(BUYER, 0n), (5n * 10n ** 18n).toString()), withValue(depNative(BUYER, 0n), (1n - 5n * 10n ** 18n).toString())], { unit: 'ETH', shown: 1n });
+add('eth M-2 shape (N+K, fee, -K)', [withValue(depNative(BUYER, 0n), (10n ** 16n + 5n * 10n ** 18n).toString()), withValue({ to: SAFE, data: '0x', value: 0n }, (10n ** 14n).toString()), withValue(depNative(BUYER, 0n), (-5n * 10n ** 18n).toString())], { unit: 'ETH', shown: 10n ** 16n + 10n ** 14n });
+add('usdg call with negative value', withCall(2, withValue(transfer(SAFE, F), '-1') as unknown as Call));
+// ---- audit SDK-04 / L-5: wire parsing (each port must refuse exactly these)
+for (const [label, v] of [['empty', ''], ['leading space', ' 0'], ['hex', '0x10'], ['hex zero', '0x0'], ['underscore', '1_0'], ['plus sign', '+5'], ['exponent', '1e3'], ['leading zero', '00'], ['padded', ' 10000000000000000 '], ['2^256', (1n << 256n).toString()], ['79 digits', '1'.repeat(79)], ['arabic-indic digit', '\u0661']] as const)
+  add(`wire value ${label}`, [withValue(depNative(BUYER, 0n), v), wireOf({ to: SAFE, data: '0x', value: 10n ** 14n })], { unit: 'ETH' });
+add('wire value 2^256-1 parses (then the total is too high)', [withValue(depNative(BUYER, 0n), ((1n << 256n) - 1n).toString())], { unit: 'ETH' });
+add('wire value as a number', [{ ...wireOf(depNative(BUYER, 1n)), value: 1 as unknown as string }], { unit: 'ETH' });
+for (const [label, s] of [['empty', ''], ['hex', '0x10'], ['space', ' 53080000'], ['negative', '-1'], ['2^256', (1n << 256n).toString()]] as const)
+  add(`wire shown total ${label}`, good(), { shown: s });
+const d1 = depErc20(BUYER, USDG, A).data;
+for (const [label, d] of [
+  ['space after selector', `${d1.slice(0, 10)} ${d1.slice(10)}`],
+  ['newline after selector', `${d1.slice(0, 10)}\n${d1.slice(10)}`],
+  ['odd length', `${d1.slice(0, 10)}${d1.slice(11)}`],
+  ['0X prefix', `0X${d1.slice(2)}`],
+  ['non-hex', `${d1.slice(0, -2)}zz`],
+  ['no prefix', d1.slice(2)],
+] as const)
+  add(`wire data ${label}`, [wireOf(approve(DEP, A)), { ...wireOf(depErc20(BUYER, USDG, A)), data: d }, wireOf(transfer(SAFE, F))]);
+add('wire data uppercase words still parses', [wireOf(approve(DEP, A)), { ...wireOf(depErc20(BUYER, USDG, A)), data: `${d1.slice(0, 10)}${d1.slice(10).toUpperCase()}` }, wireOf(transfer(SAFE, F))], { shown: A + F });
+add('wire address short', [{ ...wireOf(approve(DEP, A)), to: USDG.slice(0, -2) }, wireOf(depErc20(BUYER, USDG, A))]);
+add('wire address with space', [{ ...wireOf(approve(DEP, A)), to: ` ${USDG}` }, wireOf(depErc20(BUYER, USDG, A))]);
+add('wire chainId zero', [{ ...wireOf(approve(DEP, A)), chainId: 0 }, wireOf(depErc20(BUYER, USDG, A))]);
+add('wire chainId string', [{ ...wireOf(approve(DEP, A)), chainId: '1' as unknown as number }, wireOf(depErc20(BUYER, USDG, A))]);
+// ---- audit SDK-02: the deposit id is required and bound
+const { depositId: _omit, ...noId } = allowed;
+add('no deposit id given', good(), { allowed: noId, shown: A + F });
+add('deposit id not 32 bytes', good(), { allowed: { ...allowed, depositId: '0xabab' }, shown: A + F });
+add('eth deposit id is the order', goodEth(), { unit: 'ETH', shown: 10n ** 16n + 10n ** 14n });
 
 // ---- contract mode (KestrelCheckout.payWithPermit + USDG permit)
 const cAllowed: Allowed = { ...allowed, checkout: CHECKOUT };
@@ -198,6 +247,7 @@ addC('trailing bytes after the call', [{ ...payCall(), data: `${payCall().data}0
 addC('dirty upper bytes in the payer word', [{ ...payCall(), data: dirty(payCall().data, 2) }]);
 addC('ETH unit', [payCall()], { unit: 'ETH' });
 addC('no checkout configured', [payCall()], { allowed });
+
 // r1b-money-07: the permit domain is USDG's exactly
 addC('permit domain name is not Global Dollar', [payCall()], { contract: wc(wOrder(), wPermit({}, { domain: { name: 'Global Doller', version: '1', chainId: 4663, verifyingContract: USDG } })) });
 addC('permit domain version is not 1', [payCall()], { contract: wc(wOrder(), wPermit({}, { domain: { name: 'Global Dollar', version: '2', chainId: 4663, verifyingContract: USDG } })) });
@@ -211,6 +261,9 @@ addC('approve sent to the checkout', [{ ...approve(CHECKOUT, A), to: CHECKOUT }]
 addC('uppercase selector', [{ ...payCall(), data: `0x${payCall().data.slice(2).toUpperCase()}` as Hex }]);
 addC('order id differs', [payCall(wOrder({ orderId: pad('0x01', { size: 32 }) }))]);
 addC('relay id differs', [payCall(wOrder({ relayRequestId: pad('0x02', { size: 32 }) }))]);
+addC('order relay id is not the expected deposit id', [payCall(wOrder({ relayRequestId: pad('0x02', { size: 32 }) }))], { contract: wc(wOrder({ relayRequestId: pad('0x02', { size: 32 }) })) });
+addC('no expected deposit id (server-side use)', [payCall()], { allowed: { ...noId, checkout: CHECKOUT } });
+addC('negative call value', [withValue(payCall(), '-1') as unknown as Call]);
 addC('payer differs', [payCall(wOrder({ payer: OTHER }))]);
 addC('depository differs', [payCall(wOrder({ depository: OTHER }))]);
 addC('deposit differs', [payCall(wOrder({ depositAmount: (A + 1n).toString() }))]);
@@ -270,13 +323,13 @@ const bulkExpect: BulkExpect = {
   fee: BF,
 };
 const bulkGood = () => [approve(DEP, R1 + R2 + R3), depRow(1, R1), depRow(2, R2), depRow(3, R3), transfer(SAFE, BF)];
-const addBulk = (name: string, calls: Call[], o: { shown?: bigint; bulk?: BulkExpect } = {}) =>
+const addBulk = (name: string, calls: Call[] | WireCall[], o: { shown?: bigint; bulk?: BulkExpect } = {}) =>
   cases.push({
     name: `bulk: ${name}`,
     unit: 'USDG',
-    calls,
-    allowed,
-    shownTotal: o.shown ?? R1 + R2 + R3 + BF,
+    calls: calls.map((c) => (typeof c.value === 'bigint' ? wireOf(c as Call) : (c as WireCall))),
+    allowed: noId,
+    shownTotal: (o.shown ?? R1 + R2 + R3 + BF).toString(),
     bulk: o.bulk ?? bulkExpect,
   });
 const bw = (i: number, c: Call) => withCall(i, c, bulkGood());
@@ -303,9 +356,67 @@ addBulk('approve unknown spender', bw(0, approve(OTHER, R1 + R2 + R3)));
 addBulk('fewer deposits than rows', [approve(DEP, R1 + R2), depRow(1, R1), depRow(2, R2), transfer(SAFE, BF)]);
 addBulk('more deposits than rows', [approve(DEP, R1 + R2 + R3), depRow(1, R1), depRow(2, R2), depRow(3, R3), depRow(4, 1n)], { bulk: { ...bulkExpect, fee: 0n } });
 addBulk('call with ETH', bw(4, { ...transfer(SAFE, BF), value: 1n }));
+addBulk('negative value', bw(4, withValue(transfer(SAFE, BF), '-1') as unknown as Call));
+addBulk('value with a plus sign', bw(4, withValue(transfer(SAFE, BF), '+0') as unknown as Call));
 addBulk('USDG transferFrom', bw(4, { to: USDG, data: encodeFunctionData({ abi: erc20Abi, functionName: 'transferFrom', args: [BUYER, SAFE, BF] }), value: 0n }));
 
-const splitData = (data: Hex): string[] => {
+// ---- top-up mode (audit SDK-03): token, decimals and chain pinned per chain id, every call for the wallet's chain
+const ARB = 42161;
+const AUSDC = TOPUP_SOURCES[ARB]!.token;
+const tAllowed = { buyer: BUYER, usdg: '', depositories: [DEP], feeSafe: '', depositId: ID } as Allowed;
+const tCalls = (token: Hex, amount: bigint, chainId: number | undefined, id: Hex = ID): WireCall[] =>
+  [
+    { to: token, data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [DEP, amount] }), value: 0n },
+    { to: DEP, data: encodeFunctionData({ abi, functionName: 'depositErc20', args: [BUYER, token, amount, id] }), value: 0n },
+  ].map((c) => ({ ...wireOf(c as Call), ...(chainId !== undefined ? { chainId } : {}) }));
+const addT = (name: string, calls: WireCall[], walletChainId: number, shown: bigint | string = 50_200_000n, a: Allowed = tAllowed) =>
+  cases.push({ name: `topup: ${name}`, unit: 'USDG', calls, allowed: a, shownTotal: shown.toString(), topup: { walletChainId } });
+addT('good', tCalls(AUSDC, 50_200_000n, ARB), ARB);
+addT('shown one short', tCalls(AUSDC, 50_200_000n, ARB), ARB, 50_199_999n);
+addT('token the API chose', tCalls(OTHER, 50_200_000n, ARB), ARB);
+addT('unsupported wallet chain', tCalls(AUSDC, 50_200_000n, 999), 999);
+addT('calls for another chain', tCalls(AUSDC, 50_200_000n, 8453), ARB);
+addT('calls without a chain', tCalls(AUSDC, 50_200_000n, undefined), ARB);
+addT('another deposit id', tCalls(AUSDC, 50_200_000n, ARB, `0x${'ee'.repeat(32)}`), ARB);
+addT('a fee transfer to the zero address', [...tCalls(AUSDC, 50_000_000n, ARB), { ...wireOf({ to: AUSDC, data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: ['0x0000000000000000000000000000000000000000', 1n] }), value: 0n }), chainId: ARB }], ARB);
+addT('BNB USDT 18 decimals', tCalls(TOPUP_SOURCES[56]!.token, 50n * 10n ** 18n, 56), 56, 51n * 10n ** 18n);
+addT('negative value', tCalls(AUSDC, 50_200_000n, ARB).map((c, i) => (i === 0 ? { ...c, value: '-1' } : c)), ARB);
+
+// ---- fuzz (audit L-5): the auditor's mutations, seeded, committed here so every port is held to the same answers
+{
+  let seed = 12345;
+  const rnd = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % n;
+  };
+  const valueMut = ['0', '', ' 0', '0x0', '0x10', '-1', '-100000000000000', '1_0', '+5', '1e3', '00', '10000000000000000', ' 10000000000000000 '];
+  const dataMut = (d: string) => {
+    switch (rnd(7)) {
+      case 0: return `${d.slice(0, 10)} ${d.slice(10)}`;
+      case 1: return d.slice(0, 10) + d.slice(10).toUpperCase();
+      case 2: return `${d}00`;
+      case 3: return d + 'deadbeef'.repeat(8);
+      case 4: return d.toUpperCase().replace('0X', '0x');
+      case 5: return d.slice(0, d.length - 2);
+      default: return `${d.slice(0, 10)}\n${d.slice(10)}`;
+    }
+  };
+  for (let i = 0; i < 600; i++) {
+    const eth = rnd(2) === 0;
+    const calls: WireCall[] = wire(eth ? goodEth() : good());
+    const j = rnd(calls.length);
+    const m = rnd(3);
+    if (m === 0) calls[j] = { ...calls[j]!, value: valueMut[rnd(valueMut.length)]! };
+    else if (m === 1) calls[j] = { ...calls[j]!, data: dataMut(calls[j]!.data) };
+    else calls.push({ ...calls[rnd(calls.length)]!, value: valueMut[rnd(valueMut.length)]! });
+    const shown = eth
+      ? ['20000000000000000', '10100000000000000', '0x99999999999999999', ' 10100000000000000'][rnd(4)]!
+      : ['53080000', '53079999', '0xffffffffff', ''][rnd(4)]!;
+    add(`fuzz ${i}`, calls, { unit: eth ? 'ETH' : 'USDG', shown });
+  }
+}
+
+const splitData = (data: string): string[] => {
   const rest = data.slice(10);
   const words: string[] = [data.slice(0, 10)];
   for (let i = 0; i < rest.length; i += 64) words.push(rest.slice(i, i + 64));
@@ -322,15 +433,13 @@ const splitContract = (w: WireContract) => ({
 const out = cases.map((c) => {
   let expect: unknown;
   try {
-    const r = c.bulk
-      ? decodeBulkBatch(c.calls, c.allowed, c.shownTotal, c.bulk)
-      : decodeCheckoutBatch(
-          c.calls,
-          c.allowed,
-          c.shownTotal,
-          c.unit,
-          c.contract ? contractFromWire(c.contract) : undefined,
-        );
+    const calls = callsFromWire(c.calls);
+    const shown = amountFromWire(c.shownTotal, 'the total shown');
+    const r = c.topup
+      ? decodeTopupBatch(calls, c.allowed, shown, c.topup.walletChainId)
+      : c.bulk
+        ? decodeBulkBatch(calls, c.allowed, shown, c.bulk)
+        : decodeCheckoutBatch(calls, c.allowed, shown, c.unit, c.contract ? contractFromWire(c.contract) : undefined);
     expect = { ok: { lines: r.lines.map((l) => ({ kind: l.kind, amount: l.amount.toString() })), totalOut: r.totalOut.toString() } };
   } catch (e) {
     if (!(e instanceof DecodeRefused)) throw e;
@@ -339,10 +448,11 @@ const out = cases.map((c) => {
   return {
     name: c.name,
     unit: c.unit,
-    calls: c.calls.map((x) => ({ to: x.to, data: splitData(x.data), value: x.value.toString() })),
+    calls: c.calls.map((x) => ({ ...x, data: typeof x.data === 'string' ? splitData(x.data) : x.data })),
     // a 32-byte id is written in halves, like every other 32-byte value here (the public guard reads whole values)
     allowed: c.allowed.depositId ? { ...c.allowed, depositId: half(c.allowed.depositId) } : c.allowed,
-    shownTotal: c.shownTotal.toString(),
+    shownTotal: c.shownTotal,
+    ...(c.topup ? { topup: c.topup } : {}),
     ...(c.contract ? { contract: splitContract(c.contract) } : {}),
     ...(c.bulk
       ? {

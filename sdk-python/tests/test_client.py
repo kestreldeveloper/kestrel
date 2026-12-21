@@ -31,6 +31,7 @@ def order_from(vector: dict, total: str) -> dict:
         "fees": {},
         "pay": {"asset": vector["unit"], "amount": total, "decimals": 6},
         "relayRequestId": "0x00",
+        "depositId": "".join(vector["allowed"]["depositId"]),
         "batchHash": "0x00",
         "calls": [{**c, "data": "".join(c["data"])} for c in vector["calls"]],
     }
@@ -116,17 +117,28 @@ class ClientTests(unittest.TestCase):
         eth = VECTORS["eth good"]
         self.assertEqual(verify_order(order_from(eth, eth["shownTotal"]), BUYER, SAFE).total_out, int(eth["shownTotal"]))
 
-    def test_verify_topup_has_no_fee_safe(self) -> None:
-        good = VECTORS["usdg good"]
+    def test_verify_topup_uses_the_pinned_source_and_has_no_fee(self) -> None:
+        good = VECTORS["topup: good"]
         t = {
-            "token": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+            "originChainId": 42161,
+            "token": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+            "decimals": 6,
             "amountIn": good["shownTotal"],
-            "calls": [{**c, "data": "".join(c["data"])} for c in good["calls"][:2]],
+            "depositId": "".join(good["allowed"]["depositId"]),
+            "calls": [{**c, "data": "".join(c["data"])} for c in good["calls"]],
         }
-        self.assertEqual(verify_topup(t, BUYER).total_out, 52_330_000)
-        t["calls"] = [{**c, "data": "".join(c["data"])} for c in good["calls"]]  # a fee transfer has nowhere allowed to go on a top-up
-        with self.assertRaises(DecodeRefused):
-            verify_topup(t, BUYER)
+        self.assertEqual(verify_topup(t, BUYER, 42161).total_out, 50_200_000)
+        fee = VECTORS["topup: a fee transfer to the zero address"]
+        t2 = {**t, "calls": [{**c, "data": "".join(c["data"])} for c in fee["calls"]]}
+        with self.assertRaises(DecodeRefused) as ctx:  # a fee transfer has nowhere allowed to go on a top-up
+            verify_topup(t2, BUYER, 42161)
+        self.assertEqual(ctx.exception.why, "a top-up carries no fee")
+
+    def test_base_url_must_be_https_except_localhost(self) -> None:
+        with self.assertRaises(ValueError):
+            Kestrel("http://api.example.test", transport=Recorder())
+        Kestrel("http://127.0.0.1:8787", transport=Recorder())
+        Kestrel("http://localhost:8787", transport=Recorder())
 
 
 if __name__ == "__main__":

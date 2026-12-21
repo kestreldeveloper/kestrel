@@ -280,15 +280,17 @@ describe('velocity reservations under concurrent bursts', () => {
       let probeNo = 0;
       /** Paid cards per buyer wallet in this epoch (the model of property (b)). */
       let paidBy = new Map<number, Use>();
+      /** Paid cards per recipient email in this epoch (audit LIM-01: the email window caps paid cards). */
+      let paidTo = new Map<string, Use>();
       let built = new Map<string, Use>();
       let batchNo = 0;
       const add = (k: string, usd: bigint) => {
         const u = built.get(k) ?? { n: 0, usd: 0n };
         built.set(k, { n: u.n + 1, usd: u.usd + usd });
       };
-      // the wallet window counts paid cards and live holds, not built ones (r2-money-01): checked in (4) and (5)
-      const cardKeys = (_w: number, email: string, ip: string, org: number | null) => [
-        `e:${velocityEmail(email)}`,
+      // the wallet and (audit LIM-01) email windows count paid cards and live holds, not built ones (r2-money-01):
+      // checked in (4) and (5)
+      const cardKeys = (_w: number, _email: string, ip: string, org: number | null) => [
         `i:${ipBucket(ip)}`,
         ...(org === null ? [] : [`o:${org}`]),
       ];
@@ -299,6 +301,7 @@ describe('velocity reservations under concurrent bursts', () => {
             await clearKeys('fraud:vel:*', 'orgs:*');
             built = new Map();
             paidBy = new Map();
+            paidTo = new Map();
           }
           stats.bursts++;
           clock = Date.now();
@@ -406,10 +409,6 @@ describe('velocity reservations under concurrent bursts', () => {
           }
           // (2) what the windows hold: committed plus live reservations
           const windows: (readonly [string, { readonly cards: number; readonly usd: bigint | null }])[] = [
-            ...Array.from(
-              { length: BATCH_EMAILS },
-              (_, e) => [velocityKey('e', emailWindowId(emailOf(e, 0))), LIMITS.email] as const,
-            ),
             ...IPS.map((ip) => [velocityKey('i', ipWindowId(ip)), LIMITS.ip] as const),
             ...orgs.map((o) => [velocityKey('o', o.orgId), LIMITS.org] as const),
             ...Array.from(
@@ -460,6 +459,7 @@ describe('velocity reservations under concurrent bursts', () => {
             const choice = burst.pays[i++ % burst.pays.length] as { pay: boolean; from: number };
             if (!choice.pay) continue;
             const micros = BigInt(q.usd) * M;
+            const to = velocityEmail(q.kind === 'stranger' ? `s${q.e}@junk.example` : emailOf(q.e, q.v));
             const r = await countPaidCard({
               orderId: res.body.orderId as string,
               buyer: wallet(q.w),
@@ -467,13 +467,19 @@ describe('velocity reservations under concurrent bursts', () => {
               orgId: q.kind === 'org' ? (orgs[q.org] as { orgId: string }).orgId : null,
             });
             const u = paidBy.get(q.w) ?? { n: 0, usd: 0n };
-            const fits = u.n + 1 <= LIMITS.wallet.cards && u.usd + micros <= LIMITS.wallet.usd;
+            const ue = paidTo.get(to) ?? { n: 0, usd: 0n };
+            const fits =
+              u.n + 1 <= LIMITS.wallet.cards &&
+              u.usd + micros <= LIMITS.wallet.usd &&
+              ue.n + 1 <= LIMITS.email.cards &&
+              ue.usd + micros <= LIMITS.email.usd;
             if ((r === 'counted') !== fits)
               throw new Error(
                 `payment answer ${r} for wallet ${q.w} at ${u.n} paid / ${u.usd} (model: ${fits})`,
               );
             if (r === 'counted') {
               paidBy.set(q.w, { n: u.n + 1, usd: u.usd + micros });
+              paidTo.set(to, { n: ue.n + 1, usd: ue.usd + micros });
               stats.paid++;
               if (choice.from < WALLETS && choice.from !== q.w) stats.paidViaOtherSender++;
             } else stats.overLimitAtPayment++;
@@ -501,6 +507,29 @@ describe('velocity reservations under concurrent bursts', () => {
                 throw new Error(`wallet ${w}: ${src} sees ${seen.n} / ${seen.usd} with nothing paid`);
               if (holds.n > LIMITS.wallet.cards || holds.usd > LIMITS.wallet.usd)
                 throw new Error(`wallet ${w}: ${src} holds ${holds.n} / ${holds.usd} (limit 6 / 600 USD)`);
+            }
+          }
+          // (4e, 5e) audit LIM-01: paid cards per email never pass the limit and match the model; each source's
+          // holds on an email alone never pass it
+          for (const e of [
+            ...Array.from({ length: BATCH_EMAILS }, (_, i) => emailOf(i, 0)),
+            ...paidTo.keys(),
+          ]) {
+            const key = velocityKey('e', emailWindowId(e));
+            const paidNow = await windowUsage(key, clock, { committedOnly: true });
+            const model = paidTo.get(velocityEmail(e)) ?? { n: 0, usd: 0n };
+            if (paidNow.n > LIMITS.email.cards || paidNow.usd > LIMITS.email.usd)
+              throw new Error(`email ${e} paid ${paidNow.n} / ${paidNow.usd} (limit ${LIMITS.email.cards})`);
+            if (paidNow.n !== model.n || paidNow.usd !== model.usd)
+              throw new Error(
+                `email ${e} committed ${paidNow.n} / ${paidNow.usd}, model ${model.n} / ${model.usd}`,
+              );
+            for (const src of ['pub', ...orgs.map((o) => `o.${o.orgId}`)]) {
+              const seen = await windowUsage(key, clock, { scope: src });
+              if (seen.n - paidNow.n > LIMITS.email.cards || seen.usd - paidNow.usd > LIMITS.email.usd)
+                throw new Error(
+                  `email ${e}: ${src} holds ${seen.n - paidNow.n} (limit ${LIMITS.email.cards})`,
+                );
             }
           }
           // (6) property (a): strangers never hold a wallet for more than one invoice lifetime, never on an org route
