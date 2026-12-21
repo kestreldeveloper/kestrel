@@ -14,7 +14,7 @@ import {
 import { assessCheckout, reserveCards } from '../fraud';
 import { recordBuiltOrder } from '../orders/repository';
 import { type OrgCheckout, orgCheckoutGate } from '../orgs/gate';
-import { getProvider, ProviderError } from '../provider';
+import { getProvider, type Invoice, ProviderError } from '../provider';
 import { NATIVE, quoteInvoicePay } from '../relay/client';
 import {
   buildPermit,
@@ -38,7 +38,11 @@ import {
 // batch the buyer signs (approve, deposit, Kestrel fee). Kestrel never holds the card price.
 
 /** Injectable for tests (fee Safe is set at deploy; checkout refuses while it is empty). */
-export const checkoutSettings = { feeSafe: () => config.FEE_SAFE_ADDRESS, now: () => Date.now() };
+export const checkoutSettings = {
+  feeSafe: () => config.FEE_SAFE_ADDRESS,
+  now: () => Date.now(),
+  provider: () => getProvider(),
+};
 
 export type CheckoutOrder = {
   orderId: string;
@@ -78,6 +82,20 @@ export type CheckoutOrder = {
    * hints get reserved slots and their own budget on POST .../submitted.
    */
   clientSource?: string;
+  /**
+   * Two-step card Provider (izipay): 'card' (default) is the order the buyer quoted; when `topupRequired` its payment
+   * is the Provider's issue invoice only and carries no Kestrel fee. 'topup' is the second payment, built once the
+   * card is issued (card-topup.ts): it pays the card's face value on the Provider's top-up invoice plus the Kestrel
+   * fee, less any fee already paid for this card.
+   */
+  leg?: 'card' | 'topup';
+  /** leg 'topup': the card order it tops up. */
+  parentOrderId?: string;
+  topupRequired?: boolean;
+  /** leg 'card' with topupRequired: what the second payment is expected to cost, shown before the first signature. */
+  topupEstimate?: { providerMicros: string; kestrelFeeMicros: string };
+  /** The fee Safe the batch pays (also for a batch with no fee transfer); never returned to clients. */
+  feeSafe?: string;
   createdAt: number;
 };
 
@@ -96,6 +114,17 @@ const EMAIL_RE = /^[^\s@,]{1,64}@[^\s@,]+\.[^\s@,]{2,}$/;
 
 export const kestrelFee = (amountMicros: bigint, bps: number) =>
   (amountMicros * BigInt(bps) + 9_999n) / 10_000n;
+
+/** What a Provider invoice asks for, in USD micros (rounded up). */
+export const invoiceMicros = (inv: Pick<Invoice, 'payAmount' | 'payDecimals'>): bigint => {
+  if (inv.payDecimals <= 6) return inv.payAmount * 10n ** BigInt(6 - inv.payDecimals);
+  const d = 10n ** BigInt(inv.payDecimals - 6);
+  return (inv.payAmount + d - 1n) / d;
+};
+
+/** The most Relay may take to deliver `owedMicros`: the flat and bps caps above it (a dearer quote is refused). */
+export const relayCap = (owedMicros: bigint) =>
+  owedMicros + config.RELAY_MAX_FEE_MICROS + (owedMicros * BigInt(config.RELAY_MAX_FEE_BPS)) / 10_000n;
 
 export function batchHash(calls: Call[]): Hex {
   return keccak256(toHex(JSON.stringify(calls.map((c) => [c.to.toLowerCase(), c.data, c.value.toString()]))));
@@ -154,7 +183,8 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
     orgId: req.org?.orgId ?? null,
     cards: [{ micros: req.amountMicros, email: req.recipientEmail }],
   });
-  const provider = getProvider();
+  const provider = checkoutSettings.provider();
+  const twoStep = provider.faceValue === 'topup';
   const orderId = `ord_${crypto.randomUUID().replaceAll('-', '')}`;
   const now = checkoutSettings.now();
   // a build that fails before an invoice is asked for gives its reservation back; after that it counts until it
@@ -162,6 +192,7 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
   let invoiceAsked = false;
   try {
     const quote = await provider.quote(req.productId, req.amountMicros);
+    if (twoStep && !quote.legs) throw new ProviderError('unknown', 'invalid_response', 'NO_LEGS');
     invoiceAsked = true;
     const invoice = await provider.createInvoice({
       productId: req.productId,
@@ -170,106 +201,22 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       cardholderName: req.cardholderName,
       idemKey: orderId,
     });
-    const leftMs = invoice.expiresAt.getTime() - now;
-    if (leftMs < config.MIN_INVOICE_LEFT_SEC * 1000)
-      throw new AppError('CONFLICT', 'The card invoice expires too soon. Please start again.');
-    const maxInMicros =
-      quote.wholesaleMicros +
-      config.RELAY_MAX_FEE_MICROS +
-      (quote.wholesaleMicros * BigInt(config.RELAY_MAX_FEE_BPS)) / 10_000n;
-    const price8 = payWith === 'ETH' ? await ethUsdPrice8() : 0n;
-    const relayQuote = await quoteInvoicePay({
-      user: req.buyer,
-      recipient: invoice.payAddress,
-      destChainId: invoice.payChain,
-      destCurrency: invoice.payToken,
-      outUnits: invoice.payAmount,
-      payWith,
-    });
-    const checked = assertQuoteIsSafe(relayQuote, {
+    // two-step: this payment is the issue invoice only (no Kestrel fee); the face value and the whole Kestrel fee
+    // are the second payment, once the card is issued
+    const owedMicros = twoStep ? invoiceMicros(invoice) : quote.wholesaleMicros;
+    if (twoStep && owedMicros > (quote.legs?.issueMicros ?? 0n) + 1_000_000n)
+      throw new ProviderError('rejected', 'validation', 'INVOICE_ABOVE_QUOTE');
+    const feeMicros = twoStep ? 0n : kestrelFee(req.amountMicros, config.KESTREL_FEE_BPS);
+    const pay = await buildInvoicePayment({
+      orderId,
       buyer: req.buyer,
-      originChainId: 4663,
-      originCurrency: payWith === 'ETH' ? NATIVE : config.USDG_ADDRESS,
-      recipient: invoice.payAddress,
-      destChainId: invoice.payChain,
-      destCurrency: invoice.payToken,
-      outUnits: invoice.payAmount,
-      maxIn: payWith === 'ETH' ? microsToWeiDown(maxInMicros, price8) : maxInMicros,
-      allowedTargets: config.RELAY_ALLOWED_TARGETS,
-    });
-    const feeMicros = kestrelFee(req.amountMicros, config.KESTREL_FEE_BPS);
-    let calls: Call[];
-    let total: bigint;
-    let inMicros: bigint;
-    if (payWith === 'ETH') {
-      inMicros = weiToMicros(checked.amountIn, price8);
-      const relayMicros = relayUsdMicros(relayQuote.details.currencyIn.amountUsd);
-      if (relayMicros === null || !pricesAgree(inMicros, relayMicros))
-        throw new AppError('CONFLICT', 'The ETH price moved. Please get a new quote.');
-      const feeWei = microsToWeiUp(feeMicros, price8);
-      calls = [
-        { to: checked.deposit.to, data: checked.deposit.data, value: checked.amountIn },
-        { to: feeSafe as `0x${string}`, data: '0x', value: feeWei },
-      ];
-      total = checked.amountIn + feeWei;
-    } else {
-      inMicros = checked.amountIn;
-      calls = [
-        {
-          to: config.USDG_ADDRESS as `0x${string}`,
-          data: encodeFunctionData({
-            abi: erc20Abi,
-            functionName: 'approve',
-            args: [checked.depository, checked.amountIn],
-          }),
-          value: 0n,
-        },
-        { to: checked.deposit.to, data: checked.deposit.data, value: 0n },
-        {
-          to: config.USDG_ADDRESS as `0x${string}`,
-          data: encodeFunctionData({
-            abi: erc20Abi,
-            functionName: 'transfer',
-            args: [feeSafe as `0x${string}`, feeMicros],
-          }),
-          value: 0n,
-        },
-      ];
-      total = checked.amountIn + feeMicros;
-    }
-    // the server runs the same check the site runs before the prompt
-    decodeCheckoutBatch(
-      calls,
-      {
-        buyer: req.buyer,
-        usdg: config.USDG_ADDRESS,
-        depositories: config.RELAY_ALLOWED_TARGETS,
-        feeSafe,
-        // r1b-money-06: the deposit must carry the id the guard bound to this order
-        depositId: checked.depositId,
-      },
-      total,
       payWith,
-    );
-    const fee = feeMicros;
-    const lockedUntil = Math.min(
-      now + config.PRICE_LOCK_SEC * 1000,
-      invoice.expiresAt.getTime() - config.MIN_INVOICE_LEFT_SEC * 1000,
-    );
-    const contract =
-      payWith === 'USDG'
-        ? await buildContractPath({
-            orderId,
-            buyer: req.buyer,
-            deposit: checked.deposit.data,
-            depository: checked.depository,
-            amountIn: checked.amountIn,
-            feeMicros,
-            feeSafe,
-            lockedUntil,
-            total,
-          })
-        : undefined;
+      feeSafe,
+      invoice,
+      owedMicros,
+      feeMicros,
+      now,
+    });
     const order: CheckoutOrder = {
       orderId,
       status: 'built',
@@ -279,49 +226,207 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       recipientEmailHash: keccak256(toHex(req.recipientEmail.toLowerCase())),
       invoiceId: invoice.invoiceId,
       invoiceExpiresAt: invoice.expiresAt.getTime(),
-      relayRequestId: checked.requestId,
-      depositId: checked.depositId,
-      payWith,
-      ...(payWith === 'ETH' ? { ethUsdPrice8: price8.toString() } : {}),
-      total: total.toString(),
-      amountIn: checked.amountIn.toString(),
-      providerFeeMicros: quote.feeMicros.toString(),
-      relayFeeMicros: (inMicros > quote.wholesaleMicros ? inMicros - quote.wholesaleMicros : 0n).toString(),
-      kestrelFeeMicros: fee.toString(),
-      totalMicros: (inMicros + fee).toString(),
-      maxTotalMicros: (maxInMicros + fee).toString(),
-      lockedUntil,
-      batchHash: batchHash(calls),
-      calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value.toString() })),
-      ...(contract ? { contract } : {}),
+      ...pay.fields,
+      providerFeeMicros: (twoStep ? owedMicros : quote.feeMicros).toString(),
+      ...(twoStep
+        ? {
+            leg: 'card' as const,
+            topupRequired: true,
+            topupEstimate: {
+              providerMicros: (quote.legs?.topupMicros ?? 0n).toString(),
+              kestrelFeeMicros: kestrelFee(req.amountMicros, config.KESTREL_FEE_BPS).toString(),
+            },
+          }
+        : {}),
       ...(req.ip ? { clientSource: hintSource(req.ip) } : {}),
       createdAt: now,
     };
     // counted before it is stored: a reservation that expired is refused here, never committed past a limit; the
     // buyer wallet is held only until this invoice expires (r2-money-01: it is committed when a payment lands)
     await hold.commit([orderId], [invoice.expiresAt.getTime()]);
-    // recorded before it is returned; NX keeps one payment per order
-    if (!(await getRedis().set(orderKey(orderId), JSON.stringify(order), 'EX', ORDER_TTL_SEC, 'NX')))
-      throw new AppError('CONFLICT', 'This order already has a payment.');
-    // the order row in Postgres is the record the worker settles from; the Redis copy serves the status page
-    await recordBuiltOrder(order);
+    // recorded before it is returned; the order row in Postgres is the record the worker settles from, the Redis
+    // copy serves the status page
+    await storeBuiltOrder(order);
     return order;
   } catch (error) {
     if (!invoiceAsked) await hold.release();
-    if (error instanceof QuoteRefused || error instanceof DecodeRefused)
-      throw new AppError(
-        'UPSTREAM_UNAVAILABLE',
-        'The payment route did not pass our checks. Please try again.',
-      );
-    if (error instanceof ProviderError)
-      throw new AppError(
-        error.outcome === 'rejected' ? 'VALIDATION' : 'UPSTREAM_UNAVAILABLE',
-        error.outcome === 'rejected'
-          ? 'The card provider refused this card.'
-          : 'The card provider is unavailable.',
-      );
-    throw error;
+    throw buildError(error);
   }
+}
+
+/** A build failure as the API answers it (Relay or decode refusals and Provider errors are never shown raw). */
+export function buildError(error: unknown): unknown {
+  if (error instanceof QuoteRefused || error instanceof DecodeRefused)
+    return new AppError(
+      'UPSTREAM_UNAVAILABLE',
+      'The payment route did not pass our checks. Please try again.',
+    );
+  if (error instanceof ProviderError)
+    return new AppError(
+      error.outcome === 'rejected' ? 'VALIDATION' : 'UPSTREAM_UNAVAILABLE',
+      error.outcome === 'rejected'
+        ? 'The card provider refused this card.'
+        : 'The card provider is unavailable.',
+    );
+  return error;
+}
+
+/** Stores a built order: Redis first (NX keeps one payment per order), then the Postgres row the worker settles. */
+export async function storeBuiltOrder(order: CheckoutOrder): Promise<void> {
+  if (!(await getRedis().set(orderKey(order.orderId), JSON.stringify(order), 'EX', ORDER_TTL_SEC, 'NX')))
+    throw new AppError('CONFLICT', 'This order already has a payment.');
+  await recordBuiltOrder(order);
+}
+
+type PaymentFields = Pick<
+  CheckoutOrder,
+  | 'payWith'
+  | 'ethUsdPrice8'
+  | 'total'
+  | 'relayRequestId'
+  | 'depositId'
+  | 'amountIn'
+  | 'relayFeeMicros'
+  | 'kestrelFeeMicros'
+  | 'totalMicros'
+  | 'maxTotalMicros'
+  | 'lockedUntil'
+  | 'batchHash'
+  | 'calls'
+  | 'contract'
+  | 'feeSafe'
+>;
+
+/**
+ * The buyer's payment of one Provider invoice (both payments of a two-step card use it): Relay EXACT_OUTPUT quote to
+ * the invoice, the guard, the batch (USDG: approve + deposit [+ fee transfer]; ETH: deposit [+ fee]; no fee call when
+ * the fee is 0), the server-side decode the site runs, and the KestrelCheckout section. `owedMicros` is what the
+ * invoice costs in USD (Relay may add at most the caps above it).
+ */
+export async function buildInvoicePayment(p: {
+  orderId: string;
+  buyer: `0x${string}`;
+  payWith: 'USDG' | 'ETH';
+  feeSafe: string;
+  invoice: Invoice;
+  owedMicros: bigint;
+  feeMicros: bigint;
+  now: number;
+}): Promise<{ fields: PaymentFields }> {
+  const { invoice, payWith, feeSafe, feeMicros } = p;
+  const leftMs = invoice.expiresAt.getTime() - p.now;
+  if (leftMs < config.MIN_INVOICE_LEFT_SEC * 1000)
+    throw new AppError('CONFLICT', 'The card invoice expires too soon. Please start again.');
+  const maxInMicros = relayCap(p.owedMicros);
+  const price8 = payWith === 'ETH' ? await ethUsdPrice8() : 0n;
+  const relayQuote = await quoteInvoicePay({
+    user: p.buyer,
+    recipient: invoice.payAddress,
+    destChainId: invoice.payChain,
+    destCurrency: invoice.payToken,
+    outUnits: invoice.payAmount,
+    payWith,
+  });
+  const checked = assertQuoteIsSafe(relayQuote, {
+    buyer: p.buyer,
+    originChainId: 4663,
+    originCurrency: payWith === 'ETH' ? NATIVE : config.USDG_ADDRESS,
+    recipient: invoice.payAddress,
+    destChainId: invoice.payChain,
+    destCurrency: invoice.payToken,
+    outUnits: invoice.payAmount,
+    maxIn: payWith === 'ETH' ? microsToWeiDown(maxInMicros, price8) : maxInMicros,
+    allowedTargets: config.RELAY_ALLOWED_TARGETS,
+  });
+  let calls: Call[];
+  let total: bigint;
+  let inMicros: bigint;
+  if (payWith === 'ETH') {
+    inMicros = weiToMicros(checked.amountIn, price8);
+    const relayMicros = relayUsdMicros(relayQuote.details.currencyIn.amountUsd);
+    if (relayMicros === null || !pricesAgree(inMicros, relayMicros))
+      throw new AppError('CONFLICT', 'The ETH price moved. Please get a new quote.');
+    const feeWei = feeMicros > 0n ? microsToWeiUp(feeMicros, price8) : 0n;
+    calls = [{ to: checked.deposit.to, data: checked.deposit.data, value: checked.amountIn }];
+    if (feeWei > 0n) calls.push({ to: feeSafe as `0x${string}`, data: '0x', value: feeWei });
+    total = checked.amountIn + feeWei;
+  } else {
+    inMicros = checked.amountIn;
+    calls = [
+      {
+        to: config.USDG_ADDRESS as `0x${string}`,
+        data: encodeFunctionData({
+          abi: erc20Abi,
+          functionName: 'approve',
+          args: [checked.depository, checked.amountIn],
+        }),
+        value: 0n,
+      },
+      { to: checked.deposit.to, data: checked.deposit.data, value: 0n },
+    ];
+    if (feeMicros > 0n)
+      calls.push({
+        to: config.USDG_ADDRESS as `0x${string}`,
+        data: encodeFunctionData({
+          abi: erc20Abi,
+          functionName: 'transfer',
+          args: [feeSafe as `0x${string}`, feeMicros],
+        }),
+        value: 0n,
+      });
+    total = checked.amountIn + feeMicros;
+  }
+  // the server runs the same check the site runs before the prompt
+  decodeCheckoutBatch(
+    calls,
+    {
+      buyer: p.buyer,
+      usdg: config.USDG_ADDRESS,
+      depositories: config.RELAY_ALLOWED_TARGETS,
+      feeSafe,
+      // r1b-money-06: the deposit must carry the id the guard bound to this order
+      depositId: checked.depositId,
+    },
+    total,
+    payWith,
+  );
+  const lockedUntil = Math.min(
+    p.now + config.PRICE_LOCK_SEC * 1000,
+    invoice.expiresAt.getTime() - config.MIN_INVOICE_LEFT_SEC * 1000,
+  );
+  const contract =
+    payWith === 'USDG'
+      ? await buildContractPath({
+          orderId: p.orderId,
+          buyer: p.buyer,
+          deposit: checked.deposit.data,
+          depository: checked.depository,
+          amountIn: checked.amountIn,
+          feeMicros,
+          feeSafe,
+          lockedUntil,
+          total,
+        })
+      : undefined;
+  return {
+    fields: {
+      relayRequestId: checked.requestId,
+      depositId: checked.depositId,
+      payWith,
+      ...(payWith === 'ETH' ? { ethUsdPrice8: price8.toString() } : {}),
+      total: total.toString(),
+      amountIn: checked.amountIn.toString(),
+      relayFeeMicros: (inMicros > p.owedMicros ? inMicros - p.owedMicros : 0n).toString(),
+      kestrelFeeMicros: feeMicros.toString(),
+      totalMicros: (inMicros + feeMicros).toString(),
+      maxTotalMicros: (maxInMicros + feeMicros).toString(),
+      lockedUntil,
+      batchHash: batchHash(calls),
+      calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value.toString() })),
+      ...(contract ? { contract } : {}),
+      feeSafe: feeSafe.toLowerCase(),
+    },
+  };
 }
 
 /**

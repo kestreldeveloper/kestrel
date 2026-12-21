@@ -1,8 +1,8 @@
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { decodeFunctionData, type Hex } from 'viem';
 import { config } from '../../config';
 import { type DbOrTx, getDb } from '../../db/client';
-import { batches, builtOps, type OrderStatus } from '../../db/schema';
+import { batches, builtOps, type OrderStatus, orders } from '../../db/schema';
 import { sendAlert } from '../../lib/alerts';
 import { logger } from '../../lib/logger';
 import { getRedis } from '../../lib/redis';
@@ -11,7 +11,7 @@ import { publicClient } from '../../lib/viem';
 import { hashOrder, orderIdBytes32 } from '../checkout/contract';
 import { depositoryAbi } from '../checkout/guard';
 import { countPaidCard, type PaymentCount, paymentCounted } from '../fraud/velocity';
-import { type CardProvider, getProvider, ProviderError } from '../provider';
+import { type CardProvider, getProvider, orderInvoiceState, ProviderError } from '../provider';
 import { type RelayRequestState, relayRequestStatus } from '../relay/client';
 import { type LogReader, poolLogReader, recentLogs } from '../relay/logs';
 import {
@@ -114,7 +114,8 @@ export type ReviewReason =
   | 'invoice_unpaid_after_bridge'
   | 'provider_rejected_issue'
   | 'provider_issue_failed'
-  | 'wallet_limit_at_payment';
+  | 'wallet_limit_at_payment'
+  | 'topup_not_credited';
 
 async function toReview(order: OrderRow, reason: ReviewReason, detail: Record<string, unknown> = {}) {
   const row = await transition(order.id, order.status, 'review', { actor: 'worker', reason, detail });
@@ -367,7 +368,8 @@ async function land(
         await postLanded(tx, order, op);
       },
     });
-    const counted = await countPayment(landed);
+    // a top-up payment is the same card's face value: the card was counted when its first payment landed
+    const counted = order.leg === 'topup' ? 'counted' : await countPayment(landed);
     if (orderDeps.now() >= order.invoiceExpiresAt.getTime()) return toReview(landed, 'landed_after_expiry');
     // r2-money-01: the wallet window caps what a wallet PAYS; a payment past it is on chain, so it lands, and a
     // person decides (it can only come from the wallet's own owner: a stranger cannot pay from it)
@@ -425,7 +427,7 @@ async function noPayment(order: OrderRow, found: Found, final: FinalSearch | nul
   let state: Awaited<ReturnType<CardProvider['invoiceState']>> | null = null;
   let noPermit = false;
   try {
-    state = await runInLane('expiry', () => orderDeps.provider().invoiceState(order.providerInvoiceId));
+    state = await runInLane('expiry', () => orderInvoiceState(orderDeps.provider(), order));
   } catch (e) {
     noPermit = e instanceof ProviderError && e.outcome === 'not_sent';
     state = null;
@@ -555,6 +557,17 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
 
 /** landed: Relay request status. */
 async function stepLanded(order: OrderRow): Promise<OrderRow | null> {
+  if (order.leg !== 'topup') {
+    const held = await countedOrHeld(order);
+    if (held !== false) return held;
+  }
+  return stepLandedRoute(order);
+}
+
+/**
+ * r2-money-01 on a landed card payment: null = not known yet (retry), an order row = held for review, false = go on.
+ */
+async function countedOrHeld(order: OrderRow): Promise<OrderRow | null | false> {
   // r2-money-01: a landing whose paid card was not counted (Redis did not answer, or an owner attach) is counted
   // first; past the wallet limit the order is held for review. r3-money-06: an answer that was given but lost (the
   // reply timed out) is read back from the marker, so `over` still goes to review.
@@ -570,6 +583,11 @@ async function stepLanded(order: OrderRow): Promise<OrderRow | null> {
     if (c === 'over_limit') return toReview(order, 'wallet_limit_at_payment', { buyer: order.payerAddress });
   } else if (marker === 'over')
     return toReview(order, 'wallet_limit_at_payment', { buyer: order.payerAddress });
+  return false;
+}
+
+/** landed, counted: the Relay route. */
+async function stepLandedRoute(order: OrderRow): Promise<OrderRow | null> {
   const state = await orderDeps.relayStatus(order.relayRequestId);
   if (state === 'success')
     return transition(order.id, 'landed', 'bridged', {
@@ -609,6 +627,7 @@ async function stepLanded(order: OrderRow): Promise<OrderRow | null> {
 
 /** bridged: Provider invoice state. */
 async function stepBridged(order: OrderRow): Promise<OrderRow | null> {
+  if (order.leg === 'topup') return stepBridgedTopup(order);
   let state: Awaited<ReturnType<CardProvider['invoiceState']>>;
   try {
     state = await orderDeps.provider().invoiceState(order.providerInvoiceId);
@@ -622,13 +641,94 @@ async function stepBridged(order: OrderRow): Promise<OrderRow | null> {
   return null;
 }
 
+/**
+ * bridged, a top-up payment: the Provider's top-up invoice. Only `credited` (the face value is on the card) moves it
+ * on; `paid` means the Provider has the money and is crediting it, so it waits, and a person looks past the stuck time.
+ */
+async function stepBridgedTopup(order: OrderRow): Promise<OrderRow | null> {
+  const provider = orderDeps.provider();
+  if (!provider.topupState) return null;
+  let state: Awaited<ReturnType<NonNullable<CardProvider['topupState']>>>;
+  try {
+    state = await provider.topupState(order.providerInvoiceId);
+  } catch {
+    return null;
+  }
+  if (state === 'credited') return transition(order.id, 'bridged', 'paid', { actor: 'worker' });
+  if (state === 'failed') return toReview(order, 'invoice_failed_after_bridge');
+  if (state === 'expired') return toReview(order, 'invoice_expired_after_bridge');
+  if (ageSec(order.bridgedAt) > orderSettings.stuckSec)
+    return toReview(order, state === 'paid' ? 'topup_not_credited' : 'invoice_unpaid_after_bridge', {
+      topupState: state,
+    });
+  return null;
+}
+
+/**
+ * paid, a top-up payment: the face value is on the card, so the payment is done (no issue call) and its card order
+ * moves issued -> fulfilled.
+ */
+async function stepPaidTopup(order: OrderRow): Promise<OrderRow | null> {
+  const done = await transition(order.id, 'paid', 'fulfilled', {
+    actor: 'worker',
+    detail: { parentOrderId: order.parentOrderId },
+  });
+  if (order.parentOrderId) await settleCardOrder(order.parentOrderId);
+  return done;
+}
+
+/** Moves a card order on from `issued` once one of its top-ups is fulfilled (also its sweep step). */
+async function settleCardOrder(parentOrderId: string): Promise<void> {
+  const parent = await getOrder(parentOrderId);
+  if (parent?.status !== 'issued') return;
+  try {
+    await stepIssued(parent);
+  } catch (e) {
+    // a racing worker moved it first; the sweep repeats it
+    if (!(e instanceof StaleOrder)) throw e;
+  }
+}
+
+const OPEN_TOPUP: OrderStatus[] = ['built', 'landed', 'bridged', 'paid', 'review'];
+
+/**
+ * issued (a two-step card waiting for its face value): fulfilled once a top-up payment of it is fulfilled; with none
+ * open, `unfunded` once the top-up window has passed or every top-up attempt is used. The card stays issued at 0
+ * and its issue fee is spent (the Provider keeps it once the card exists).
+ */
+async function stepIssued(order: OrderRow): Promise<OrderRow | null> {
+  const legs = await getDb()
+    .select({ id: orders.id, status: orders.status })
+    .from(orders)
+    .where(and(eq(orders.parentOrderId, order.id), eq(orders.leg, 'topup')));
+  const credited = legs.find((l) => l.status === 'fulfilled');
+  if (credited)
+    return transition(order.id, 'issued', 'fulfilled', {
+      actor: 'worker',
+      proof: { topupCredited: true },
+      detail: { topupOrderId: credited.id },
+    });
+  if (legs.some((l) => OPEN_TOPUP.includes(l.status))) return null;
+  const windowEnd = (order.issuedAt?.getTime() ?? orderDeps.now()) + config.TOPUP_LEG_WINDOW_SEC * 1000;
+  const windowPassed = orderDeps.now() > windowEnd;
+  const attemptsUsed = order.topupAttempts >= config.TOPUP_LEG_MAX_ATTEMPTS;
+  if (!windowPassed && !attemptsUsed) return null;
+  return transition(order.id, 'issued', 'unfunded', {
+    actor: 'worker',
+    reason: windowPassed ? 'topup_window_passed' : 'topup_attempts_used',
+    detail: { topups: legs.length },
+  });
+}
+
 /** paid: one issue call with idem key = order id, at most one retry with the same key, never more. */
 async function stepPaid(order: OrderRow): Promise<OrderRow | null> {
+  if (order.leg === 'topup') return stepPaidTopup(order);
   const attempt = await claimIssueAttempt(order.id, orderSettings.maxIssueAttempts);
   if (attempt === null) return toReview(order, 'provider_issue_failed', { attempts: order.issueAttempts });
   try {
     const { cardId } = await orderDeps.provider().issue(order.providerInvoiceId, order.id);
-    return transition(order.id, 'paid', 'fulfilled', {
+    // two-step card: issued at 0; its face value is the buyer's second payment (checkout/card-topup.ts)
+    return transition(order.id, 'paid', order.topupRequired ? 'issued' : 'fulfilled', {
       actor: 'worker',
       detail: { attempt },
       also: (tx) =>
@@ -659,6 +759,7 @@ const STEPS: Partial<Record<OrderStatus, (o: OrderRow) => Promise<OrderRow | nul
   landed: stepLanded,
   bridged: stepBridged,
   paid: stepPaid,
+  issued: stepIssued,
 };
 
 /**

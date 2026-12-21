@@ -49,6 +49,42 @@ The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public 
   the chain (SECURITY.md, Receipt anchoring).
 - `GET /v1/ledger` (API key with `ledger:read`); `GET /v1/openapi.json`.
 
+## Order flow (two-step card)
+With a Provider whose face value is a separate top-up (izipay; `faceValue: 'topup'` in the adapter), one card is two
+orders that share the normal order machine (`app/src/modules/orders/states.ts`):
+
+| Order | States | Pays | Kestrel fee |
+| --- | --- | --- | --- |
+| Card order (`leg: card`) | built, landed, bridged, paid, **issued**, then **fulfilled** or **unfunded** | izipay's issue invoice (10 USD) plus the Relay fee | none |
+| Top-up (`leg: topup`, `parentOrderId` = the card order) | built, landed, bridged, paid, fulfilled (or expired, refunded, review) | izipay's top-up invoice for the face value (3% plus 0.10 USD) plus the Relay fee | 1.5% of the face value, less any fee already paid on this card |
+
+1. The buyer quotes and pays the card order as today. Its quote shows the expected second payment
+   (`topupEstimate`). When izipay issues the card, the worker stores it and moves the order `paid -> issued`: the
+   card exists with a zero balance.
+2. `GET /v1/checkout/:id` returns `progress.topup` (`due`, `deadline`, `attemptsLeft`, the latest top-up). While
+   `due`, the card order's payer calls `POST /v1/checkout/:id/topup` (`buyer`, `payWith`, `atomic`). The API asks
+   izipay for a top-up invoice for the card, bound to the card order and to the new order id (izipay's idempotency
+   key), and returns a normal order with the calls to sign. Another wallet gets `404`, as for an unknown order. One
+   top-up can be open per card (a database index enforces it); asking again returns the open one while it can still
+   be signed.
+3. The worker treats the top-up like any payment: it must land with its own Relay deposit from the payer, bridge, and
+   then wait for izipay to report the top-up `completed` (the card is credited) before `paid -> fulfilled`. The card
+   order then moves `issued -> fulfilled`; that move needs a credited top-up in code (`TOPUP_CREDITED_ONLY`).
+4. Expiry and refunds follow the first payment: an unpaid top-up expires with its price lock or invoice; a top-up whose
+   Relay order fails or refunds is refunded in USDG on Robinhood Chain to the paying wallet, and its Kestrel fee is
+   credited to the next attempt; a top-up izipay has been paid for but has not credited 30 minutes after bridging goes
+   to review (`topup_not_credited`) for the team. The card order waits in `issued` while a top-up is open.
+5. **Unfunded.** If no top-up is fulfilled within `TOPUP_LEG_WINDOW_SEC` of issue (default 7 days) or after
+   `TOPUP_LEG_MAX_ATTEMPTS` built top-ups (default 5), and none is open, the card order ends `unfunded`. The buyer
+   sees: the card was issued with a zero balance, its balance was never paid, and the issue fee is not refundable once
+   the card is issued. The card stays at zero; nothing else is charged.
+
+The site's order page offers the second signature when the order is `issued`, decodes the top-up before the wallet
+sees it (`web/src/lib/cardTopup.ts`: a top-up of this card, for this card amount, fee within 1.5% in total), and the
+SDKs do the same with `cardTopup` plus `verifyCardTopup` / `card_topup` plus `verify_card_topup`
+(`sdk-python/tests/card_topup_vectors.json` is shared by both). A one-invoice Provider (the mock) keeps the single
+payment with the fee.
+
 ## Card Provider (izipay)
 The live Provider is izipay (D7), in `app/src/modules/provider/izipay.ts`; `PROVIDER_MODE=mock` and
 `PROVIDER_LIVE_WRITES=false` stay the defaults, and invoice, issue, cancel and top-up refuse before any call while
@@ -62,10 +98,9 @@ writes are off.
   no expiry or above the issue fee plus the network fee is never shown as payable.
 - **Fees.** Quote = izipay issue fee (10 USD) + the smallest whole-cent top-up that lands the face value at 3% plus
   0.10 USD network fee (half-up cents, as izipay answers); minimum top-up 5 USD.
-- **Open gap: the face value.** izipay's issue invoice pays the issue fee only; the face value is a second top-up
-  invoice izipay opens only after the card is issued (`409 CARD_NOT_READY` before). `izipayTopup` builds it but the
-  order path does not call it yet, so the deposit of a one-signature order pays only the issue fee (the SDK fee check
-  refuses such an order). Keep `PROVIDER_LIVE_WRITES=false` until checkout adds the top-up step.
+- **Two payments per card.** izipay's issue invoice pays the issue fee only, and the face value is a second top-up
+  invoice izipay opens only after the card is issued (`409 CARD_NOT_READY` before). So a card order is paid in two
+  signatures, both from the same wallet; Kestrel never holds the money between them (D4). See Order flow below.
 - **Cardholder emails.** izipay requires a cardholder email and sends card codes there: `IZIPAY_CARDHOLDER_EMAILS` is
   Kestrel's own team inbox pool (slot = position, append only, `-` retires an address). Each order is pinned to one
   slot; new cards stop at `IZIPAY_CARDS_PER_EMAIL` and at izipay's account limit `IZIPAY_DAILY_CARD_LIMIT` (10 a day,

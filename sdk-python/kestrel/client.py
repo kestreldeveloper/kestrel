@@ -92,6 +92,15 @@ class _OrderBase(TypedDict):
 
 class Order(_OrderBase, total=False):
     ethUsdPrice8: str
+    #: Two-step card Provider: "card" is the order you quoted; with ``topupRequired`` it pays the issue invoice only
+    #: (no Kestrel fee) and the face value is a second payment (``card_topup``) once the card is issued. "topup" is
+    #: that second payment, ``parentOrderId`` = the card order.
+    leg: str
+    parentOrderId: str
+    topupRequired: bool
+    topupEstimate: dict
+    #: GET only: where the order is now (for a two-step card: whether its top-up is due and until when).
+    progress: dict
 
 
 class Topup(TypedDict):
@@ -231,6 +240,17 @@ class Kestrel:
     def order(self, order_id: str) -> Order:
         return self._req("GET", f"/v1/checkout/{urllib.parse.quote(order_id, safe='')}")
 
+    def card_topup(
+        self, order_id: str, *, buyer: str, pay_with: PayWith | None = None, idempotency_key: str | None = None
+    ) -> Order:
+        """The second payment of a two-step card (``order(...)["progress"]["topup"]["due"]``): the face value onto the
+        issued card. Only the card order's payer. Check it with verify_card_topup before signing."""
+        body: dict[str, Any] = {"buyer": buyer}
+        if pay_with is not None:
+            body["payWith"] = pay_with
+        path = f"/v1/checkout/{urllib.parse.quote(order_id, safe='')}/topup"
+        return self._req("POST", path, body, idempotency_key)
+
     def topup(
         self, *, buyer: str, origin_chain_id: int, amount_usd: str, idempotency_key: str | None = None
     ) -> Topup:
@@ -330,6 +350,54 @@ def verify_order(
         calls_from_wire(order.get("calls")), allowed, amount_from_wire(pay.get("amount"), "the total shown"), asset
     )
     return _check_fee(d, order, asset, max_fee_bps, card_micros, want_asset)
+
+
+def _pinned(x: Any, what: str) -> int:
+    """SDK-06, as the TS pinnedAmount: an int in [0, 2^256) or a canonical decimal string."""
+    if type(x) is int:
+        if x < 0 or x >= 2**256:
+            raise DecodeRefused(f"{what} does not parse")
+        return x
+    return amount_from_wire(x, what)
+
+
+def verify_card_topup(
+    order: Order,
+    buyer: str,
+    fee_safe: str,
+    *,
+    parent_order_id: str,
+    card_micros: int | str,
+    card_payment_fee_micros: int | str = 0,
+    expect_deposit_id: str | None = None,
+    max_fee_bps: int | None = None,
+    asset: Literal["USDG", "ETH"] | None = None,
+) -> DecodedBatch:
+    """The check for a two-step card's second payment (from ``card_topup``), as the TS verifyCardTopup: everything
+    verify_order checks, plus that it is a top-up of ``parent_order_id`` for the card amount you asked for, and that its
+    fee and the first payment's fee (``card_payment_fee_micros``) together are at most ``max_fee_bps`` (default
+    KESTREL_FEE_BPS) of the card (USDG; an ETH fee is bounded by its deposit). Raises DecodeRefused otherwise."""
+    if not isinstance(order, dict) or order.get("leg") != "topup":
+        raise DecodeRefused("not a top-up payment")
+    parent = order.get("parentOrderId")
+    if not isinstance(parent, str) or parent != parent_order_id:
+        raise DecodeRefused("top-up of another card")
+    d = verify_order(
+        order,
+        buyer,
+        fee_safe,
+        expect_deposit_id,
+        max_fee_bps=max_fee_bps,
+        card_micros=card_micros,
+        asset=asset,
+    )
+    paid = _pinned(card_payment_fee_micros, "the fee already paid")
+    card = _pinned(card_micros, "the card amount")
+    fee = sum(l.amount for l in d.lines if l.kind == "fee")
+    bps = KESTREL_FEE_BPS if max_fee_bps is None else max_fee_bps
+    if order["pay"]["asset"] == "USDG" and fee + paid > (card * bps + 9_999) // 10_000:
+        raise DecodeRefused("fee above the Kestrel fee rate")
+    return d
 
 
 def verify_topup(t: Topup, buyer: str, wallet_chain_id: int, expect_deposit_id: str | None = None) -> DecodedTopup:

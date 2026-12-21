@@ -134,6 +134,10 @@ add('approve data one byte short', withCall(0, { ...approve(DEP, A), data: appro
 add('uppercase selector', withCall(2, { ...transfer(SAFE, F), data: `0x${transfer(SAFE, F).data.slice(2).toUpperCase()}` as Hex }));
 add('uppercase addresses in to', good().map((c) => ({ ...c, to: `0x${c.to.slice(2).toUpperCase()}` as Hex })));
 add('eth good', goodEth(), { unit: 'ETH', shown: 10n ** 16n + 10n ** 14n });
+// a payment with no Kestrel fee: a two-step card's issue payment, or a top-up whose fee was already paid
+add('usdg no fee (two-step card payment)', [approve(DEP, A), depErc20(BUYER, USDG, A)], { shown: A });
+add('usdg no fee, shown total one short', [approve(DEP, A), depErc20(BUYER, USDG, A)], { shown: A - 1n });
+add('eth no fee', [depNative(BUYER, 10n ** 16n)], { unit: 'ETH', shown: 10n ** 16n });
 add('eth shown total one short', goodEth(), { unit: 'ETH', shown: 10n ** 16n + 10n ** 14n - 1n });
 add('eth fee Safe with data', withCall(1, { to: SAFE, data: '0x00', value: 1n }, goodEth()), { unit: 'ETH' });
 add('eth fee Safe without value', withCall(1, { to: SAFE, data: '0x', value: 0n }, goodEth()), { unit: 'ETH' });

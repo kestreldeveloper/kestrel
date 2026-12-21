@@ -44,6 +44,12 @@ export type Quote = {
   wholesaleMicros: bigint;
   feeMicros: bigint;
   etaSeconds: number;
+  /**
+   * Two-step Providers only (faceValue 'topup'): what each payment charges, USD micros. `issueMicros` is the issue
+   * invoice (the first payment), `topupMicros` the top-up invoice that puts the face value on the card (the second).
+   * issueMicros + topupMicros = wholesaleMicros.
+   */
+  legs?: { issueMicros: bigint; topupMicros: bigint };
 };
 
 export type InvoiceRequest = {
@@ -70,10 +76,33 @@ export type Invoice = {
 
 export type InvoiceState = 'open' | 'paid' | 'expired' | 'failed';
 
+/**
+ * A top-up invoice (two-step Providers): `paid` = the Provider has the payment, `credited` = the face value is on the
+ * card. Only `credited` ends a top-up.
+ */
+export type TopupInvoiceState = 'open' | 'paid' | 'credited' | 'expired' | 'failed';
+
+/** The invoice that puts a card's face value on an issued card (two-step Providers only). */
+export type TopupInvoice = Invoice & {
+  /** What the Provider charges for the top-up, USD micros: the face value plus its top-up and network fees. */
+  chargeMicros: bigint;
+  /** What lands on the card, USD micros: at least the face value. */
+  onCardMicros: bigint;
+};
+
 export type CardStatus = 'pending' | 'delivered' | 'activated' | 'cancelled' | 'failed';
 
 export interface CardProvider {
   readonly kind: 'mock' | 'live';
+  /**
+   * 'invoice' (default): the one invoice pays the card's face value and every fee. 'topup': the issue invoice pays
+   * the Provider's issue fee only, the card is issued at 0 and its face value is a second, top-up invoice the buyer
+   * pays once the card is issued (izipay). A 'topup' Provider implements topupInvoice and topupState.
+   */
+  readonly faceValue?: 'invoice' | 'topup';
+  /** Opens the top-up invoice that puts `faceMicros` on the issued card. Idempotent on idemKey. */
+  topupInvoice?(cardId: string, faceMicros: bigint, idemKey: string): Promise<TopupInvoice>;
+  topupState?(topupId: string): Promise<TopupInvoiceState>;
   catalog(): Promise<Product[]>;
   quote(productId: string, amountMicros: bigint): Promise<Quote>;
   createInvoice(req: InvoiceRequest): Promise<Invoice>;

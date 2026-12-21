@@ -37,8 +37,8 @@ export const SCHEDULERS = {
   topups: ['topups-poll'],
 } as const;
 
-/** Statuses the sweep keeps moving (review is left for the owner). */
-export const ACTIVE = ['built', 'landed', 'bridged', 'paid'] as const;
+/** Statuses the sweep keeps moving (review is left for the owner; issued waits for its top-up or its window). */
+export const ACTIVE = ['built', 'landed', 'bridged', 'paid', 'issued'] as const;
 
 /** Injectable for the isolation property test. */
 export const moneyDeps = {

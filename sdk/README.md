@@ -5,7 +5,7 @@ with `verifyOrder` / `verifyTopup` before you ask for a signature. The check is 
 Python SDK (`sdk-python/`) runs a port of it that answers every shared test vector the same way.
 
 ```ts
-import { Kestrel, verifyOrder, verifyTopup } from 'kestrel-cards-sdk';
+import { Kestrel, verifyCardTopup, verifyOrder, verifyTopup } from 'kestrel-cards-sdk';
 
 const k = new Kestrel({ baseUrl: 'https://api.example' });
 const order = await k.quote({ buyer, productId: 'visa-us-virtual', amountUsd: '50', recipientEmail: 'pay@acme.co' });
@@ -18,6 +18,11 @@ verifyOrder(await k.order(order.orderId), buyer, feeSafe, { depositId: order.dep
 // a top-up from another chain: pass the chain the wallet is on now, not the one in the response
 const t = await k.topup({ buyer, originChainId: 42161, amountUsd: '50' });
 verifyTopup(t, buyer, walletChainId);
+
+// a two-step card (order.topupRequired): the first payment issues the card with no Kestrel fee; once
+// (await k.order(id)).progress?.topup?.due, build and check the second payment (the card balance) the same way
+const leg = await k.cardTopup(order.orderId, { buyer });
+verifyCardTopup(leg, buyer, feeSafe, { parentOrderId: order.orderId, cardMicros: 50_000_000n, asset: 'USDG' });
 ```
 
 What the check refuses:

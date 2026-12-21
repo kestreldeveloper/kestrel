@@ -210,6 +210,11 @@ and the app tests replay it through both ports).
   ETH fee is checked against the deposit with 1% slack for the ETH price. Values the integrator does not pin (the card
   amount when not given) still come from the API.
 
+- **A card's second payment** (two-step Provider). `verifyCardTopup` / `verify_card_topup` and the site's
+  `decodeCardTopup` refuse a top-up that is not marked as one, names another card order, or shows another card amount,
+  and hold the top-up's fee plus the fee the card payment already carried to 1.5% of the card. The card payment itself
+  carries no fee and passes the normal check (`sdk-python/tests/vectors.json` has the fee-less cases).
+
 ### What the check still takes on the API's word
 
 - **Which Relay order the deposit id names.** The client checks that the deposit pays the id in the order it fetched;
@@ -349,6 +354,28 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   request id to equal the steps' request id, and binds the deposit id (the quote's order id) into the server-side
   decode, which refuses a deposit carrying any other id, approvals above the deposits into the same depository, and a
   permit whose EIP-712 domain is not USDG's ("Global Dollar", version "1").
+
+## Card top-up payment (API)
+
+A two-step card (README, Order flow) is a card order plus a top-up order (`app/src/modules/checkout/card-topup.ts`).
+
+- **Who can build it.** Only the card order's payer: any other wallet gets the same `404` as an unknown order. The
+  order id is the capability (as for `GET /v1/checkout/:id`), and the route is rate limited per IP like a quote.
+- **Bound to one card.** The top-up asks izipay for a top-up of the card stored for that order, with the top-up's own
+  order id as idempotency key, and refuses an invoice that would land less than the card amount, is already paid, or
+  is funded from the izipay balance (`FUNDED_FROM_BALANCE`). One open top-up per card (unique index
+  `orders_one_open_topup_leg_uq`); building again returns the open one.
+- **Paid by the buyer.** The top-up lands only on the payer's own funded Relay deposit (MON-01), the same matcher as
+  every payment, and a fee-less card payment still needs that deposit. The top-up reserves no limits of its own:
+  the card order reserved them for the whole card amount, and only the card order's payment is counted as paid.
+- **Credited, not just paid.** The card order becomes `fulfilled` only from a top-up izipay reports as credited
+  (`completed`); paid but not credited goes to review. Reconcile flags a card on a top-up order and a fulfilled,
+  issued or unfunded card order without exactly one card.
+- **Griefing.** Each build costs an attempt (`TOPUP_LEG_MAX_ATTEMPTS`), so a leaked order id lets someone burn the
+  buyer's attempts only by building top-ups from the buyer's own wallet, which only the buyer can sign. An open top-up
+  is offered again rather than counted twice, and each izipay invoice lasts about 30 minutes.
+- **Accepted.** The issue fee is spent once the card is issued: a buyer who never pays the top-up keeps a zero-balance
+  card (`unfunded`) and is told the fee is not refundable.
 
 ## Velocity and rate limits (API)
 

@@ -28,6 +28,10 @@ export const ORDER_STATUSES = [
   'refunded',
   'expired',
   'review',
+  // Two-step card Provider (izipay): the card is issued at 0 and waits for its face-value top-up (a second payment,
+  // its own order row with leg = 'topup'); `unfunded` is the stated end when the top-up was never paid in time.
+  'issued',
+  'unfunded',
 ] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
@@ -91,6 +95,21 @@ export const orders = pgTable(
     reviewReason: text('review_reason'),
     /** Shown to the buyer and support while in review. */
     supportId: text('support_id'),
+    /**
+     * Two-step card Provider: 'card' is the order the buyer quoted (its payment is the Provider's issue invoice when
+     * `topupRequired`); 'topup' is the second payment that puts the card's face value on it (parent = the card order).
+     */
+    leg: text('leg', { enum: ['card', 'topup'] })
+      .notNull()
+      .default('card'),
+    /** leg 'topup': the card order this payment tops up. */
+    parentOrderId: text('parent_order_id'),
+    /** leg 'card': the Provider issues the card at 0 and the face value is a second, top-up payment. */
+    topupRequired: boolean('topup_required').notNull().default(false),
+    /** leg 'card': top-up payments built for this card (capped by TOPUP_LEG_MAX_ATTEMPTS). */
+    topupAttempts: integer('topup_attempts').notNull().default(0),
+    /** leg 'card', topupRequired: when the Provider issued the card (the top-up window runs from here). */
+    issuedAt: ts('issued_at'),
     landedAt: ts('landed_at'),
     bridgedAt: ts('bridged_at'),
     paidAt: ts('paid_at'),
@@ -106,6 +125,15 @@ export const orders = pgTable(
     index('orders_batch_idx').on(t.batchId),
     /** Receipt anchoring seals landed orders by landing time. */
     index('orders_landed_at_idx').on(t.landedAt),
+    index('orders_parent_idx').on(t.parentOrderId),
+    /** One open top-up payment per card order: an open, landed or reviewed top-up blocks a new one. */
+    uniqueIndex('orders_one_open_topup_leg_uq')
+      .on(t.parentOrderId)
+      .where(sql`leg = 'topup' and status in ('built', 'landed', 'bridged', 'paid', 'review')`),
+    check(
+      'orders_leg_ck',
+      sql`${t.leg} in ('card', 'topup') and (${t.leg} = 'card') = (${t.parentOrderId} is null)`,
+    ),
   ],
 );
 

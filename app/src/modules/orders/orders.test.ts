@@ -53,7 +53,13 @@ import {
   submitTx,
   transition,
 } from './repository';
-import { assertTransition, IllegalTransition, RELAY_REFUND_ONLY, TRANSITIONS } from './states';
+import {
+  assertTransition,
+  IllegalTransition,
+  RELAY_REFUND_ONLY,
+  TOPUP_CREDITED_ONLY,
+  TRANSITIONS,
+} from './states';
 import { ABANDON_AFTER_MS, getTopupStatus, pollTopup, pollTopups } from './topups';
 import { closeOrdersQueue, enqueueAdvance, MONEY_QUEUE, ORDERS_PREFIX, startOrderWorker } from './worker';
 
@@ -393,13 +399,15 @@ describe('state machine', () => {
         const proof = {
           relayRefund: RELAY_REFUND_ONLY.has(`${from}>${to}`),
           attachedPayment: `${from}>${to}` === 'review>landed',
+          topupCredited: TOPUP_CREDITED_ONLY.has(`${from}>${to}`),
         };
         if (legal) expect(() => assertTransition(from, to, actor, proof)).not.toThrow();
         else expect(() => assertTransition(from, to, actor, proof)).toThrow(IllegalTransition);
       }
   });
   test('terminal states have no exits', () => {
-    for (const s of ['fulfilled', 'refunded', 'expired'] as const) expect(TRANSITIONS[s]).toEqual([]);
+    for (const s of ['fulfilled', 'refunded', 'expired', 'unfunded'] as const)
+      expect(TRANSITIONS[s]).toEqual([]);
   });
   test('only the owner leaves review (the worker only to refunded, with a matched Relay refund)', () => {
     for (const to of ['refunded', 'paid', 'fulfilled'] as const) {

@@ -21,6 +21,8 @@ import {
   type InvoiceState,
   type Product,
   ProviderError,
+  type TopupInvoice,
+  type TopupInvoiceState,
 } from './types';
 
 // D7: the live Provider is izipay, ported from the earlier card project's cards/adapter.ts and cards/provider.ts (same
@@ -38,8 +40,8 @@ import {
 //   status        -> GET /cards/{id} (issued -> delivered with last 4).
 //   resend, cancel-> izipay has no such calls; both refuse (cancel after issue: ALREADY_DELIVERED).
 // The issue invoice pays izipay's issue fee only. The card's face value is a SECOND izipay invoice (a top-up), which
-// izipay accepts only once the card is issued (409 CARD_NOT_READY before): izipayTopup() below builds it, but the
-// order path does not call it yet (see README, Provider).
+// izipay accepts only once the card is issued (409 CARD_NOT_READY before): faceValue 'topup'. The order path pays it
+// as a second payment the buyer signs (checkout/card-topup.ts): topupInvoice opens it, topupState follows it.
 
 /** izipay card types Kestrel can sell (sandbox 2026-12-09); mastercard_applepay is closed, kept as an option. */
 const CARD_TYPES: Record<string, { network: 'visa' | 'mastercard'; applePay: boolean }> = {
@@ -135,6 +137,7 @@ function costOf(amountMicros: bigint) {
 
 export const izipayProvider: CardProvider = {
   kind: 'live',
+  faceValue: 'topup',
   async catalog() {
     return izipaySettings.cardTypes().flatMap((t) => (CARD_TYPES[t] ? [product(t)] : []));
   },
@@ -151,6 +154,7 @@ export const izipayProvider: CardProvider = {
       feeMicros: wholesaleMicros - amountMicros,
       // izipay issues 30 to 90 s after the invoice is paid
       etaSeconds: 90,
+      legs: { issueMicros: c.issue, topupMicros: c.topup },
     };
   },
   async createInvoice(req) {
@@ -237,6 +241,27 @@ export const izipayProvider: CardProvider = {
     if (card.issue === 'failed') return { refunded: false };
     throw new ProviderError('rejected', 'validation', 'CANCEL_UNSUPPORTED');
   },
+  /**
+   * The second payment: a top-up of the issued card for the smallest whole-cent amount that lands `faceMicros` on it
+   * under izipay's fee rule (the same figure quote() charged). Only a payable USDT invoice on BNB Chain is returned;
+   * anything already credited or with no invoice is refused (izipayTopup), and less on the card than the face value
+   * is refused before anything is payable.
+   */
+  async topupInvoice(cardId, faceMicros, idemKey): Promise<TopupInvoice> {
+    const chargeMicros = costOf(faceMicros).topup;
+    const r = await izipayTopup(cardId, chargeMicros, idemKey);
+    if (r.state !== 'pending' || !r.invoice)
+      throw new ProviderError('unknown', 'invalid_response', 'TOPUP_NOT_PAYABLE');
+    const onCardMicros =
+      r.supplier?.onCardMicros ??
+      supplierFeeOf(chargeMicros, izipaySettings.topupFeeBps(), NETWORK).onCardMicros;
+    if (onCardMicros < faceMicros)
+      throw new ProviderError('rejected', 'validation', 'TOPUP_WORSE_THAN_QUOTE');
+    return { ...r.invoice, chargeMicros, onCardMicros };
+  },
+  async topupState(topupId) {
+    return izipayTopupInvoiceState(topupId);
+  },
 };
 
 // ------------------------------------------------------------------------------------------------ izipay-only calls
@@ -256,7 +281,8 @@ const TOPUP_STATES: Record<string, TopupState> = {
 
 /**
  * Puts the face value on an issued card: POST /cards/{id}/topup with a USDT invoice on BNB Chain (never the izipay
- * balance). Not on the order path yet (README, Provider). Same idempotency key on a replay of an unknown answer.
+ * balance). The order path calls it through izipayProvider.topupInvoice. Same idempotency key on a replay of an
+ * unknown answer.
  */
 export async function izipayTopup(
   cardId: string,
@@ -306,6 +332,35 @@ export async function izipayTopup(
     };
   }
   return { topupId, state, ...(invoice ? { invoice } : {}), ...(supplier ? { supplier } : {}) };
+}
+
+/** izipay top-up status (GET /topups/{id}) as an invoice of the order path: paid is not yet on the card. */
+const TOPUP_INVOICE_STATES: Record<string, TopupInvoiceState> = {
+  completed: 'credited',
+  credited: 'credited',
+  success: 'credited',
+  paid: 'paid',
+  paid_pending_credit: 'paid',
+  pending: 'open',
+  pending_payment: 'open',
+  waiting: 'open',
+  processing: 'paid',
+  expired: 'expired',
+  failed: 'failed',
+  rejected: 'failed',
+  refunded: 'failed',
+};
+
+export async function izipayTopupInvoiceState(topupId: string): Promise<TopupInvoiceState> {
+  if (!ident(topupId)) throw new ProviderError('not_sent', 'validation', 'BAD_TOPUP_ID');
+  const data = record(await providerRequest('GET', `/topups/${topupId}`));
+  if (str(data.funded_from)?.toLowerCase() === 'balance') throw new BalanceFundedError(topupId);
+  const id = ident(data.topup_id ?? data.id);
+  if (id !== null && id !== topupId)
+    throw new ProviderError('unknown', 'invalid_response', 'TOPUP_ID_MISMATCH');
+  const state = TOPUP_INVOICE_STATES[str(data.status)?.toLowerCase() ?? ''];
+  if (!state) throw new ProviderError('unknown', 'invalid_response', 'UNKNOWN_TOPUP_STATUS');
+  return state;
 }
 
 export async function izipayTopupState(topupId: string): Promise<TopupState | 'unknown'> {

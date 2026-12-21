@@ -93,6 +93,29 @@ export type Order = {
    * batching. Sign `permitTypedData`, put v, r, s into `call` (fillPermitSignature), check, send that one transaction.
    */
   contract?: OrderContract;
+  /**
+   * Two-step card Provider: 'card' is the order you quoted; when `topupRequired` it pays the Provider's issue invoice
+   * only (no Kestrel fee) and the card's face value is a second payment, built with `cardTopup` once the card is
+   * issued. 'topup' is that second payment (`parentOrderId` = the card order).
+   */
+  leg?: 'card' | 'topup';
+  parentOrderId?: string;
+  topupRequired?: boolean;
+  /** What the second payment is expected to cost (USD micros), shown with the first. */
+  topupEstimate?: { providerMicros: string; kestrelFeeMicros: string };
+  /** GET only: where the order is now; for a two-step card, whether its top-up is due and until when. */
+  progress?: OrderProgress;
+};
+export type OrderProgress = {
+  status: string;
+  leg: 'card' | 'topup';
+  supportId: string | null;
+  topup?: {
+    due: boolean;
+    deadline: string | null;
+    attemptsLeft: number;
+    latest: { orderId: string; status: string } | null;
+  };
 };
 export type OrderContract = {
   address: `0x${string}`;
@@ -182,6 +205,13 @@ export class Kestrel {
   }
   order(id: string) {
     return this.req<Order>('GET', `/v1/checkout/${encodeURIComponent(id)}`);
+  }
+  /**
+   * The second payment of a two-step card (the card order's `progress.topup.due` is true): the card's face value onto
+   * the issued card. Only the card order's payer. Check it with verifyCardTopup before signing.
+   */
+  cardTopup(orderId: string, p: { buyer: `0x${string}`; payWith?: 'USDG' | 'ETH' }) {
+    return this.req<Order>('POST', `/v1/checkout/${encodeURIComponent(orderId)}/topup`, p);
   }
   topup(p: { buyer: `0x${string}`; originChainId: number; amountUsd: string }) {
     return this.req<Topup>('POST', '/v1/topup/quote', p);
@@ -361,6 +391,40 @@ export function verifyContractOrder(
     mode,
   );
   return checkFee(d, order, 'USDG', e);
+}
+
+/** What the caller knows about a card's top-up payment: the card order it tops up and that card's face value. */
+export type CardTopupExpect = VerifyExpect & {
+  /** The card order (the order you quoted): the top-up must name exactly this one. */
+  parentOrderId: string;
+  /** The card amount you asked for, in USD micros (required here). */
+  cardMicros: bigint | string;
+  /**
+   * The Kestrel fee the card's first payment already charged (USD micros; 0 for a two-step card payment, which
+   * carries none). The two payments together must stay within maxFeeBps of the card. Default 0.
+   */
+  cardPaymentFeeMicros?: bigint | string;
+};
+
+/**
+ * The check for a two-step card's second payment (from Kestrel.cardTopup): everything verifyOrder checks, plus that it
+ * is a top-up of `parentOrderId` for the card amount you asked for, and that its fee and the first payment's fee
+ * together are at most maxFeeBps (default KESTREL_FEE_BPS) of the card (USDG; an ETH fee is bounded by its deposit).
+ * Throws DecodeRefused otherwise. Returns the lines to show.
+ */
+export function verifyCardTopup(order: Order, buyer: string, feeSafe: string, expect: CardTopupExpect) {
+  if (order.leg !== 'topup') throw new DecodeRefused('not a top-up payment');
+  if (typeof order.parentOrderId !== 'string' || order.parentOrderId !== expect.parentOrderId)
+    throw new DecodeRefused('top-up of another card');
+  if (expect.cardMicros === undefined) throw new DecodeRefused('the card amount to check against is missing');
+  const d = verifyOrder(order, buyer, feeSafe, expect);
+  const paid = pinnedAmount(expect.cardPaymentFeeMicros ?? 0n, 'the fee already paid');
+  const card = pinnedAmount(expect.cardMicros, 'the card amount');
+  const fee = d.lines.filter((l) => l.kind === 'fee').reduce((a, l) => a + l.amount, 0n);
+  const b = BigInt(expect.maxFeeBps ?? KESTREL_FEE_BPS);
+  if (order.pay.asset === 'USDG' && fee + paid > (card * b + 9_999n) / 10_000n)
+    throw new DecodeRefused('fee above the Kestrel fee rate');
+  return d;
 }
 
 /** Puts the buyer's permit signature (65 bytes, hex) into the payWithPermit call template. */

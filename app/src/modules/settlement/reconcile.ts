@@ -17,7 +17,7 @@ import { getRedis } from '../../lib/redis';
 import { orderDeps, orderSettings } from '../orders/advance';
 import { sweepRelayRefunds } from '../orders/relay-refund';
 import type { OrderRow } from '../orders/repository';
-import type { InvoiceState } from '../provider';
+import { type CardProvider, type InvoiceState, orderInvoiceState } from '../provider';
 
 // Daily reconciliation (spec section 6): Provider invoices vs the ledger vs CheckoutReceipt rows vs order states.
 // Read-only except for one step that runs first: review orders a matched Relay refund can close are closed (the same
@@ -81,6 +81,8 @@ export const reconcileSettings = {
 export const reconcileDeps: {
   provider: () => {
     invoiceState(id: string): Promise<InvoiceState>;
+    /** Two-step Providers: a top-up payment's invoice (credited and paid both count as paid). */
+    topupState?: CardProvider['topupState'];
     /** Optional: the Provider's paid invoice ids in a period (not every Provider offers this). */
     listPaidInvoices?: (from: Date, to: Date) => Promise<string[]>;
   };
@@ -168,6 +170,8 @@ function checkOrderLedger(o: OrderRow, rows: LedgerRow[], out: Mismatch[]): Reco
     case 'bridged':
     case 'paid':
     case 'fulfilled':
+    case 'issued':
+    case 'unfunded':
       needDeposit();
       if (!has('bridge')) miss('bridge');
       for (const k of refundKinds) extra(k);
@@ -212,6 +216,8 @@ function expectedInvoice(o: OrderRow, state: InvoiceState): string | null {
   switch (o.status) {
     case 'paid':
     case 'fulfilled':
+    case 'issued':
+    case 'unfunded':
       return state === 'paid' ? null : 'invoice_not_paid';
     case 'built':
       return state === 'paid' ? 'invoice_paid_order_not_landed' : null;
@@ -341,16 +347,20 @@ export async function runReconcile(
     if (o.status !== 'refunded' && rs.length > 0)
       mismatches.push({ kind: 'refund_row_order_not_refunded', orderId: o.id, detail: { status: o.status } });
     const cs = cardsBy.get(o.id) ?? [];
-    if (o.status === 'fulfilled' && cs.length !== 1)
+    // a top-up payment puts money on its card order's card and never has a card of its own; a two-step card order
+    // holds its card from issue on (issued, then fulfilled or unfunded)
+    const cardStates: OrderStatus[] = ['fulfilled', 'review', 'issued', 'unfunded'];
+    if (o.leg === 'topup' && cs.length > 0) mismatches.push({ kind: 'card_on_topup_payment', orderId: o.id });
+    if (o.leg !== 'topup' && ['fulfilled', 'issued', 'unfunded'].includes(o.status) && cs.length !== 1)
       mismatches.push({ kind: 'fulfilled_without_card', orderId: o.id });
-    if (cs.length > 0 && o.status !== 'fulfilled' && o.status !== 'review')
+    if (cs.length > 0 && !cardStates.includes(o.status))
       mismatches.push({ kind: 'card_order_not_fulfilled', orderId: o.id, detail: { status: o.status } });
   }
 
   // ---- Provider invoices
   const provider = reconcileDeps.provider();
   const toCheck = windowOrders.filter((o) =>
-    ['paid', 'fulfilled', 'built', 'expired', 'refunded'].includes(o.status),
+    ['paid', 'fulfilled', 'built', 'expired', 'refunded', 'issued', 'unfunded'].includes(o.status),
   );
   if (toCheck.length > reconcileSettings.maxInvoiceChecks)
     notes.push(
@@ -360,7 +370,7 @@ export async function runReconcile(
   for (const o of toCheck.slice(0, reconcileSettings.maxInvoiceChecks)) {
     let state: InvoiceState;
     try {
-      state = await provider.invoiceState(o.providerInvoiceId);
+      state = await orderInvoiceState(provider, o);
     } catch {
       mismatches.push({ kind: 'invoice_unreadable', orderId: o.id, detail: { status: o.status } });
       continue;

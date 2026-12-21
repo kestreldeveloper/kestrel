@@ -10,6 +10,13 @@ import type { OrderStatus } from '../../db/schema';
 //   review -> landed                     (owner only, with an attached on-chain payment the matcher accepted)
 //   landed | bridged | review -> refunded (also the worker, but only with a matched Relay refund: relay-refund.ts)
 //
+// Two-step card Provider (izipay: the card is issued at 0, the face value is a second payment):
+//   paid -> issued                       (card order: the Provider issued the card; it waits for its top-up)
+//   issued -> fulfilled                  (a top-up payment of this card was credited by the Provider)
+//   issued -> unfunded                   (no top-up credited and none open when the top-up window or attempts ran out)
+// The top-up payment itself is its own order row (leg 'topup') and runs the same machine as any order:
+//   built -> landed -> bridged -> paid -> fulfilled, with expired, review and refunded exactly as above.
+//
 // `review` never frees the order: "Do not pay again". `refunded`, `expired` and `fulfilled` are terminal.
 
 export const TRANSITIONS: Readonly<Record<OrderStatus, readonly OrderStatus[]>> = {
@@ -17,11 +24,13 @@ export const TRANSITIONS: Readonly<Record<OrderStatus, readonly OrderStatus[]>> 
   built: ['landed', 'expired', 'review'],
   landed: ['bridged', 'review', 'refunded'],
   bridged: ['paid', 'review', 'refunded'],
-  paid: ['fulfilled', 'review'],
+  paid: ['fulfilled', 'review', 'issued'],
   fulfilled: [],
   refunded: [],
   expired: [],
   review: ['refunded', 'paid', 'fulfilled', 'landed'],
+  issued: ['fulfilled', 'unfunded'],
+  unfunded: [],
 };
 
 /** Moves only the owner script may make. */
@@ -38,7 +47,10 @@ export const ATTACHED_PAYMENT_ONLY: ReadonlySet<string> = new Set(['review>lande
 /** Moves that need a matched Relay refund (Relay status refund + the on-chain transfer back to the buyer). */
 export const RELAY_REFUND_ONLY: ReadonlySet<string> = new Set(['landed>refunded', 'bridged>refunded']);
 
-export const TERMINAL: ReadonlySet<OrderStatus> = new Set(['fulfilled', 'refunded', 'expired']);
+/** Moves that need a top-up payment of this card the Provider credited (advance.ts stepIssued). */
+export const TOPUP_CREDITED_ONLY: ReadonlySet<string> = new Set(['issued>fulfilled']);
+
+export const TERMINAL: ReadonlySet<OrderStatus> = new Set(['fulfilled', 'refunded', 'expired', 'unfunded']);
 
 export class IllegalTransition extends Error {
   constructor(
@@ -54,7 +66,7 @@ export class IllegalTransition extends Error {
 export type Actor = 'api' | 'worker' | 'provider' | 'owner';
 
 /** What a move may carry besides the actor. Only matchRelayRefund (relay-refund.ts) produces `relayRefund`. */
-export type TransitionProof = { relayRefund?: boolean; attachedPayment?: boolean };
+export type TransitionProof = { relayRefund?: boolean; attachedPayment?: boolean; topupCredited?: boolean };
 
 export function assertTransition(
   from: OrderStatus,
@@ -68,6 +80,8 @@ export function assertTransition(
     throw new IllegalTransition(from, to, 'needs a matched Relay refund');
   if (ATTACHED_PAYMENT_ONLY.has(move) && !proof.attachedPayment)
     throw new IllegalTransition(from, to, 'needs an attached on-chain payment');
+  if (TOPUP_CREDITED_ONLY.has(move) && !proof.topupCredited)
+    throw new IllegalTransition(from, to, 'needs a credited top-up payment');
   // The worker may close a review as refunded only with a matched Relay refund; every other review exit is the owner's.
   if (OWNER_ONLY.has(move) && actor !== 'owner' && !(move === 'review>refunded' && proof.relayRefund))
     throw new IllegalTransition(from, to, 'owner only');

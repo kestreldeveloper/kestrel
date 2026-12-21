@@ -169,6 +169,18 @@ const envSchema = z.object({
   PRICE_LOCK_SEC: z.coerce.number().int().min(60).max(3600).default(900),
   /** Never build a payment with less than this left on the Provider invoice (spec: 10 min). */
   MIN_INVOICE_LEFT_SEC: z.coerce.number().int().min(60).max(3600).default(600),
+  /**
+   * Two-step card Provider (izipay): how long after the card is issued its buyer may still pay the face-value top-up.
+   * With no top-up credited and none open past this, the card order ends `unfunded` (the issue fee is spent).
+   */
+  TOPUP_LEG_WINDOW_SEC: z.coerce
+    .number()
+    .int()
+    .min(3600)
+    .max(90 * 24 * 3600)
+    .default(7 * 24 * 3600),
+  /** Top-up payments one card order may open (each is a Provider top-up invoice); past this it ends `unfunded`. */
+  TOPUP_LEG_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
 
   /** Chainlink ETH/USD on Robinhood Chain (8 decimals, no sequencer feed). */
   CHAINLINK_ETH_USD: address.default('0x78F3556b67E17Df817D51Ef5a990cDaF09E8d3A9'),

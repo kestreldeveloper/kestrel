@@ -123,7 +123,12 @@ export function createApp() {
   // r1b area A: order-creating POSTs are rate limited per client network (IPv6 /64) before anything else runs
   app.use('/v1/*', orderRoutesLimit());
   // a retried POST replays the first answer instead of running twice
-  for (const path of ['/v1/checkout/quote', '/v1/topup/quote', '/v1/checkout/:id/submitted'])
+  for (const path of [
+    '/v1/checkout/quote',
+    '/v1/topup/quote',
+    '/v1/checkout/:id/submitted',
+    '/v1/checkout/:id/topup',
+  ])
     app.use(path, idempotency());
   providerWebhooks(app);
   checkoutRoutes(app);

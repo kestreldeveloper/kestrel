@@ -1,0 +1,1132 @@
+[
+ {
+  "name": "top-up with the whole fee",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "ok": {
+    "lines": [
+     {
+      "kind": "approve",
+      "amount": "51640000"
+     },
+     {
+      "kind": "deposit",
+      "amount": "51640000"
+     },
+     {
+      "kind": "fee",
+      "amount": "750000"
+     }
+    ],
+    "totalOut": "52390000"
+   }
+  }
+ },
+ {
+  "name": "top-up with no fee (fee paid with the card)",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "0",
+    "totalMicros": "51640000",
+    "maxTotalMicros": "53640000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "51640000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000",
+   "cardPaymentFeeMicros": "750000"
+  },
+  "expect": {
+   "ok": {
+    "lines": [
+     {
+      "kind": "approve",
+      "amount": "51640000"
+     },
+     {
+      "kind": "deposit",
+      "amount": "51640000"
+     }
+    ],
+    "totalOut": "51640000"
+   }
+  }
+ },
+ {
+  "name": "top-up fee plus the card payment fee above the rate",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000",
+   "cardPaymentFeeMicros": "1"
+  },
+  "expect": {
+   "refused": "fee above the Kestrel fee rate"
+  }
+ },
+ {
+  "name": "top-up fee one above the rate",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750001",
+    "totalMicros": "52390001",
+    "maxTotalMicros": "54390001"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390001",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b1"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "refused": "fee above the Kestrel fee rate"
+  }
+ },
+ {
+  "name": "top-up at a lower pinned rate",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000",
+   "maxFeeBps": 100
+  },
+  "expect": {
+   "refused": "fee above the Kestrel fee rate"
+  }
+ },
+ {
+  "name": "not a top-up (the card payment)",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "0",
+    "totalMicros": "51640000",
+    "maxTotalMicros": "53640000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "51640000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "card",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "refused": "not a top-up payment"
+  }
+ },
+ {
+  "name": "top-up of another card",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000009"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "refused": "top-up of another card"
+  }
+ },
+ {
+  "name": "top-up naming no card",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "refused": "top-up of another card"
+  }
+ },
+ {
+  "name": "top-up for another card amount",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000001",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "refused": "card amount differs from the one asked for"
+  }
+ },
+ {
+  "name": "top-up for another buyer",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x2222222222222222222222222222222222222222",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "refused": "deposit for someone else"
+  }
+ },
+ {
+  "name": "top-up asked in ETH, shown in USDG",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000",
+   "asset": "ETH"
+  },
+  "expect": {
+   "refused": "order is paid in another asset"
+  }
+ },
+ {
+  "name": "eth top-up with no fee",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "0",
+    "totalMicros": "51640000",
+    "maxTotalMicros": "53640000"
+   },
+   "pay": {
+    "asset": "ETH",
+    "amount": "10000000000000000",
+    "decimals": 18
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0x49290c1c",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "10000000000000000"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "ok": {
+    "lines": [
+     {
+      "kind": "deposit",
+      "amount": "10000000000000000"
+     }
+    ],
+    "totalOut": "10000000000000000"
+   }
+  }
+ },
+ {
+  "name": "eth top-up with a fee",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "ETH",
+    "amount": "10100000000000000",
+    "decimals": 18
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0x49290c1c",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "10000000000000000"
+    },
+    {
+     "to": "0x00000000000000000000000000000000000fee05",
+     "data": [
+      "0x"
+     ],
+     "value": "100000000000000"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000"
+  },
+  "expect": {
+   "ok": {
+    "lines": [
+     {
+      "kind": "deposit",
+      "amount": "10000000000000000"
+     },
+     {
+      "kind": "fee",
+      "amount": "100000000000000"
+     }
+    ],
+    "totalOut": "10100000000000000"
+   }
+  }
+ },
+ {
+  "name": "top-up deposit id is another order",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000",
+   "depositId": [
+    "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+   ]
+  },
+  "expect": {
+   "refused": "deposit is not for this order"
+  }
+ },
+ {
+  "name": "top-up with a negative fee already paid",
+  "order": {
+   "orderId": "ord_00000000000000000000000000000002",
+   "status": "built",
+   "lockedUntil": "2026-12-21T00:15:00.000Z",
+   "fees": {
+    "cardMicros": "50000000",
+    "providerFeeMicros": "1600000",
+    "relayFeeMicros": "40000",
+    "kestrelFeeMicros": "750000",
+    "totalMicros": "52390000",
+    "maxTotalMicros": "54390000"
+   },
+   "pay": {
+    "asset": "USDG",
+    "amount": "52390000",
+    "decimals": 6
+   },
+   "relayRequestId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "batchHash": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ],
+   "calls": [
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0x095ea7b3",
+      "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+      "000000000000000000000000000000000000000000000000000000000313f6c0"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+     "data": [
+      "0xe8017952",
+      "0000000000000000000000001111111111111111111111111111111111111111",
+      "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+      "000000000000000000000000000000000000000000000000000000000313f6c0",
+      "abababababababababababababababababababababababababababababababab"
+     ],
+     "value": "0"
+    },
+    {
+     "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+     "data": [
+      "0xa9059cbb",
+      "00000000000000000000000000000000000000000000000000000000000fee05",
+      "00000000000000000000000000000000000000000000000000000000000b71b0"
+     ],
+     "value": "0"
+    }
+   ],
+   "leg": "topup",
+   "parentOrderId": "ord_00000000000000000000000000000001"
+  },
+  "buyer": "0x1111111111111111111111111111111111111111",
+  "feeSafe": "0x00000000000000000000000000000000000fee05",
+  "check": {
+   "parentOrderId": "ord_00000000000000000000000000000001",
+   "cardMicros": "50000000",
+   "cardPaymentFeeMicros": "-1"
+  },
+  "expect": {
+   "refused": "the fee already paid does not parse"
+  }
+ }
+]

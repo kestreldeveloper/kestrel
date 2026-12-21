@@ -13,6 +13,8 @@ import { isOrderCreating, ORDER_CREATING_ROUTES, windDownSettings } from './wind
 const STAYS_OPEN = [
   '/v1/webhooks/provider',
   '/v1/checkout/:id/submitted',
+  // the second payment of a two-step card completes an order already paid for (its card is issued)
+  '/v1/checkout/:id/topup',
   '/v1/orgs/:id/batches/:batchId/submitted',
   '/v1/auth/passkey/register-options',
   '/v1/auth/passkey/add',

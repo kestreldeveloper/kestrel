@@ -28,8 +28,9 @@ export function sanitizeEvent(value: unknown): ProviderEvent {
   if (!identifier(eventId) || typeof type !== 'string' || !/^[a-z][a-z0-9_.]{1,63}$/.test(type))
     throw new Error('bad event');
   const cardId = data.card_id ?? data.cardId;
-  // izipay (D7): Kestrel's invoice id is the izipay card id, so a card event also names its invoice
-  const invoiceId = data.invoice_id ?? data.invoiceId ?? cardId;
+  // izipay (D7): Kestrel's invoice id is the izipay card id, so a card event also names its invoice; a top-up event
+  // names the top-up payment's invoice (its topup_id) and the card
+  const invoiceId = data.invoice_id ?? data.invoiceId ?? data.topup_id ?? cardId;
   return {
     eventId,
     type,

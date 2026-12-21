@@ -71,6 +71,13 @@
       "when": 1797861680678,
       "tag": "0009_receipt_anchoring",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797867619513,
+      "tag": "0010_card_topup_leg",
+      "breakpoints": true
     }
   ]
 }

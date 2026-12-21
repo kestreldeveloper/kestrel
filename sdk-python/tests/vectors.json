@@ -1727,6 +1727,141 @@
   }
  },
  {
+  "name": "usdg no fee (two-step card payment)",
+  "unit": "USDG",
+  "calls": [
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0x095ea7b3",
+     "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+     "00000000000000000000000000000000000000000000000000000000031e7e10"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "data": [
+     "0xe8017952",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+     "00000000000000000000000000000000000000000000000000000000031e7e10",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    "value": "0"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05",
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ]
+  },
+  "shownTotal": "52330000",
+  "expect": {
+   "ok": {
+    "lines": [
+     {
+      "kind": "approve",
+      "amount": "52330000"
+     },
+     {
+      "kind": "deposit",
+      "amount": "52330000"
+     }
+    ],
+    "totalOut": "52330000"
+   }
+  }
+ },
+ {
+  "name": "usdg no fee, shown total one short",
+  "unit": "USDG",
+  "calls": [
+   {
+    "to": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+    "data": [
+     "0x095ea7b3",
+     "0000000000000000000000004cd00e387622c35bddb9b4c962c136462338bc31",
+     "00000000000000000000000000000000000000000000000000000000031e7e10"
+    ],
+    "value": "0"
+   },
+   {
+    "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "data": [
+     "0xe8017952",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "0000000000000000000000005fc5360d0400a0fd4f2af552add042d716f1d168",
+     "00000000000000000000000000000000000000000000000000000000031e7e10",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    "value": "0"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05",
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ]
+  },
+  "shownTotal": "52329999",
+  "expect": {
+   "refused": "more than the total shown"
+  }
+ },
+ {
+  "name": "eth no fee",
+  "unit": "ETH",
+  "calls": [
+   {
+    "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+    "data": [
+     "0x49290c1c",
+     "0000000000000000000000001111111111111111111111111111111111111111",
+     "abababababababababababababababababababababababababababababababab"
+    ],
+    "value": "10000000000000000"
+   }
+  ],
+  "allowed": {
+   "buyer": "0x1111111111111111111111111111111111111111",
+   "usdg": "0x5fc5360d0400a0fd4f2af552add042d716f1d168",
+   "depositories": [
+    "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+   ],
+   "feeSafe": "0x00000000000000000000000000000000000fee05",
+   "depositId": [
+    "0xabababababababababababababababab",
+    "abababababababababababababababab"
+   ]
+  },
+  "shownTotal": "10000000000000000",
+  "expect": {
+   "ok": {
+    "lines": [
+     {
+      "kind": "deposit",
+      "amount": "10000000000000000"
+     }
+    ],
+    "totalOut": "10000000000000000"
+   }
+  }
+ },
+ {
   "name": "eth shown total one short",
   "unit": "ETH",
   "calls": [

@@ -633,6 +633,9 @@ async function recordPayment(
         batchHash: hash,
         deposit: r.deposit,
         feeSafe: p.feeSafe,
+        // two-step card Provider: each row's card is issued at 0 and topped up by the row's own second payment (its
+        // Kestrel fee was paid here, in the batch, so that payment carries no fee)
+        topupRequired: getProvider().faceValue === 'topup',
         createdAt: new Date(now),
       });
       await linkOrgOrder(tx, {
@@ -874,6 +877,8 @@ export function rowState(
       return 'review';
     case 'expired':
     case 'refunded':
+    // two-step card issued at 0 whose top-up was never paid in time
+    case 'unfunded':
       return 'failed';
     case 'fulfilled':
       if (!card || card.status === 'pending') return 'delivering';

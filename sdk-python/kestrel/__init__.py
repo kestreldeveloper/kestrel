@@ -11,6 +11,7 @@ from .client import (
     Response,
     Submitted,
     Topup,
+    verify_card_topup,
     verify_order,
     verify_topup,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "decode_bulk_batch",
     "decode_checkout_batch",
     "decode_topup_batch",
+    "verify_card_topup",
     "verify_order",
     "verify_topup",
     "RECEIPT_LEAF_TAG",

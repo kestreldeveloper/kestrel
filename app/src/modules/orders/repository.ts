@@ -51,7 +51,8 @@ const depositoryAbi = parseAbi([
 
 /**
  * Reads the depository, fee recipient and fee from the exact calls the buyer signs and checks them against the order.
- * USDG: approve + depositErc20 + USDG fee transfer. ETH: depositNative with value + plain ETH fee transfer.
+ * USDG: approve + depositErc20 + USDG fee transfer. ETH: depositNative with value + plain ETH fee transfer. With no
+ * Kestrel fee (kestrelFeeMicros 0) the fee call is absent.
  */
 export function payeesFromCalls(order: CheckoutOrder): {
   depository: `0x${string}`;
@@ -60,12 +61,24 @@ export function payeesFromCalls(order: CheckoutOrder): {
 } {
   const bad = (why = 'Unexpected checkout batch.') => new AppError('VALIDATION', why);
   const amountIn = BigInt(order.amountIn);
+  const wantFee = BigInt(order.kestrelFeeMicros);
+  // a payment with no Kestrel fee (the issue payment of a two-step card, or a top-up fully covered by a fee already
+  // paid) has no fee call at all; its op still names the fee Safe it was built against
+  const noFee = wantFee === 0n;
+  const feeSafeOf = () => {
+    if (!order.feeSafe || !/^0x[0-9a-fA-F]{40}$/.test(order.feeSafe)) throw bad();
+    return lower(order.feeSafe) as `0x${string}`;
+  };
   if (order.payWith === 'ETH') {
     const [deposit, fee] = order.calls;
-    if (!deposit || !fee || order.calls.length !== 2) throw bad();
+    if (!deposit || order.calls.length !== (noFee ? 1 : 2)) throw bad();
     const d = decodeFunctionData({ abi: depositoryAbi, data: deposit.data as Hex });
     if (d.functionName !== 'depositNative' || lower(d.args[0]) !== lower(order.buyer)) throw bad();
     if (BigInt(deposit.value) !== amountIn) throw bad('Checkout batch does not match the order.');
+    if (!fee) {
+      if (amountIn !== BigInt(order.total)) throw bad('Checkout fee does not match the order.');
+      return { depository: lower(deposit.to) as `0x${string}`, feeRecipient: feeSafeOf(), feeAmount: 0n };
+    }
     if (fee.data !== '0x' || BigInt(fee.value) <= 0n) throw bad();
     if (amountIn + BigInt(fee.value) !== BigInt(order.total))
       throw bad('Checkout fee does not match the order.');
@@ -76,15 +89,20 @@ export function payeesFromCalls(order: CheckoutOrder): {
     };
   }
   const [approve, deposit, fee] = order.calls;
-  if (!approve || !deposit || !fee || order.calls.length !== 3) throw bad();
+  if (!approve || !deposit || order.calls.length !== (noFee ? 2 : 3)) throw bad();
   const a = decodeFunctionData({ abi: erc20Abi, data: approve.data as Hex });
-  const f = decodeFunctionData({ abi: erc20Abi, data: fee.data as Hex });
-  if (a.functionName !== 'approve' || f.functionName !== 'transfer') throw bad();
+  if (a.functionName !== 'approve') throw bad();
   const [spender, approved] = a.args as readonly [`0x${string}`, bigint];
-  const [feeTo, feeAmount] = f.args as readonly [`0x${string}`, bigint];
   if (lower(spender) !== lower(deposit.to) || approved !== amountIn)
     throw bad('Checkout batch does not match the order.');
-  if (feeAmount !== BigInt(order.kestrelFeeMicros)) throw bad('Checkout fee does not match the order.');
+  if (!fee) {
+    if (amountIn !== BigInt(order.total)) throw bad('Checkout fee does not match the order.');
+    return { depository: lower(deposit.to) as `0x${string}`, feeRecipient: feeSafeOf(), feeAmount: 0n };
+  }
+  const f = decodeFunctionData({ abi: erc20Abi, data: fee.data as Hex });
+  if (f.functionName !== 'transfer') throw bad();
+  const [feeTo, feeAmount] = f.args as readonly [`0x${string}`, bigint];
+  if (feeAmount !== wantFee) throw bad('Checkout fee does not match the order.');
   return {
     depository: lower(deposit.to) as `0x${string}`,
     feeRecipient: lower(feeTo) as `0x${string}`,
@@ -149,6 +167,9 @@ export async function recordBuiltOrder(order: CheckoutOrder, db: DbOrTx = getDb(
           lockedUntil: new Date(order.lockedUntil),
           recipientEmailHash: order.recipientEmailHash,
           clientSource: order.clientSource || null,
+          leg: order.leg ?? 'card',
+          parentOrderId: order.leg === 'topup' ? (order.parentOrderId ?? null) : null,
+          topupRequired: order.topupRequired === true,
           createdAt: new Date(order.createdAt),
         })
         .onConflictDoNothing({ target: orders.id })
@@ -211,6 +232,8 @@ export type BatchOrderInput = {
   /** This row's depositErc20 call inside the batch. */
   deposit: { to: `0x${string}`; data: Hex; value: string };
   feeSafe: string;
+  /** Two-step card Provider: the row's card is issued at 0 and topped up by its own second payment. */
+  topupRequired?: boolean;
   createdAt: Date;
 };
 
@@ -249,6 +272,7 @@ export async function insertBatchOrder(tx: DbOrTx, o: BatchOrderInput): Promise<
     invoiceExpiresAt: o.invoiceExpiresAt,
     lockedUntil: o.lockedUntil,
     recipientEmailHash: o.recipientEmailHash,
+    topupRequired: o.topupRequired === true,
     createdAt: o.createdAt,
   });
   await tx.insert(builtOps).values({
@@ -319,6 +343,7 @@ const STAMP: Partial<Record<OrderStatus, keyof OrderRow>> = {
   bridged: 'bridgedAt',
   paid: 'paidAt',
   fulfilled: 'fulfilledAt',
+  issued: 'issuedAt',
 };
 
 export type TransitionOpts = {

@@ -8,6 +8,8 @@ import {
   type InvoiceState,
   type Product,
   ProviderError,
+  type TopupInvoice,
+  type TopupInvoiceState,
 } from './types';
 
 // The mock Provider: the default until a real Provider is chosen (BACKLOG C1). It keeps its state in Redis so the
@@ -200,5 +202,135 @@ export const mockControl = {
     const card = await loadCard(cardId);
     card.status = 'failed';
     await save(key('card', cardId), card);
+  },
+  /** The top-up invoice is paid (the Provider has the money; not on the card yet). */
+  async payTopup(topupId: string) {
+    const t = await loadTopup(topupId);
+    if (t.state !== 'open') throw new ProviderError('rejected', 'validation', 'TOPUP_NOT_OPEN');
+    t.state = 'paid';
+    await save(key('topup', topupId), t);
+  },
+  /** The face value is on the card. */
+  async creditTopup(topupId: string) {
+    const t = await loadTopup(topupId);
+    if (t.state !== 'paid') throw new ProviderError('rejected', 'validation', 'TOPUP_NOT_PAID');
+    t.state = 'credited';
+    await save(key('topup', topupId), t);
+  },
+  async failTopup(topupId: string) {
+    const t = await loadTopup(topupId);
+    t.state = 'failed';
+    await save(key('topup', topupId), t);
+  },
+};
+
+// ------------------------------------------------------------------------------------- two-step mock (izipay shape)
+
+/** The two-step mock's issue fee (izipay: 10 USD) and top-up fee rule (izipay: 300 bps plus 0.10 USD network). */
+export const TWO_STEP_ISSUE_FEE_MICROS = 10_000_000n;
+export const TWO_STEP_TOPUP_FEE_BPS = 300n;
+export const TWO_STEP_NETWORK_FEE_MICROS = 100_000n;
+/** What the two-step mock charges to land `faceMicros` on a card (smallest amount, izipay's rule). */
+export const twoStepTopupCharge = (faceMicros: bigint) =>
+  faceMicros +
+  TWO_STEP_NETWORK_FEE_MICROS +
+  ((faceMicros + TWO_STEP_NETWORK_FEE_MICROS) * TWO_STEP_TOPUP_FEE_BPS + 9_999n) / 10_000n;
+
+type StoredTopup = {
+  topupId: string;
+  cardId: string;
+  faceMicros: string;
+  chargeMicros: string;
+  payAddress: `0x${string}`;
+  expiresAt: number;
+  state: TopupInvoiceState;
+};
+
+async function loadTopup(topupId: string): Promise<StoredTopup> {
+  const raw = await getRedis().get(key('topup', topupId));
+  if (!raw) throw new ProviderError('rejected', 'validation', 'UNKNOWN_TOPUP');
+  const t = JSON.parse(raw) as StoredTopup;
+  if (t.state === 'open' && Date.now() >= t.expiresAt) t.state = 'expired';
+  return t;
+}
+
+/**
+ * A two-step mock Provider (faceValue 'topup', the izipay shape): the invoice pays the issue fee only, the card is
+ * issued at 0 and its face value is a top-up invoice opened once the card exists. Shares the mock's Redis store, so
+ * mockControl works on its invoices and cards; mockControl.payTopup / creditTopup move its top-ups.
+ */
+export const twoStepMockProvider: CardProvider = {
+  ...mockProvider,
+  faceValue: 'topup',
+  async quote(productId, amountMicros) {
+    const p = product(productId);
+    inRange(p, amountMicros);
+    const topupMicros = twoStepTopupCharge(amountMicros);
+    const wholesaleMicros = TWO_STEP_ISSUE_FEE_MICROS + topupMicros;
+    return {
+      productId,
+      amountMicros,
+      wholesaleMicros,
+      feeMicros: wholesaleMicros - amountMicros,
+      etaSeconds: 90,
+      legs: { issueMicros: TWO_STEP_ISSUE_FEE_MICROS, topupMicros },
+    };
+  },
+  async createInvoice(req: InvoiceRequest) {
+    const p = product(req.productId);
+    inRange(p, req.amountMicros);
+    const redis = getRedis();
+    const existing = await redis.get(key('idem', 'invoice', req.idemKey));
+    if (existing) return toInvoice(await loadInvoice(existing));
+    const invoiceId = `inv_${crypto.randomUUID().replaceAll('-', '')}`;
+    const inv: StoredInvoice = {
+      invoiceId,
+      productId: p.id,
+      amountMicros: req.amountMicros.toString(),
+      payAmount: (TWO_STEP_ISSUE_FEE_MICROS * 10n ** 12n).toString(),
+      payAddress: `0x${sha256(invoiceId).slice(0, 40)}`,
+      expiresAt: Date.now() + INVOICE_TTL_MS,
+      state: 'open',
+    };
+    if (!(await redis.set(key('idem', 'invoice', req.idemKey), invoiceId, 'NX')))
+      return toInvoice(await loadInvoice((await redis.get(key('idem', 'invoice', req.idemKey))) as string));
+    await save(key('invoice', invoiceId), inv);
+    return toInvoice(inv);
+  },
+  async topupInvoice(cardId, faceMicros, idemKey): Promise<TopupInvoice> {
+    const card = await loadCard(cardId);
+    if (card.status === 'cancelled' || card.status === 'failed')
+      throw new ProviderError('rejected', 'validation', 'CARD_NOT_READY');
+    const redis = getRedis();
+    const prior = await redis.get(key('idem', 'topup', idemKey));
+    const toTopup = (t: StoredTopup): TopupInvoice => ({
+      invoiceId: t.topupId,
+      payChain: BSC_CHAIN_ID,
+      payToken: BSC_USDT,
+      payAddress: t.payAddress,
+      payAmount: BigInt(t.chargeMicros) * 10n ** 12n,
+      payDecimals: BSC_USDT_DECIMALS,
+      expiresAt: new Date(t.expiresAt),
+      chargeMicros: BigInt(t.chargeMicros),
+      onCardMicros: BigInt(t.faceMicros),
+    });
+    if (prior) return toTopup(await loadTopup(prior));
+    const topupId = `ctopup_${crypto.randomUUID().replaceAll('-', '')}`;
+    const t: StoredTopup = {
+      topupId,
+      cardId,
+      faceMicros: faceMicros.toString(),
+      chargeMicros: twoStepTopupCharge(faceMicros).toString(),
+      payAddress: `0x${sha256(topupId).slice(0, 40)}`,
+      expiresAt: Date.now() + INVOICE_TTL_MS,
+      state: 'open',
+    };
+    if (!(await redis.set(key('idem', 'topup', idemKey), topupId, 'NX')))
+      return toTopup(await loadTopup((await redis.get(key('idem', 'topup', idemKey))) as string));
+    await save(key('topup', topupId), t);
+    return toTopup(t);
+  },
+  async topupState(topupId) {
+    return (await loadTopup(topupId)).state;
   },
 };

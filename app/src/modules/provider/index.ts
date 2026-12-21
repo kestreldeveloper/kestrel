@@ -2,7 +2,7 @@ import { config, secrets } from '../../config';
 import { logger } from '../../lib/logger';
 import { liveProvider } from './live';
 import { mockProvider } from './mock';
-import type { CardProvider } from './types';
+import { type CardProvider, type InvoiceState, ProviderError } from './types';
 
 export * from './types';
 
@@ -49,4 +49,18 @@ export function getProvider(): CardProvider {
   );
   selected = mode.mode === 'live' ? liveProvider : mockProvider;
   return selected;
+}
+
+/**
+ * The state of the invoice an order pays, as the order path reads it: a card order's issue invoice, or (leg 'topup')
+ * the card's top-up invoice, where `paid` and `credited` both mean the Provider has the payment.
+ */
+export async function orderInvoiceState(
+  provider: Pick<CardProvider, 'invoiceState' | 'topupState'>,
+  o: { leg: 'card' | 'topup'; providerInvoiceId: string },
+): Promise<InvoiceState> {
+  if (o.leg !== 'topup') return provider.invoiceState(o.providerInvoiceId);
+  if (!provider.topupState) throw new ProviderError('not_sent', 'validation', 'NO_TOPUP_SUPPORT');
+  const s = await provider.topupState(o.providerInvoiceId);
+  return s === 'credited' ? 'paid' : s;
 }

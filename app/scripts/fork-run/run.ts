@@ -378,6 +378,12 @@ async function phaseOwner(d: { ownerSafe: Address; feeSafe: Address; checkout: A
 // ------------------------------------------------------------------ 3. the app
 
 type Sdk = {
+  verifyCardTopup: (
+    o: any,
+    buyer: string,
+    feeSafe: string,
+    e: any,
+  ) => { lines: { kind: string; amount: bigint }[] };
   verifyOrder: (
     o: any,
     buyer: string,
@@ -417,6 +423,8 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
           PROVIDER_API_SECRET: 'izps_fork_run_only',
           IZIPAY_CARDHOLDER_EMAILS: 'cards1@example.com,cards2@example.com',
           IZIPAY_DAILY_CARD_LIMIT: '100',
+          // the run makes a minute's worth of izipay calls in seconds (eight cards plus a top-up): room for them
+          PROVIDER_RATE_PER_MIN: '240',
         }
       : {}),
     ACCOUNTS_ENABLED: 'true',
@@ -438,6 +446,7 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
   const { ethUsdPrice8 } = await import('../../src/modules/checkout/price');
   const { installRelayMock } = await import('./relay-mock');
   const { createCheckout } = await import('../../src/modules/checkout/service');
+  const { createCardTopup } = await import('../../src/modules/checkout/card-topup');
   const { view } = await import('../../src/modules/checkout/routes');
   const { createTopup } = await import('../../src/modules/checkout/topup');
   const { contractFromWire, callsFromWire, decodeCheckoutBatch, DecodeRefused } = await import(
@@ -473,30 +482,7 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
   const { softAuthenticator } = await import('../../src/modules/accounts/testkit');
   const sdkPath = resolve(import.meta.dir, '../../../sdk/src/index.ts');
   const sdkReal = (await import(sdkPath)) as Sdk;
-  // Live provider: izipay's first invoice is the card's issue fee only (the face value is a second, top-up invoice
-  // izipay opens after issue), so the deposit is worth less than the card and SDK-05 refuses the fee. Each refusal is
-  // counted and recorded; the same check then runs at the 10% ceiling so the rest of the path can be exercised.
-  // Fork run only: the gap is open (README, Provider) and live writes stay off until it is closed.
-  let issueOnlyRefusals = 0;
-  const atCeiling = <T>(run: (bps?: number) => T): T => {
-    try {
-      return run(undefined);
-    } catch (e) {
-      if (!LIVE_PROVIDER || !(e instanceof Error) || !e.message.includes('fee above the Kestrel fee rate'))
-        throw e;
-      issueOnlyRefusals++;
-      return run(1000);
-    }
-  };
-  const withBps = (e: any, bps?: number) => (bps && e ? { ...e, maxFeeBps: bps } : e);
-  const sdk: Sdk = LIVE_PROVIDER
-    ? {
-        ...sdkReal,
-        verifyOrder: (o, b, f, e) => atCeiling((bps) => sdkReal.verifyOrder(o, b, f, withBps(e, bps))),
-        verifyContractOrder: (o, b, f, c, call, e) =>
-          atCeiling((bps) => sdkReal.verifyContractOrder(o, b, f, c, call, withBps(e, bps))),
-      }
-    : sdkReal;
+  const sdk = sdkReal;
 
   if (config.CHAIN_ID !== 4663 || config.RPC_URLS.join() !== FORK_URL)
     throw new Error('app config is not the fork');
@@ -671,13 +657,139 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
     const s2 = await advance(o.orderId);
     const row = await getOrder(o.orderId);
     await providerPaid(row!.providerInvoiceId);
-    const s3 = await advance(o.orderId);
+    let s3 = await advance(o.orderId);
     check(
       area,
-      'worker: landed -> bridged -> paid -> fulfilled',
-      'landed,bridged,fulfilled',
+      LIVE_PROVIDER
+        ? 'worker: landed -> bridged -> paid -> issued (card at 0, waiting for its top-up)'
+        : 'worker: landed -> bridged -> paid -> fulfilled',
+      LIVE_PROVIDER ? 'landed,bridged,issued' : 'landed,bridged,fulfilled',
       [s1, s2, s3].join(),
     );
+    if (LIVE_PROVIDER) {
+      // the second payment: the card's face value onto the issued card, signed by the same buyer, no fee relaxation
+      check(area, 'the card payment carried no Kestrel fee', '0', String(mode.order.feeAmount));
+      const legArea = 'buyer: card top-up (second payment)';
+      const leg = await createCardTopup({ parentOrderId: o.orderId, buyer, payWith: 'USDG' });
+      const legWire = JSON.parse(JSON.stringify(view(leg))) as any;
+      const legQuote = relay.quotes[relay.quotes.length - 1]!;
+      const legLines = sdk.verifyCardTopup(legWire, buyer, d.feeSafe, {
+        parentOrderId: o.orderId,
+        cardMicros: CARD,
+        cardPaymentFeeMicros: mode.order.feeAmount.toString(),
+        depositId: legQuote.depositId,
+        asset: 'USDG',
+      }).lines;
+      check(
+        legArea,
+        'SDK verifyCardTopup lines (default 1.5% ceiling)',
+        'approve,deposit,fee',
+        legLines.map((l: any) => l.kind).join(),
+      );
+      const feeLine = legLines.find((l: any) => l.kind === 'fee')!.amount as bigint;
+      check(
+        legArea,
+        'top-up fee = 1.5% of the card',
+        ((CARD * 150n + 9_999n) / 10_000n).toString(),
+        feeLine.toString(),
+      );
+      check(
+        legArea,
+        'SDK refuses the top-up as a top-up of another card',
+        'refused',
+        refused(() =>
+          sdk.verifyCardTopup(legWire, buyer, d.feeSafe, { parentOrderId: 'ord_other', cardMicros: CARD }),
+        ).split(':')[0]!,
+      );
+      check(
+        legArea,
+        'SDK refuses a top-up fee above 1.5% once the card fee counts',
+        'refused',
+        refused(() =>
+          sdk.verifyCardTopup(legWire, buyer, d.feeSafe, {
+            parentOrderId: o.orderId,
+            cardMicros: CARD,
+            cardPaymentFeeMicros: '1',
+          }),
+        ).split(':')[0]!,
+      );
+      check(
+        legArea,
+        'a second open top-up is refused (the open one is offered again)',
+        leg.orderId,
+        (await createCardTopup({ parentOrderId: o.orderId, buyer, payWith: 'USDG' })).orderId,
+      );
+      check(
+        legArea,
+        'another wallet cannot build the top-up',
+        'NOT_FOUND',
+        await createCardTopup({
+          parentOrderId: o.orderId,
+          buyer: a.stranger.address.toLowerCase() as Address,
+        })
+          .then(() => 'built')
+          .catch((e) => (e as { code?: string }).code ?? 'error'),
+      );
+      decodeCheckoutBatch(
+        callsFromWire(legWire.calls),
+        allowed(buyer, legQuote.depositId),
+        BigInt(legWire.pay.amount),
+        'USDG',
+      );
+      const names = [
+        'approve(depository, deposit)',
+        'depository.depositErc20 (top-up invoice)',
+        'USDG fee transfer to the fee Safe',
+      ];
+      const legHashes: Hex[] = [];
+      for (const [i, c] of (legWire.calls as { to: Address; data: Hex; value: string }[]).entries())
+        legHashes.push(
+          (
+            await fork.send(legArea, names[i] ?? `call ${i}`, a.buyerPermit, {
+              to: c.to,
+              data: c.data,
+              value: BigInt(c.value),
+            })
+          ).hash,
+        );
+      await submitTx(leg.orderId, legHashes.slice(1));
+      const l1 = await advance(leg.orderId);
+      relay.status.set(leg.relayRequestId.toLowerCase(), 'success');
+      const l2 = await advance(leg.orderId);
+      const l3 = await advance(leg.orderId);
+      check(
+        legArea,
+        'top-up waits at bridged until izipay reports it paid',
+        'landed,bridged,bridged',
+        [l1, l2, l3].join(),
+      );
+      await izipay.control.payTopup(leg.invoiceId);
+      const l4 = await advance(leg.orderId);
+      check(legArea, 'izipay credited the card: the top-up is fulfilled', 'fulfilled', l4);
+      s3 = (await getOrder(o.orderId))!.status;
+      if (s3 !== 'fulfilled') s3 = await advance(o.orderId);
+      check(area, 'the card order is fulfilled once its top-up is', 'fulfilled', s3);
+      const legRow = await getOrder(leg.orderId);
+      meta.cardTopup = {
+        cardOrder: o.orderId,
+        topupOrder: leg.orderId,
+        cardPayment: {
+          depositMicros: mode.order.depositAmount.toString(),
+          feeMicros: mode.order.feeAmount.toString(),
+        },
+        topupPayment: {
+          total: legWire.pay.amount,
+          feeMicros: feeLine.toString(),
+          providerFeeMicros: legWire.fees.providerFeeMicros,
+          relayFeeMicros: legWire.fees.relayFeeMicros,
+        },
+        topupStatus: legRow?.status,
+      };
+      say(
+        legHashes,
+        `card top-up: built after issue, SDK verifyCardTopup at the default 1.5%, sent one by one, landed, bridged, izipay topup.completed, top-up ${l4}; card order ${s3}`,
+      );
+    }
     say(
       [paid.hash],
       `landed (contract path), then bridged (Relay status mocked: success), paid and fulfilled (${LIVE_PROVIDER ? 'izipay adapter on the izipay mock' : 'Provider mock'}); final ${s3}`,
@@ -762,7 +874,12 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
       cardMicros: CARD,
       asset: 'USDG',
     }).lines;
-    check(area, 'SDK verifyOrder lines', 'approve,deposit,fee', lines.map((l) => l.kind).join());
+    check(
+      area,
+      'SDK verifyOrder lines',
+      LIVE_PROVIDER ? 'approve,deposit' : 'approve,deposit,fee',
+      lines.map((l) => l.kind).join(),
+    );
     decodeCheckoutBatch(
       callsFromWire(wire.calls),
       allowed(buyer, depositId),
@@ -785,7 +902,7 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
           })
         ).hash,
       );
-    await submitTx(o.orderId, [hashes[1]!, hashes[2]!]);
+    await submitTx(o.orderId, hashes.slice(1));
     const st = await advance(o.orderId);
     check(area, 'worker on the deposit and fee hashes', 'landed', st);
     say(hashes, `landed (one-by-one batch rule on the deposit and fee transactions); ${st}`);
@@ -802,7 +919,12 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
       cardMicros: CARD,
       asset: 'ETH',
     }).lines;
-    check(area, 'SDK verifyOrder lines', 'deposit,fee', lines.map((l) => l.kind).join());
+    check(
+      area,
+      'SDK verifyOrder lines',
+      LIVE_PROVIDER ? 'deposit' : 'deposit,fee',
+      lines.map((l) => l.kind).join(),
+    );
     check(
       area,
       'SDK refuses the ETH order as USDG',
@@ -1132,12 +1254,14 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
       'refused',
       refusedAs(await record(failed.hash, amount), 'payment on record'),
     );
-    check(
-      area,
-      'owner refund refused: the fee Safe transfer recorded as the deposit only (amount differs)',
-      'refused',
-      refusedAs(await record(ownerTx.hash, failed.depositAmount), 'no USDG transfer of exactly'),
-    );
+    // a two-step card payment has no fee, so its deposit is the whole amount: nothing to tell apart there
+    if (failed.feeAmount > 0n)
+      check(
+        area,
+        'owner refund refused: the fee Safe transfer recorded as the deposit only (amount differs)',
+        'refused',
+        refusedAs(await record(ownerTx.hash, failed.depositAmount), 'no USDG transfer of exactly'),
+      );
     const ownerRow = await record(ownerTx.hash, amount);
     check(area, 'owner refund (deposit + fee) recorded', 'refunded', ownerRow);
     conclude([ownerTx.hash], `owner refund: recordOwnerRefund -> ${ownerRow}`);
@@ -1150,13 +1274,14 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
       cards: st.cards.length,
       issued: st.cards.filter((c) => c.issue_status === 'issued').length,
       requests: st.requests.length,
-      sdkIssueOnlyRefusals: issueOnlyRefusals,
+      topups: st.topups.length,
+      topupsCompleted: st.topups.filter((t) => t.status === 'completed').length,
     };
     check(
       'provider: izipay (live adapter)',
-      'SDK-05 refuses a deposit that pays only the issue invoice',
-      'refused',
-      issueOnlyRefusals > 0 ? 'refused' : 'accepted',
+      'the face value went on the card through a top-up invoice',
+      '1',
+      String(st.topups.filter((t) => t.status === 'completed').length),
     );
     check(
       'provider: izipay (live adapter)',

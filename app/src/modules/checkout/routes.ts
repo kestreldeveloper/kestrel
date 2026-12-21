@@ -3,12 +3,22 @@ import { z } from 'zod';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
-import { catalogLimit, clientIpFrom, hintSource } from '../../lib/ratelimit';
+import {
+  catalogLimit,
+  clientIpFrom,
+  enforceLimit,
+  hashIp,
+  hintSource,
+  ipBucket,
+  rateLimitSettings,
+} from '../../lib/ratelimit';
 import { rawJsonBody } from '../auth/http';
 import { reserveTopup } from '../fraud';
 import { countryOf, peerOf } from '../fraud/geofence';
 import { getTopupStatus, onSubmitted } from '../orders';
+import { getOrder } from '../orders/repository';
 import { getProvider, type Product } from '../provider';
+import { createCardTopup, topupLegsOf } from './card-topup';
 import { type CheckoutOrder, createCheckout, getCheckout } from './service';
 import { createTopup, getTopup, TOPUP_SOURCES } from './topup';
 
@@ -36,6 +46,14 @@ export const QuoteBody = z.object({
  */
 export const ETH_BATCH_REFUSED =
   'ETH cannot be paid as one batched wallet call: the Kestrel fee must be its own transaction. Pay with USDG, or send the ETH transactions one by one.';
+
+const CardTopupBody = z
+  .object({
+    buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
+    payWith: z.enum(['USDG', 'ETH']).default('USDG'),
+    atomic: z.boolean().optional(),
+  })
+  .strict();
 
 const TopupBody = z.object({
   buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
@@ -70,6 +88,38 @@ export function view(o: CheckoutOrder) {
     calls: o.calls,
     // wallets without atomic batching: one permit signature, then this one transaction (CHECKOUT_ADDRESS set only)
     ...(o.contract ? { contract: o.contract } : {}),
+    // two-step card Provider: which payment this is; the card payment says a second (top-up) payment follows
+    leg: o.leg ?? 'card',
+    ...(o.parentOrderId ? { parentOrderId: o.parentOrderId } : {}),
+    ...(o.topupRequired
+      ? { topupRequired: true, ...(o.topupEstimate ? { topupEstimate: o.topupEstimate } : {}) }
+      : {}),
+  };
+}
+
+/**
+ * Where the order is now (from the order record the worker moves; the quote copy above never changes). A two-step
+ * card order also says whether its top-up payment is due, until when, and the latest top-up payment's state.
+ */
+const OPEN_LEG: ReadonlySet<string> = new Set(['built', 'landed', 'bridged', 'paid', 'review']);
+
+export async function progressOf(orderId: string) {
+  const row = await getOrder(orderId);
+  if (!row) return null;
+  const base = { status: row.status, leg: row.leg, supportId: row.supportId };
+  if (row.leg !== 'card' || !row.topupRequired) return base;
+  const [latest] = await topupLegsOf(row.id);
+  const deadline = row.issuedAt
+    ? new Date(row.issuedAt.getTime() + config.TOPUP_LEG_WINDOW_SEC * 1000).toISOString()
+    : null;
+  return {
+    ...base,
+    topup: {
+      due: row.status === 'issued' && !(latest && OPEN_LEG.has(latest.status)),
+      deadline,
+      attemptsLeft: Math.max(0, config.TOPUP_LEG_MAX_ATTEMPTS - row.topupAttempts),
+      latest: latest ? { orderId: latest.id, status: latest.status } : null,
+    },
   };
 }
 
@@ -216,6 +266,25 @@ export function checkoutRoutes(app: Hono<Env>): void {
     c.header('cache-control', 'no-store');
     const order = await getCheckout(c.req.param('id'));
     if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
-    return c.json(view(order));
+    const progress = await progressOf(order.orderId);
+    return c.json({ ...view(order), ...(progress ? { progress } : {}) });
+  });
+  // The second payment of a two-step card: only the card order's payer, only once the card is issued (card-topup.ts).
+  // Not closed by a wind-down (it completes an open order), but limited per client network like a quote.
+  app.post('/v1/checkout/:id/topup', async (c) => {
+    c.header('cache-control', 'no-store');
+    const ip = clientIpFrom(c, peerOf(c));
+    await enforceLimit(c, 'order-ip', hashIp(ipBucket(ip)), rateLimitSettings.orderRoutesPerIpMin(), 60);
+    const parsed = CardTopupBody.safeParse(await rawJsonBody(c));
+    if (!parsed.success) throw new AppError('VALIDATION', 'Invalid top-up request.');
+    if (parsed.data.payWith === 'ETH' && parsed.data.atomic === true)
+      throw new AppError('VALIDATION', ETH_BATCH_REFUSED);
+    const order = await createCardTopup({
+      parentOrderId: c.req.param('id'),
+      buyer: parsed.data.buyer as `0x${string}`,
+      payWith: parsed.data.payWith,
+      ip: ip || null,
+    });
+    return c.json(view(order), 201);
   });
 }
