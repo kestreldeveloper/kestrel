@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Organizations: passkey and wallet sign-in, members and roles, spending rules (per-card max, budgets, products, regions, memo, cost center), n-of-m approvals bound to the order, API keys with scopes and rate limits. Passkey smart accounts and capped gas sponsorship are built and switched off.
+- Settlement: daily reconciliation of orders, ledger, Provider invoices and receipts; strict Relay refund matching; ledger statements as JSON or CSV (GET /v1/ledger, API key with ledger:read); Idempotency-Key on payment POSTs; owner exits for a card delivered late.
+- Python SDK in the repo with the same pre-signing check as the TypeScript SDK (shared test vectors).
 - Server kit: provision (Postgres, Redis, Caddy, country database), deploy with migrations and automatic rollback, API and worker services, backups, a wind-down switch that stops new quotes while open orders settle. /token address bot for the team group.
 - Contracts: KestrelCheckout (one Permit2 or USDG-permit signature pays the Relay deposit and the fee in one transaction, buyer is always the depositor, each order paid once) and ReceiptAnchor (hourly write-once roots). 76 tests plus 5 fork tests on live Robinhood Chain; Cancun opcodes proven on both chains.
 - Orders are stored in Postgres and settled by a worker: landed check on chain (one batched or deposit+fee transactions for USDG, both exact for ETH), Relay status, Provider payment, one guarded card issue, review state with a support id, ledger rows, owner refund script that prints an unsigned Safe transaction.

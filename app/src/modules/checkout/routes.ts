@@ -15,7 +15,7 @@ const SubmittedBody = z
   .object({ txHashes: z.array(TxHash).min(1).max(2), userOpHash: TxHash.optional() })
   .strict();
 
-const QuoteBody = z.object({
+export const QuoteBody = z.object({
   buyer: z.string().regex(/^0x[0-9a-fA-F]{40}$/),
   productId: z.string().regex(/^[a-z0-9-]{1,64}$/),
   /** USD, up to 2 decimals, as text. */
@@ -31,13 +31,13 @@ const TopupBody = z.object({
   amountUsd: z.string().regex(/^\d{1,6}(\.\d{1,2})?$/),
 });
 
-const usdToMicros = (s: string) => {
+export const usdToMicros = (s: string) => {
   const [w = '0', f = ''] = s.split('.');
   return BigInt(w) * 1_000_000n + BigInt(f.padEnd(6, '0'));
 };
 
 /** What the buyer sees before signing: every fee, the total, the exact calls. */
-function view(o: CheckoutOrder) {
+export function view(o: CheckoutOrder) {
   return {
     orderId: o.orderId,
     status: o.status,

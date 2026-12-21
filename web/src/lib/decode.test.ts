@@ -169,8 +169,7 @@ describe('decodeCheckoutBatch (site copy)', () => {
   it('refuses depositNative in a USDG batch', () => {
     const calls = good();
     calls[1] = ethDeposit(buyer, 0n);
-    // same as the server copy: the inner refusal is caught by its own try, so the reason reads "unknown depository call"
-    expect(refusal(() => decodeCheckoutBatch(calls, allowed, 10n ** 12n))).toBe('unknown depository call');
+    expect(refusal(() => decodeCheckoutBatch(calls, allowed, 10n ** 12n))).toBe('not a USDG deposit');
   });
 });
 

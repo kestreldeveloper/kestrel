@@ -139,6 +139,45 @@ const envSchema = z.object({
   VELOCITY_CARDS_PER_EMAIL_DAY: z.coerce.number().int().min(1).max(1000).default(3),
 
   TELEGRAM_BOT_TOKEN: z.string().default(''),
+
+  // Organizations (spec section 4): sign-in, approvals, API keys.
+  /** Exact browser origins where members sign with passkeys or wallets. Empty: passkey and wallet sign-in refuse. */
+  AUTH_ORIGINS: z
+    .string()
+    .default('')
+    .transform((v) =>
+      v
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean),
+    )
+    .refine(
+      (l) => l.every((o) => /^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(o)),
+      'AUTH_ORIGINS: exact origins only',
+    ),
+  /** WebAuthn relying party id (the site's host name). Empty: passkey sign-in refuses. */
+  WEBAUTHN_RP_ID: z.string().default(''),
+  SESSION_HOURS: z.coerce.number().int().min(1).max(72).default(12),
+  /** An approval request not completed within this many hours expires. */
+  APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
+  /** Requests per minute for a new API key, unless the owner sets another. */
+  API_KEY_RATE_PER_MIN: z.coerce.number().int().min(1).max(6000).default(120),
+
+  // Passkey smart accounts (Kernel v3.1 + WebAuthn validator, ERC-4337 v0.7). Off until a bundler is configured.
+  ACCOUNTS_ENABLED: boolean(false),
+  /** Verified on 4663 on 2026-12-19 (docs/research/chain-facts.md). Re-check with cast before using another chain. */
+  ENTRYPOINT_ADDRESS: address.default('0x0000000071727De22E5E9d8BAf0edAc6f37da032'),
+  KERNEL_FACTORY_ADDRESS: address.default('0xaac5D4240AF87249B3f71BC8E4A2cae074A3E419'),
+  WEBAUTHN_VALIDATOR_ADDRESS: address.default('0x7ab16Ff354AcB328452F1D445b3Ddee9a91e9e69'),
+  /** RIP-7212 P-256 precompile at 0x100 (live on 4663). False makes the validator verify in Solidity (local forks). */
+  WEBAUTHN_USE_PRECOMPILE: boolean(true),
+  /** Gas sponsorship (spec section 12: a few USD a day). Off unless switched on with a bundler that can sponsor. */
+  SPONSOR_ENABLED: boolean(false),
+  SPONSOR_DAILY_BUDGET_USD_MICROS: z.coerce.bigint().nonnegative().default(3_000_000n),
+  SPONSOR_MAX_OP_USD_MICROS: z.coerce.bigint().nonnegative().default(250_000n),
+  SPONSOR_PER_ORG_DAILY_OPS: z.coerce.number().int().min(0).max(1000).default(10),
+  /** ERC-4337 bundler (and paymaster) JSON-RPC URL. It carries an API key, so it is a secret. */
+  BUNDLER_URL: z.string().default(''),
 });
 
 type Env = z.infer<typeof envSchema>;
@@ -149,6 +188,7 @@ const SECRET_KEYS = [
   'PROVIDER_API_SECRET',
   'PROVIDER_WEBHOOK_SECRET',
   'TELEGRAM_BOT_TOKEN',
+  'BUNDLER_URL',
 ] as const;
 
 type SecretKey = (typeof SECRET_KEYS)[number];

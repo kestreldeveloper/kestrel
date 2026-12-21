@@ -15,6 +15,7 @@ import {
   readReceipt,
   readSent,
 } from './landed';
+import { matchRelayRefund } from './relay-refund';
 import {
   claimIssueAttempt,
   getOpenBuiltOp,
@@ -22,6 +23,7 @@ import {
   insertCard,
   type OrderRow,
   postLedger,
+  recordRelayRefund,
   releaseIssueAttempt,
   StaleOrder,
   setTxState,
@@ -223,8 +225,21 @@ async function stepLanded(order: OrderRow): Promise<OrderRow | null> {
           asset: order.payWith,
         }),
     });
-  // A Relay refund goes to the buyer on chain; until it is matched (from Relay, exact amount, once) a person checks.
-  if (state === 'refund') return toReview(order, 'relay_refund');
+  // A Relay refund goes to the buyer on chain. Matched (Relay address, exact amount, linked, once): refunded.
+  // Anything short of that: a person checks.
+  if (state === 'refund') {
+    const check = await matchRelayRefund(order);
+    if (check.matched) {
+      try {
+        return await recordRelayRefund(check.match);
+      } catch (e) {
+        if (e instanceof StaleOrder) throw e;
+        // matched but not recordable (already claimed by another order, ledger missing): a person checks
+        return toReview(order, 'relay_refund', { match: 'not_recorded', why: (e as Error).message });
+      }
+    }
+    return toReview(order, 'relay_refund', { match: check.reason });
+  }
   if (state === 'failure') return toReview(order, 'relay_failure');
   if (ageSec(order.landedAt) > orderSettings.stuckSec)
     return toReview(order, 'relay_stuck', { relayState: state });

@@ -121,3 +121,18 @@ export function hashIp(ip: string, now = new Date()): string {
 }
 
 export const ipKey = (c: Context<Env>): string => hashIp(ipBucket(clientIp(c)));
+
+/** One limit check with points chosen per request (an API key's own limit). Throws RATE_LIMITED past `points`. */
+export async function enforceLimit(
+  c: Pick<Context, 'header'>,
+  name: string,
+  id: string,
+  points: number,
+  windowSec: number,
+): Promise<void> {
+  const { count, retryAfter } = await hit(`${name}:${id}`, windowSec);
+  if (count > points) {
+    c.header('retry-after', String(retryAfter));
+    throw new AppError('RATE_LIMITED', 'Too many requests. Please slow down.');
+  }
+}

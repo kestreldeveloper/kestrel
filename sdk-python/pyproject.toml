@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kestrel-sdk"
+version = "0.1.0"
+description = "Client for the Kestrel prepaid card API, with the decode-before-sign check."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest==8.4.2"]
+
+[tool.setuptools]
+packages = ["kestrel"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -10,13 +10,23 @@
  *
  * After the owners have executed the refund from their Safe, record it (database only, no chain write):
  *   bun scripts/refund-review.ts --mark-refunded <id> --tx <hash> --amount <micros> --reason "<text>"
+ *
+ * The Provider delivered late (owner only; reads the Provider first, writes an audit row):
+ *   bun scripts/refund-review.ts --mark-delivered <id> --reason "<text>" [--card <provider card id>]
+ *     invoice paid + card delivered -> fulfilled; invoice paid + card pending or unknown -> paid (issue counter reset,
+ *     the worker issues with the same idem key); anything else changes nothing.
+ *
+ * Check whether Relay refunded the deposit (Relay status refund + the exact USDG transfer back from a Relay address):
+ *   bun scripts/refund-review.ts --match-relay <id>
  */
 import { parseAbi } from 'viem';
 import { config } from '../src/config';
 import { closeDb } from '../src/db/client';
 import { closeRedis } from '../src/lib/redis';
 import { publicClient } from '../src/lib/viem';
+import { markDelivered } from '../src/modules/orders/owner';
 import { formatUsdg, refundPlan } from '../src/modules/orders/refund';
+import { settleRelayRefund } from '../src/modules/orders/relay-refund';
 import { getOrder, listByStatus, recordOwnerRefund } from '../src/modules/orders/repository';
 
 function arg(name: string): string | undefined {
@@ -54,6 +64,34 @@ async function main(): Promise<number> {
       `recorded: ${row.id} is ${row.status} (${formatUsdg(BigInt(amount))} USDG, tx ${tx})\n`,
     );
     return 0;
+  }
+
+  const deliveredId = arg('--mark-delivered');
+  if (deliveredId) {
+    const reason = arg('--reason');
+    if (!reason?.trim()) {
+      process.stderr.write('--mark-delivered needs --reason "<text>" (and --card <id> when you have it)\n');
+      return 2;
+    }
+    const r = await markDelivered(deliveredId, { reason, providerCardId: arg('--card') });
+    process.stdout.write(
+      `recorded: ${r.order.id} is ${r.order.status} (invoice ${r.invoiceState}, card ${r.cardStatus ?? 'not known yet'})\n` +
+        (r.order.status === 'paid'
+          ? 'the worker will issue the card with the same idem key on its next sweep\n'
+          : ''),
+    );
+    return 0;
+  }
+
+  const relayId = arg('--match-relay');
+  if (relayId) {
+    const r = await settleRelayRefund(relayId);
+    if (r.status === 'refunded' && r.reason === null) {
+      process.stdout.write(`recorded: ${relayId} is refunded (Relay refund matched on chain)\n`);
+      return 0;
+    }
+    process.stdout.write(`not matched: ${relayId} stays ${r.status ?? 'unknown'} (${r.reason})\n`);
+    return 1;
   }
 
   const one = arg('--order');

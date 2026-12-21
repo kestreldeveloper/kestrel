@@ -7,14 +7,15 @@ import type { OrderStatus } from '../../db/schema';
 //   landed | bridged | paid -> review    (Relay refund/failure/stuck, Provider failed after payment)
 //   built -> review                      (a payment landed after the invoice expired)
 //   review -> refunded | paid | fulfilled (owner script only: refund recorded, or the Provider delivered late)
+//   landed | bridged | review -> refunded (also the worker, but only with a matched Relay refund: relay-refund.ts)
 //
 // `review` never frees the order: "Do not pay again". `refunded`, `expired` and `fulfilled` are terminal.
 
 export const TRANSITIONS: Readonly<Record<OrderStatus, readonly OrderStatus[]>> = {
   quoted: ['built', 'expired'],
   built: ['landed', 'expired', 'review'],
-  landed: ['bridged', 'review'],
-  bridged: ['paid', 'review'],
+  landed: ['bridged', 'review', 'refunded'],
+  bridged: ['paid', 'review', 'refunded'],
   paid: ['fulfilled', 'review'],
   fulfilled: [],
   refunded: [],
@@ -28,6 +29,9 @@ export const OWNER_ONLY: ReadonlySet<string> = new Set([
   'review>paid',
   'review>fulfilled',
 ]);
+
+/** Moves that need a matched Relay refund (Relay status refund + the on-chain transfer back to the buyer). */
+export const RELAY_REFUND_ONLY: ReadonlySet<string> = new Set(['landed>refunded', 'bridged>refunded']);
 
 export const TERMINAL: ReadonlySet<OrderStatus> = new Set(['fulfilled', 'refunded', 'expired']);
 
@@ -44,8 +48,20 @@ export class IllegalTransition extends Error {
 
 export type Actor = 'api' | 'worker' | 'provider' | 'owner';
 
-export function assertTransition(from: OrderStatus, to: OrderStatus, actor: Actor): void {
+/** What a move may carry besides the actor. Only matchRelayRefund (relay-refund.ts) produces `relayRefund`. */
+export type TransitionProof = { relayRefund?: boolean };
+
+export function assertTransition(
+  from: OrderStatus,
+  to: OrderStatus,
+  actor: Actor,
+  proof: TransitionProof = {},
+): void {
   if (!TRANSITIONS[from].includes(to)) throw new IllegalTransition(from, to);
-  if (OWNER_ONLY.has(`${from}>${to}`) && actor !== 'owner')
+  const move = `${from}>${to}`;
+  if (RELAY_REFUND_ONLY.has(move) && !proof.relayRefund)
+    throw new IllegalTransition(from, to, 'needs a matched Relay refund');
+  // The worker may close a review as refunded only with a matched Relay refund; every other review exit is the owner's.
+  if (OWNER_ONLY.has(move) && actor !== 'owner' && !(move === 'review>refunded' && proof.relayRefund))
     throw new IllegalTransition(from, to, 'owner only');
 }

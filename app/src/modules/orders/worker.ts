@@ -2,6 +2,7 @@ import { type Job, Queue, Worker } from 'bullmq';
 import type { Redis } from 'ioredis';
 import { logger } from '../../lib/logger';
 import { createRedis } from '../../lib/redis';
+import { isSettlementJob, runSettlementJob, scheduleSettlementJobs } from '../settlement/jobs';
 import { advanceOrder, orderSettings } from './advance';
 import { drainProviderEvents } from './events';
 import { listByStatus } from './repository';
@@ -63,6 +64,7 @@ export async function processOrderJob(job: Job): Promise<unknown> {
     case JOBS.topups:
       return pollTopups();
     default:
+      if (isSettlementJob(job.name)) return runSettlementJob(job);
       throw new Error(`unknown orders job ${job.name}`);
   }
 }
@@ -79,6 +81,7 @@ export async function startOrderWorker(opts: { concurrency?: number } = {}): Pro
     { name: JOBS.providerEvents },
   );
   await q.upsertJobScheduler('orders-topups', { every: orderSettings.topupsEveryMs }, { name: JOBS.topups });
+  await scheduleSettlementJobs(q);
   const connection = createRedis();
   const worker = new Worker(ORDERS_QUEUE, processOrderJob, {
     connection,

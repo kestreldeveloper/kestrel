@@ -4,11 +4,15 @@ import { enqueueAdvance } from './worker';
 export { advanceOrder, orderDeps, orderSettings } from './advance';
 export { drainProviderEvents } from './events';
 export { checkLanded } from './landed';
+export { markDelivered } from './owner';
+export { matchRelayRefund, settleRelayRefund, sweepRelayRefunds } from './relay-refund';
 export {
   getOrder,
   recordBuiltOrder,
   recordCheckoutReceipt,
+  recordOwnerDelivered,
   recordOwnerRefund,
+  recordRelayRefund,
   StaleOrder,
   transition,
 } from './repository';

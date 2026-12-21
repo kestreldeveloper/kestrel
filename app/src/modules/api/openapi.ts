@@ -80,6 +80,239 @@ const Topup = {
   },
 } as const;
 
+// Organizations, sign-in and API keys. Org routes take a signed-in member (session cookie or
+// `Authorization: Bearer kss_...`) or an org API key (`Authorization: Bearer kst_...`).
+const obj = { type: 'object' } as const;
+const pathId = (name: string) => ({ name, in: 'path', required: true, schema: str });
+const orgId = pathId('id');
+const ok = (description: string) => ({ description, content: json(obj) });
+const body = (required: string[], properties: Record<string, unknown>) => ({
+  required: true,
+  content: json({ type: 'object', required, properties }),
+});
+const orgAuth = { '401': error, '403': error };
+const credential = {
+  description: 'A new passkey (`{ kind: "passkey", registration }`) or a signed wallet sign-in message',
+  type: 'object',
+} as const;
+const orgOrder = {
+  buyer: address,
+  productId: str,
+  amountUsd: str,
+  recipientEmail: str,
+  cardholderName: str,
+  payWith: { enum: ['USDG', 'ETH'], default: 'USDG' },
+  memo: str,
+  costCenter: str,
+} as const;
+
+function orgPaths() {
+  return {
+    '/v1/auth/passkey/register-options': {
+      post: {
+        summary: 'WebAuthn options to create a passkey',
+        responses: { '200': ok('Options'), '429': error, '503': error },
+      },
+    },
+    '/v1/auth/passkey/login-options': {
+      post: {
+        summary: 'WebAuthn options to sign in with a passkey',
+        responses: { '200': ok('Options'), '429': error, '503': error },
+      },
+    },
+    '/v1/auth/passkey/login': {
+      post: {
+        summary: 'Sign in with a passkey',
+        requestBody: body(['assertion'], { assertion: obj, bearer: { type: 'boolean' } }),
+        responses: { '200': ok('Signed in'), '401': error, '429': error },
+      },
+    },
+    '/v1/auth/wallet/nonce': {
+      post: {
+        summary: 'A single-use nonce for a wallet sign-in message',
+        responses: { '200': ok('Nonce'), '429': error },
+      },
+    },
+    '/v1/auth/wallet/login': {
+      post: {
+        summary: 'Sign in with a signed wallet message (EIP-4361)',
+        requestBody: body(['message', 'signature'], {
+          message: str,
+          signature: str,
+          bearer: { type: 'boolean' },
+        }),
+        responses: { '200': ok('Signed in'), '401': error, '429': error },
+      },
+    },
+    '/v1/auth/logout': { post: { summary: 'End the session', responses: { '200': ok('Signed out') } } },
+    '/v1/auth/session': {
+      get: { summary: 'Who is signed in, and their organizations', responses: { '200': ok('Session') } },
+    },
+    '/v1/orgs': {
+      post: {
+        summary: 'Create an organization; the creator becomes its owner and is signed in',
+        requestBody: body(['name', 'credential'], { name: str, credential, bearer: { type: 'boolean' } }),
+        responses: { '201': ok('Organization'), '400': error, '401': error, '429': error },
+      },
+    },
+    '/v1/orgs/{id}': {
+      get: {
+        summary: 'An organization',
+        parameters: [orgId],
+        responses: { '200': ok('Organization'), ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/members': {
+      get: {
+        summary: 'Members and their credentials',
+        parameters: [orgId],
+        responses: { '200': ok('Members'), ...orgAuth },
+      },
+      post: {
+        summary: 'Add a member by wallet, or create a single-use invite code (owners)',
+        parameters: [orgId],
+        requestBody: body(['role'], {
+          role: { enum: ['owner', 'approver', 'buyer', 'viewer'] },
+          label: str,
+          wallet: address,
+        }),
+        responses: { '201': ok('Member'), '409': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/members/{memberId}/role': {
+      post: {
+        summary: 'Change a member role (owners; the last owner stays)',
+        parameters: [orgId, pathId('memberId')],
+        requestBody: body(['role'], { role: { enum: ['owner', 'approver', 'buyer', 'viewer'] } }),
+        responses: { '200': ok('Member'), '404': error, '409': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/members/{memberId}/remove': {
+      post: {
+        summary: 'Remove a member (owners; the last owner stays)',
+        parameters: [orgId, pathId('memberId')],
+        responses: { '200': ok('Removed'), '404': error, '409': error, ...orgAuth },
+      },
+    },
+    '/v1/invites/accept': {
+      post: {
+        summary: 'Accept an invite code with a new passkey or a wallet signature',
+        requestBody: body(['code', 'credential'], { code: str, credential, bearer: { type: 'boolean' } }),
+        responses: { '200': ok('Member'), '400': error, '404': error, '429': error },
+      },
+    },
+    '/v1/orgs/{id}/policy': {
+      get: {
+        summary: 'The spending policy',
+        parameters: [orgId],
+        responses: { '200': ok('Policy'), ...orgAuth },
+      },
+      post: {
+        summary: 'Replace the spending policy (owners). Amounts are USD strings; null means no limit',
+        parameters: [orgId],
+        requestBody: body([], {
+          maxPerCardUsd: str,
+          budgetPeriod: { enum: ['day', 'week', 'month', null] },
+          budgetUsd: str,
+          approvalThreshold: { type: 'integer', minimum: 0 },
+          approvalAboveUsd: str,
+          allowedProducts: { type: ['array', 'null'], items: str },
+          allowedRegions: { type: ['array', 'null'], items: str },
+          memoRequired: { type: 'boolean' },
+          costCenterRequired: { type: 'boolean' },
+        }),
+        responses: { '200': ok('Policy'), '400': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/orders': {
+      get: {
+        summary: "The organization's orders, newest first",
+        parameters: [
+          orgId,
+          { name: 'limit', in: 'query', schema: { type: 'integer' } },
+          { name: 'before', in: 'query', schema: str },
+        ],
+        responses: { '200': ok('Orders'), ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/checkout/quote': {
+      post: {
+        summary: 'Build a card order for the organization, checked against its policy and approvals',
+        parameters: [orgId],
+        requestBody: body(['buyer', 'productId', 'amountUsd', 'recipientEmail'], {
+          ...orgOrder,
+          approvalRequestId: str,
+        }),
+        responses: {
+          '201': { description: 'Order built', content: json(Order) },
+          '400': error,
+          '409': error,
+          ...orgAuth,
+        },
+      },
+    },
+    '/v1/orgs/{id}/approvals': {
+      post: {
+        summary: 'Check an order against the policy; opens an approval request when approvals are needed',
+        parameters: [orgId],
+        requestBody: body(['buyer', 'productId', 'amountUsd', 'recipientEmail'], orgOrder),
+        responses: { '200': ok('Allowed'), '201': ok('Approval request'), '400': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/approvals/{requestId}': {
+      get: {
+        summary: 'An approval request, with the challenge approvers sign',
+        parameters: [orgId, pathId('requestId')],
+        responses: { '200': ok('Approval request'), '404': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/approvals/{requestId}/options': {
+      post: {
+        summary: "WebAuthn options whose challenge is this request's approval challenge",
+        parameters: [orgId, pathId('requestId')],
+        responses: { '200': ok('Options'), '404': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/approvals/{requestId}/approve': {
+      post: {
+        summary: 'Approve with a passkey assertion or a wallet signature over the approval message',
+        parameters: [orgId, pathId('requestId')],
+        requestBody: { required: true, content: json(obj) },
+        responses: { '200': ok('Approval status'), '400': error, '404': error, '409': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/api-keys': {
+      get: {
+        summary: 'API keys (prefix only)',
+        parameters: [orgId],
+        responses: { '200': ok('Keys'), ...orgAuth },
+      },
+      post: {
+        summary: 'Create an API key; the key is shown once',
+        parameters: [orgId],
+        requestBody: body(['name', 'scopes'], {
+          name: str,
+          scopes: {
+            type: 'array',
+            items: {
+              enum: ['orders:read', 'orders:write', 'batches:write', 'webhooks:write', 'ledger:read'],
+            },
+          },
+          rateLimitPerMin: { type: 'integer' },
+        }),
+        responses: { '201': ok('Key'), '400': error, ...orgAuth },
+      },
+    },
+    '/v1/orgs/{id}/api-keys/{keyId}/revoke': {
+      post: {
+        summary: 'Revoke an API key at once',
+        parameters: [orgId, pathId('keyId')],
+        responses: { '200': ok('Revoked key'), '404': error, ...orgAuth },
+      },
+    },
+  };
+}
+
 export function openApiDocument() {
   return {
     openapi: '3.1.0',
@@ -177,6 +410,54 @@ export function openApiDocument() {
           },
         },
       },
+      '/v1/ledger': {
+        get: {
+          summary:
+            "The caller's ledger statement for a period (double entry, USD micros as strings), as JSON or CSV",
+          description:
+            'Needs an API key that may read the ledger. `to` given as a day includes that whole day. CSV columns keep ' +
+            'their order: id, ts, org_id, order_id, entry_ref, account, debit_micros, credit_micros, asset, ' +
+            'asset_amount, chain, cost_center (totals: account, opening_micros, debit_micros, credit_micros, ' +
+            'closing_micros).',
+          parameters: [
+            {
+              name: 'from',
+              in: 'query',
+              schema: str,
+              description: 'YYYY-MM-DD or a time with a zone; default the first day of this month (UTC)',
+            },
+            {
+              name: 'to',
+              in: 'query',
+              schema: str,
+              description: 'YYYY-MM-DD (inclusive) or a time; default now',
+            },
+            { name: 'format', in: 'query', schema: { enum: ['json', 'csv'], default: 'json' } },
+            { name: 'part', in: 'query', schema: { enum: ['entries', 'totals'], default: 'entries' } },
+          ],
+          responses: {
+            '200': {
+              description: 'Statement',
+              content: {
+                ...json({
+                  type: 'object',
+                  properties: {
+                    orgId: { type: ['string', 'null'] },
+                    from: str,
+                    to: str,
+                    columns: { type: 'array', items: str },
+                    rows: { type: 'array', items: { type: 'object' } },
+                    totals: { type: 'array', items: { type: 'object' } },
+                  },
+                }),
+                'text/csv': { schema: str },
+              },
+            },
+            '400': error,
+            '401': error,
+          },
+        },
+      },
       '/v1/topup/{id}': {
         get: {
           summary: 'A top-up',
@@ -184,6 +465,7 @@ export function openApiDocument() {
           responses: { '200': { description: 'Top-up', content: json(Topup) }, '404': error },
         },
       },
+      ...orgPaths(),
     },
   };
 }

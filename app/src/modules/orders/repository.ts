@@ -14,7 +14,7 @@ import {
 } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import type { CheckoutOrder } from '../checkout/service';
-import { type Actor, assertTransition, TERMINAL } from './states';
+import { type Actor, assertTransition, TERMINAL, type TransitionProof } from './states';
 
 export type OrderRow = typeof orders.$inferSelect;
 export type BuiltOpRow = typeof builtOps.$inferSelect;
@@ -223,6 +223,8 @@ export type TransitionOpts = {
   patch?: Partial<Pick<OrderRow, 'txHash' | 'userOpHash' | 'issueAttempts'>>;
   /** Runs inside the same transaction after the status moved (ledger rows, cards). */
   also?: (tx: DbOrTx, row: OrderRow) => Promise<void>;
+  /** Evidence some moves need (a matched Relay refund). */
+  proof?: TransitionProof;
 };
 
 /**
@@ -236,7 +238,7 @@ export async function transition(
   opts: TransitionOpts,
   db: DbOrTx = getDb(),
 ): Promise<OrderRow> {
-  assertTransition(from, to, opts.actor);
+  assertTransition(from, to, opts.actor, opts.proof);
   return db.transaction(async (tx) => {
     const now = new Date();
     const set: Record<string, unknown> = {
@@ -251,6 +253,9 @@ export async function transition(
       set.reviewReason = opts.reason ?? 'unspecified';
       set.supportId = `sup_${orderId.slice(4, 16)}`;
     }
+    // The owner putting an order back to paid gives the worker a fresh issue budget (same idem key = order id), so it
+    // does not bounce straight back to review on the spent counter.
+    if (to === 'paid' && from === 'review') set.issueAttempts = opts.patch?.issueAttempts ?? 0;
     const [row] = await tx
       .update(orders)
       .set(set)
@@ -566,6 +571,168 @@ export async function recordOwnerRefund(
           assetAmt: r.amount,
           asset: 'USDG',
         });
+      },
+    },
+    db,
+  );
+}
+
+/** Ledger refs already posted for an order (deposit:, fee:, bridge:, refund:, relay-refund:). */
+export async function ledgerRefs(orderId: string, db: DbOrTx = getDb()): Promise<Set<string>> {
+  const rows = await db
+    .selectDistinct({ ref: ledgerEntries.entryRef })
+    .from(ledgerEntries)
+    .where(eq(ledgerEntries.orderId, orderId));
+  return new Set(rows.map((r) => r.ref.split(':')[0] ?? ''));
+}
+
+/** A Relay refund matched on chain (relay-refund.ts builds it; nothing else should). */
+export type RelayRefundMatch = {
+  orderId: string;
+  /** The order status the match was made against (the move starts from here). */
+  from: OrderStatus;
+  txHash: string;
+  /** The Relay address the USDG came from. */
+  sender: string;
+  /** USDG micros, equal to the order's deposit. */
+  amount: bigint;
+  logIndex: number;
+  blockNumber: bigint;
+};
+
+/**
+ * Records a matched Relay refund and closes the order as refunded (landed, bridged or review). Recorded once: the
+ * refunds table is unique on the order and on the transaction hash, so a second match (or the same transfer claimed
+ * for another order) is refused. Posts buyer <- relay_in_flight (or provider_invoice when the bridge was posted).
+ */
+export async function recordRelayRefund(m: RelayRefundMatch, db: DbOrTx = getDb()): Promise<OrderRow> {
+  if (!TX_HASH.test(m.txHash)) throw new AppError('VALIDATION', 'Bad refund transaction hash.');
+  const order = await getOrder(m.orderId, db);
+  if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+  if (order.payWith !== 'USDG') throw new AppError('VALIDATION', 'Only USDG Relay refunds are matched.');
+  if (m.amount !== order.amountIn) throw new AppError('VALIDATION', 'Refund is not the exact deposit.');
+  const refs = await ledgerRefs(m.orderId, db);
+  if (!refs.has('deposit'))
+    throw new AppError('CONFLICT', 'No landed deposit is on the ledger for this order.');
+  try {
+    return await transition(
+      m.orderId,
+      m.from,
+      'refunded',
+      {
+        actor: 'worker',
+        reason: 'relay_refund_matched',
+        proof: { relayRefund: true },
+        detail: {
+          refundTx: lower(m.txHash),
+          sender: lower(m.sender),
+          amount: m.amount.toString(),
+          logIndex: m.logIndex,
+          block: m.blockNumber.toString(),
+        },
+        also: async (tx) => {
+          await tx.insert(refunds).values({
+            orderId: m.orderId,
+            asset: 'USDG',
+            amount: m.amount,
+            toAddress: order.payerAddress,
+            txHash: lower(m.txHash),
+            source: 'relay',
+            reason: 'Relay refunded the deposit',
+          });
+          await postLedger(tx, {
+            ref: `relay-refund:${m.orderId}`,
+            orderId: m.orderId,
+            orgId: order.orgId,
+            debitAccount: 'buyer',
+            creditAccount: refs.has('bridge') ? 'provider_invoice' : 'relay_in_flight',
+            usdMicros: order.totalMicros - order.kestrelFeeMicros,
+            assetAmt: m.amount,
+            asset: 'USDG',
+          });
+        },
+      },
+      db,
+    );
+  } catch (e) {
+    if (isUniqueViolation(e)) throw new AppError('CONFLICT', 'This refund is already recorded.');
+    throw e;
+  }
+}
+
+/**
+ * Owner script only ("Provider delivered late"): moves a review order back to `paid` (fresh issue budget, the worker
+ * issues with the same idem key) or straight to `fulfilled` when the Provider shows the card delivered. The caller
+ * (owner.ts) reads the Provider first; this re-checks the order and the ledger and writes the audit row.
+ */
+export async function recordOwnerDelivered(
+  orderId: string,
+  d: {
+    to: 'paid' | 'fulfilled';
+    reason: string;
+    invoiceState: string;
+    providerCardId: string | null;
+    cardStatus: string | null;
+    last4: string | null;
+  },
+  db: DbOrTx = getDb(),
+): Promise<OrderRow> {
+  if (!d.reason.trim()) throw new AppError('VALIDATION', 'Give a reason.');
+  const order = await getOrder(orderId, db);
+  if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+  if (order.status !== 'review') throw new AppError('CONFLICT', `Order is ${order.status}, not review.`);
+  if (d.invoiceState !== 'paid')
+    throw new AppError('CONFLICT', 'The Provider does not show this invoice as paid.');
+  if (
+    d.to === 'fulfilled' &&
+    (!d.providerCardId || (d.cardStatus !== 'delivered' && d.cardStatus !== 'activated'))
+  )
+    throw new AppError('CONFLICT', 'The Provider does not show the card as delivered.');
+  const refs = await ledgerRefs(orderId, db);
+  if (!refs.has('deposit'))
+    throw new AppError(
+      'CONFLICT',
+      'No landed payment of ours is on record for this order. Do not mark it delivered.',
+    );
+  if (refs.has('refund') || refs.has('relay-refund'))
+    throw new AppError('CONFLICT', 'A refund is already on the ledger for this order.');
+  const depositUsd = order.totalMicros - order.kestrelFeeMicros;
+  return transition(
+    orderId,
+    'review',
+    d.to,
+    {
+      actor: 'owner',
+      reason: d.reason,
+      patch: { issueAttempts: 0 },
+      detail: {
+        exit: 'provider_delivered_late',
+        invoiceState: d.invoiceState,
+        providerCardId: d.providerCardId,
+        cardStatus: d.cardStatus,
+      },
+      also: async (tx) => {
+        // the order may have gone to review before the bridge was posted (Relay stuck, then the Provider was paid)
+        if (!refs.has('bridge'))
+          await postLedger(tx, {
+            ref: `bridge:${orderId}`,
+            orderId,
+            orgId: order.orgId,
+            debitAccount: 'provider_invoice',
+            creditAccount: 'relay_in_flight',
+            usdMicros: depositUsd,
+            assetAmt: order.amountIn,
+            asset: order.payWith,
+          });
+        if (d.to === 'fulfilled' && d.providerCardId) {
+          await insertCard(tx, {
+            orderId,
+            providerCardId: d.providerCardId,
+            productId: order.productId,
+            amountMicros: order.amountMicros,
+          });
+          await updateCardStatus(d.providerCardId, d.cardStatus as CardRow['status'], d.last4, tx);
+        }
       },
     },
     db,

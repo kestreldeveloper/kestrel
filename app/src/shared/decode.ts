@@ -96,15 +96,15 @@ export function decodeCheckoutBatch(
         lines.push({ kind: 'fee', amount });
       } else refuse(`USDG ${d.functionName} is not allowed`);
     } else if (isDepository(call.to)) {
-      let args: readonly [string, string, bigint, string];
+      // Decode inside the try, judge outside it: a refusal thrown in the try would be caught and renamed.
+      let d: ReturnType<typeof decodeFunctionData<typeof depositoryAbi>>;
       try {
-        const d = decodeFunctionData({ abi: depositoryAbi, data: call.data });
-        if (d.functionName !== 'depositErc20') return refuse('not a USDG deposit');
-        args = d.args as typeof args;
+        d = decodeFunctionData({ abi: depositoryAbi, data: call.data });
       } catch {
         return refuse('unknown depository call');
       }
-      const [depositor, token, amount] = args;
+      if (d.functionName !== 'depositErc20') return refuse('not a USDG deposit');
+      const [depositor, token, amount] = d.args as readonly [string, string, bigint, string];
       if (!eq(depositor, allowed.buyer)) refuse('deposit for someone else');
       if (!eq(token, allowed.usdg)) refuse('deposit of another token');
       deposited += amount;

@@ -1,0 +1,541 @@
+import { generateAuthenticationOptions } from '@simplewebauthn/server';
+import { isoBase64URL } from '@simplewebauthn/server/helpers';
+import { type Context, Hono, type MiddlewareHandler } from 'hono';
+import { z } from 'zod';
+import { BUDGET_PERIODS } from '../../db/schema';
+import { AppError } from '../../lib/errors';
+import type { Env } from '../../lib/http';
+import { logger } from '../../lib/logger';
+import { clientIpFrom, enforceLimit } from '../../lib/ratelimit';
+import { accountSettings } from '../accounts/kernel';
+import { accountAddressOf } from '../accounts/service';
+import {
+  type Actor,
+  Address,
+  type AuthEnv,
+  assertionSchema,
+  authLimit,
+  credentialSchema,
+  jsonBody,
+  readSession,
+  Signature,
+  startSession,
+} from '../auth/http';
+import {
+  authSettings,
+  loginWithWallet,
+  membershipsOf,
+  type Principal,
+  verifyNewPasskey,
+} from '../auth/service';
+import { QuoteBody, usdToMicros, view } from '../checkout/routes';
+import { createCheckout } from '../checkout/service';
+import { countryOf, peerOf } from '../fraud/geofence';
+import { API_SCOPES, authenticateKey, createApiKey, listApiKeys, revokeApiKey } from './apikeys';
+import {
+  approvalChallenge,
+  approveRequest,
+  createApprovalRequest,
+  emailHashOf,
+  getApprovalRequest,
+  liveStatus,
+  walletApprovalMessage,
+} from './approvals';
+import { assessOrgOrder, BUYER_ROLES } from './gate';
+import {
+  acceptInvite,
+  addMember,
+  createOrg,
+  getMember,
+  getOrg,
+  getPolicy,
+  listMembers,
+  listOrgOrders,
+  type NewCredential,
+  ORG_ID,
+  removeMember,
+  setPolicy,
+  setRole,
+} from './repository';
+
+// /v1/orgs: organizations, members, policy, approvals, org orders and API keys (spec sections 4 and 5). Every org
+// route first resolves who is acting: an API key (`Authorization: Bearer kst_...`, bound to one org) or a signed-in
+// member of that org. Mutations use POST so the browser console needs no extra CORS methods.
+
+/** Every org's API traffic together, per minute (on top of each key's own limit). */
+export const ORG_API_LIMIT_PER_MIN = 600;
+
+const usd = z.string().regex(/^\d{1,9}(\.\d{1,2})?$/);
+const roleIn = z.enum(['owner', 'approver', 'buyer', 'viewer']);
+
+const CreateOrgBody = z.object({
+  name: z.string().trim().min(1).max(120),
+  credential: credentialSchema,
+  bearer: z.boolean().default(false),
+});
+const AcceptBody = z.object({
+  code: z.string().max(64),
+  credential: credentialSchema,
+  bearer: z.boolean().default(false),
+});
+const AddMemberBody = z.object({
+  role: roleIn,
+  label: z.string().trim().max(80).default(''),
+  wallet: Address.optional(),
+});
+const RoleBody = z.object({ role: roleIn });
+const PolicyBody = z
+  .object({
+    maxPerCardUsd: usd.nullable().default(null),
+    budgetPeriod: z.enum(BUDGET_PERIODS).nullable().default(null),
+    budgetUsd: usd.nullable().default(null),
+    approvalThreshold: z.number().int().min(0).max(20).default(0),
+    approvalAboveUsd: usd.nullable().default(null),
+    allowedProducts: z
+      .array(z.string().regex(/^[a-z0-9-]{1,64}$/))
+      .max(100)
+      .nullable()
+      .default(null),
+    allowedRegions: z
+      .array(z.string().regex(/^([A-Z]{2}|GLOBAL)$/))
+      .max(250)
+      .nullable()
+      .default(null),
+    memoRequired: z.boolean().default(false),
+    costCenterRequired: z.boolean().default(false),
+  })
+  .strict()
+  .refine(
+    (p) => (p.budgetUsd === null) === (p.budgetPeriod === null),
+    'A budget needs both an amount and a period.',
+  );
+const OrgOrderFields = {
+  memo: z.string().trim().max(200).optional(),
+  costCenter: z.string().trim().max(64).optional(),
+};
+const ProposalBody = QuoteBody.extend(OrgOrderFields);
+const OrgQuoteBody = QuoteBody.extend({
+  ...OrgOrderFields,
+  approvalRequestId: z.string().max(64).optional(),
+});
+const ApproveBody = z.union([z.object({ assertion: assertionSchema }), z.object({ signature: Signature })]);
+const KeyBody = z.object({
+  name: z.string().trim().min(1).max(64),
+  scopes: z.array(z.enum(API_SCOPES)).min(1),
+  rateLimitPerMin: z.number().int().min(1).max(6000).optional(),
+});
+
+const micros = (v: string | null) => (v === null ? null : usdToMicros(v));
+const fromMicros = (v: bigint | null) => {
+  if (v === null) return null;
+  const cents = (v % 1_000_000n) / 10_000n;
+  return `${v / 1_000_000n}.${cents.toString().padStart(2, '0')}`;
+};
+
+/** Turns a new member's proof into a stored credential. Passkey: a fresh registration; wallet: a signed sign-in. */
+async function credentialFrom(
+  c: z.infer<typeof credentialSchema>,
+): Promise<{ cred: NewCredential; principal: Principal }> {
+  if (c.kind === 'passkey') {
+    const cred = await verifyNewPasskey(c.registration);
+    return { cred: { kind: 'passkey', cred }, principal: { kind: 'passkey', id: cred.credentialId } };
+  }
+  const principal = await loginWithWallet(c.message, c.signature as `0x${string}`);
+  return { cred: { kind: 'wallet', address: principal.id }, principal };
+}
+
+/** Who is acting on org :id. API keys are tried first; otherwise the session must be a member of that org. */
+const resolveActor: MiddlewareHandler<AuthEnv> = async (c, next) => {
+  const orgId = c.req.param('id') ?? '';
+  const key = (c.req.header('authorization') ?? '').match(/^Bearer\s+(kst_\S+)$/)?.[1];
+  if (key) {
+    const k = await authenticateKey(key);
+    if (!k) throw new AppError('UNAUTHENTICATED', 'This API key is not valid.');
+    if (k.orgId !== orgId) throw new AppError('FORBIDDEN', 'This API key belongs to another organization.');
+    await enforceLimit(c, 'apikey', k.keyId, k.rateLimit, 60);
+    await enforceLimit(c, 'apiorg', k.orgId, ORG_API_LIMIT_PER_MIN, 60);
+    c.set('actor', {
+      orgId,
+      memberId: k.memberId,
+      role: 'api',
+      via: 'api_key',
+      scopes: k.scopes,
+      keyId: k.keyId,
+    });
+    return next();
+  }
+  const principal = c.get('principal');
+  if (!principal) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
+  const m = ORG_ID.test(orgId) ? (await membershipsOf(principal)).find((x) => x.orgId === orgId) : undefined;
+  if (!m) throw new AppError('FORBIDDEN', 'You are not a member of this organization.');
+  c.set('actor', { orgId, memberId: m.memberId, role: m.role, via: 'session', scopes: [] });
+  return next();
+};
+
+/** Role guard. API keys pass only where `api` is listed and the key carries the scope. */
+function allow(c: Context<AuthEnv>, roles: Actor['role'][], scope?: string): Actor {
+  const a = c.get('actor');
+  if (!a) throw new AppError('UNAUTHENTICATED', 'Sign in first.');
+  if (a.via === 'api_key') {
+    if (!roles.includes('api'))
+      throw new AppError('FORBIDDEN', 'API keys cannot do this. Sign in as an owner.');
+    if (scope && !a.scopes.includes(scope))
+      throw new AppError('FORBIDDEN', `This API key needs the ${scope} scope for this.`);
+    return a;
+  }
+  if (!roles.includes(a.role))
+    throw new AppError('FORBIDDEN', 'Your role in this organization cannot do this.');
+  return a;
+}
+
+const MEMBERS: Actor['role'][] = ['owner', 'approver', 'buyer', 'viewer'];
+
+function policyView(p: NonNullable<Awaited<ReturnType<typeof getPolicy>>>) {
+  return {
+    maxPerCardUsd: fromMicros(p.maxPerCardMicros),
+    budgetPeriod: p.budgetPeriod,
+    budgetUsd: fromMicros(p.budgetMicros),
+    approvalThreshold: p.approvalThreshold,
+    approvalAboveUsd: fromMicros(p.approvalAboveMicros),
+    allowedProducts: p.allowedProducts,
+    allowedRegions: p.allowedRegions,
+    memoRequired: p.memoRequired,
+    costCenterRequired: p.costCenterRequired,
+    version: p.version,
+    updatedAt: p.updatedAt.toISOString(),
+  };
+}
+
+export function orgRoutes(app: Hono<Env>): void {
+  const r = new Hono<AuthEnv>();
+  r.use('/v1/orgs', async (c, next) => {
+    c.header('cache-control', 'no-store');
+    await next();
+  });
+  r.use('/v1/orgs/*', async (c, next) => {
+    c.header('cache-control', 'no-store');
+    await next();
+  });
+  r.use('/v1/orgs/*', readSession);
+  r.use('/v1/orgs/:id', resolveActor);
+  r.use('/v1/orgs/:id/*', resolveActor);
+
+  // ---------- organizations ----------
+
+  r.post('/v1/orgs', async (c) => {
+    await authLimit(c);
+    const b = await jsonBody(
+      c,
+      CreateOrgBody,
+      'Send an organization name and the owner passkey or wallet signature.',
+    );
+    const { cred, principal } = await credentialFrom(b.credential);
+    let accountAddress: string | null = null;
+    if (cred.kind === 'passkey' && accountSettings.enabled()) {
+      try {
+        accountAddress = await accountAddressOf(cred.cred);
+      } catch (err) {
+        logger.warn({ err: (err as Error).message }, 'org account address not read; it stays empty for now');
+      }
+    }
+    const { org, ownerId } = await createOrg({
+      name: b.name,
+      owner: cred,
+      accountAddress,
+      accountKind: accountAddress ? 'kernel' : null,
+    });
+    const session = await startSession(c, principal, b.bearer);
+    return c.json(
+      {
+        org: {
+          orgId: org.id,
+          name: org.name,
+          accountAddress: org.accountAddress,
+          accountKind: org.accountKind,
+        },
+        memberId: ownerId,
+        role: 'owner',
+        session,
+      },
+      201,
+    );
+  });
+
+  r.get('/v1/orgs/:id', async (c) => {
+    const a = allow(c, [...MEMBERS, 'api']);
+    const org = await getOrg(a.orgId);
+    if (!org) throw new AppError('NOT_FOUND', 'Organization not found.');
+    return c.json({
+      orgId: org.id,
+      name: org.name,
+      accountAddress: org.accountAddress,
+      accountKind: org.accountKind,
+      tier: org.tier,
+      createdAt: org.createdAt.toISOString(),
+      you: { memberId: a.memberId, role: a.role },
+    });
+  });
+
+  // ---------- members ----------
+
+  r.get('/v1/orgs/:id/members', async (c) => {
+    const a = allow(c, MEMBERS);
+    return c.json({ members: await listMembers(a.orgId) });
+  });
+
+  r.post('/v1/orgs/:id/members', async (c) => {
+    const a = allow(c, ['owner']);
+    const b = await jsonBody(
+      c,
+      AddMemberBody,
+      'Send a role, and a wallet address or nothing for an invite code.',
+    );
+    const added = await addMember({
+      orgId: a.orgId,
+      role: b.role,
+      label: b.label,
+      wallet: b.wallet,
+      addedBy: a.memberId,
+    });
+    return c.json(
+      {
+        memberId: added.memberId,
+        role: b.role,
+        status: added.inviteCode ? 'invited' : 'active',
+        inviteCode: added.inviteCode,
+        inviteExpiresAt: added.inviteExpiresAt?.toISOString() ?? null,
+      },
+      201,
+    );
+  });
+
+  r.post('/v1/orgs/:id/members/:memberId/role', async (c) => {
+    const a = allow(c, ['owner']);
+    const b = await jsonBody(c, RoleBody, 'Send the new role.');
+    await setRole(a.orgId, c.req.param('memberId'), b.role);
+    return c.json({ memberId: c.req.param('memberId'), role: b.role });
+  });
+
+  r.post('/v1/orgs/:id/members/:memberId/remove', async (c) => {
+    const a = allow(c, ['owner']);
+    await removeMember(a.orgId, c.req.param('memberId'));
+    return c.json({ memberId: c.req.param('memberId'), removed: true });
+  });
+
+  r.post('/v1/invites/accept', async (c) => {
+    c.header('cache-control', 'no-store');
+    await authLimit(c);
+    const b = await jsonBody(c, AcceptBody, 'Send the invite code and your passkey or wallet signature.');
+    const { cred, principal } = await credentialFrom(b.credential);
+    const m = await acceptInvite(b.code, cred);
+    const session = await startSession(c, principal, b.bearer);
+    return c.json({ ...m, session });
+  });
+
+  // ---------- policy ----------
+
+  r.get('/v1/orgs/:id/policy', async (c) => {
+    const a = allow(c, [...MEMBERS, 'api'], 'orders:read');
+    const p = await getPolicy(a.orgId);
+    if (!p) throw new AppError('NOT_FOUND', 'This organization has no policy yet.');
+    return c.json(policyView(p));
+  });
+
+  r.post('/v1/orgs/:id/policy', async (c) => {
+    const a = allow(c, ['owner']);
+    const b = await jsonBody(
+      c,
+      PolicyBody,
+      'The policy is not valid. Check the amounts, the budget period and the lists.',
+    );
+    const p = await setPolicy(
+      a.orgId,
+      {
+        maxPerCardMicros: micros(b.maxPerCardUsd),
+        budgetPeriod: b.budgetPeriod,
+        budgetMicros: micros(b.budgetUsd),
+        approvalThreshold: b.approvalThreshold,
+        approvalAboveMicros: micros(b.approvalAboveUsd),
+        allowedProducts: b.allowedProducts,
+        allowedRegions: b.allowedRegions,
+        memoRequired: b.memoRequired,
+        costCenterRequired: b.costCenterRequired,
+      },
+      a.memberId,
+    );
+    return c.json(policyView(p));
+  });
+
+  // ---------- orders ----------
+
+  r.get('/v1/orgs/:id/orders', async (c) => {
+    const a = allow(c, [...MEMBERS, 'api'], 'orders:read');
+    const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 50) || 50, 1), 200);
+    const beforeRaw = c.req.query('before');
+    const before = beforeRaw ? new Date(beforeRaw) : null;
+    if (before && Number.isNaN(before.getTime()))
+      throw new AppError('VALIDATION', 'before must be a date and time.');
+    return c.json({ orders: await listOrgOrders(a.orgId, { limit, before }) });
+  });
+
+  r.post('/v1/orgs/:id/checkout/quote', async (c) => {
+    const a = allow(c, ['owner', 'buyer', 'api'], 'orders:write');
+    const b = await jsonBody(c, OrgQuoteBody, 'Invalid checkout request.');
+    const order = await createCheckout({
+      buyer: b.buyer as `0x${string}`,
+      productId: b.productId,
+      amountMicros: usdToMicros(b.amountUsd),
+      recipientEmail: b.recipientEmail,
+      cardholderName: b.cardholderName,
+      payWith: b.payWith,
+      ip: clientIpFrom(c, peerOf(c)) || null,
+      country: countryOf(c),
+      org: {
+        orgId: a.orgId,
+        memberId: a.memberId,
+        memo: b.memo,
+        costCenter: b.costCenter,
+        approvalRequestId: b.approvalRequestId,
+      },
+    });
+    return c.json({ ...view(order), orgId: a.orgId }, 201);
+  });
+
+  // ---------- approvals ----------
+
+  r.post('/v1/orgs/:id/approvals', async (c) => {
+    const a = allow(c, ['owner', 'buyer', 'api'], 'orders:write');
+    if (!BUYER_ROLES.has(a.role))
+      throw new AppError('FORBIDDEN', 'Your role cannot place orders for this organization.');
+    const b = await jsonBody(c, ProposalBody, 'Invalid order proposal.');
+    const proposal = {
+      orgId: a.orgId,
+      memberId: a.memberId,
+      productId: b.productId,
+      amountMicros: usdToMicros(b.amountUsd),
+      recipientEmail: b.recipientEmail,
+      buyer: b.buyer,
+      payWith: b.payWith,
+      memo: b.memo ?? null,
+      costCenter: b.costCenter ?? null,
+    };
+    const { decision, subjectHash } = await assessOrgOrder(proposal);
+    if (decision.decision === 'refuse') throw new AppError('FORBIDDEN', decision.reason);
+    if (decision.decision === 'allow') return c.json({ decision: 'allow', subjectHash });
+    const req = await createApprovalRequest({
+      orgId: a.orgId,
+      kind: 'order',
+      subjectHash,
+      requestedBy: a.memberId,
+      totalMicros: decision.totalMicros,
+      threshold: decision.n,
+      summary: {
+        productId: b.productId,
+        amountMicros: proposal.amountMicros.toString(),
+        recipientEmailHash: emailHashOf(b.recipientEmail),
+        buyer: b.buyer.toLowerCase(),
+        payWith: b.payWith,
+        memo: proposal.memo,
+        costCenter: proposal.costCenter,
+      },
+    });
+    return c.json(
+      {
+        decision: 'needs_approval',
+        approvalRequestId: req.id,
+        subjectHash,
+        threshold: decision.n,
+        approvers: decision.m,
+        expiresAt: req.expiresAt.toISOString(),
+      },
+      201,
+    );
+  });
+
+  r.get('/v1/orgs/:id/approvals/:requestId', async (c) => {
+    const a = allow(c, [...MEMBERS, 'api'], 'orders:read');
+    const found = await getApprovalRequest(a.orgId, c.req.param('requestId'));
+    if (!found) throw new AppError('NOT_FOUND', 'Approval request not found.');
+    const q = found.request;
+    return c.json({
+      approvalRequestId: q.id,
+      kind: q.kind,
+      status: liveStatus(q),
+      threshold: q.threshold,
+      approvals: found.approvals.map((x) => ({ memberId: x.memberId, kind: x.kind, at: x.ts.toISOString() })),
+      subjectHash: q.subjectHash,
+      totalMicros: q.totalMicros.toString(),
+      summary: q.summary,
+      requestedBy: q.requestedBy,
+      challenge: approvalChallenge(q),
+      walletMessage: walletApprovalMessage(q),
+      orderId: q.orderId,
+      expiresAt: q.expiresAt.toISOString(),
+    });
+  });
+
+  /** WebAuthn options whose challenge is the approval challenge, limited to the approver's own passkeys. */
+  r.post('/v1/orgs/:id/approvals/:requestId/options', async (c) => {
+    const a = allow(c, ['owner', 'approver']);
+    const found = await getApprovalRequest(a.orgId, c.req.param('requestId'));
+    if (!found) throw new AppError('NOT_FOUND', 'Approval request not found.');
+    const rpId = authSettings.rpId();
+    if (!rpId) throw new AppError('NO_CAPACITY', 'Passkey sign-in is not set up yet.');
+    const me = (await listMembers(a.orgId)).find((m) => m.memberId === a.memberId);
+    const mine = me?.credentials.filter((x) => x.kind === 'passkey') ?? [];
+    const options = await generateAuthenticationOptions({
+      rpID: rpId,
+      challenge: isoBase64URL.toBuffer(approvalChallenge(found.request)),
+      allowCredentials: mine.map((x) => ({ id: x.id })),
+      userVerification: 'required',
+    });
+    return c.json(options);
+  });
+
+  r.post('/v1/orgs/:id/approvals/:requestId/approve', async (c) => {
+    const a = allow(c, ['owner', 'approver']);
+    const b = await jsonBody(c, ApproveBody, 'Send your passkey response or wallet signature.');
+    const member = await getMember(a.orgId, a.memberId);
+    if (!member) throw new AppError('FORBIDDEN', 'You are not an active member of this organization.');
+    const result = await approveRequest({
+      orgId: a.orgId,
+      requestId: c.req.param('requestId'),
+      member,
+      proof:
+        'assertion' in b
+          ? { kind: 'passkey', assertion: b.assertion }
+          : { kind: 'wallet', signature: b.signature as `0x${string}` },
+    });
+    return c.json({ approvalRequestId: c.req.param('requestId'), ...result });
+  });
+
+  // ---------- API keys (owners, signed in; never with an API key) ----------
+
+  r.post('/v1/orgs/:id/api-keys', async (c) => {
+    const a = allow(c, ['owner']);
+    const b = await jsonBody(c, KeyBody, 'Send a key name and its scopes.');
+    const k = await createApiKey({
+      orgId: a.orgId,
+      name: b.name,
+      scopes: b.scopes,
+      rateLimitPerMin: b.rateLimitPerMin,
+      createdBy: a.memberId,
+    });
+    return c.json(
+      { ...k, notice: 'Copy this key now. Kestrel does not keep it and cannot show it again.' },
+      201,
+    );
+  });
+
+  r.get('/v1/orgs/:id/api-keys', async (c) => {
+    const a = allow(c, ['owner']);
+    return c.json({ keys: await listApiKeys(a.orgId) });
+  });
+
+  r.post('/v1/orgs/:id/api-keys/:keyId/revoke', async (c) => {
+    const a = allow(c, ['owner']);
+    return c.json(await revokeApiKey(a.orgId, c.req.param('keyId')));
+  });
+
+  app.route('/', r);
+}

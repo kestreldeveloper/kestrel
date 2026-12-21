@@ -255,3 +255,318 @@ export const receipts = pgTable(
     index('receipts_relay_request_id_idx').on(t.relayRequestId),
   ],
 );
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Organizations (spec sections 4, 5 and 8, the orgs lane): orgs, members and their sign-in credentials, spending
+// policies, approval requests and approvals, API keys, sessions, and the tables the bulk and webhook lane fills
+// (webhook_endpoints, batches, batch_rows). No email of a member is required; recipient emails are only ever hashed.
+
+export const MEMBER_ROLES = ['owner', 'approver', 'buyer', 'viewer', 'api'] as const;
+export type MemberRole = (typeof MEMBER_ROLES)[number];
+export const memberRole = pgEnum('member_role', MEMBER_ROLES);
+export const credentialKind = pgEnum('credential_kind', ['passkey', 'wallet']);
+export const BUDGET_PERIODS = ['day', 'week', 'month'] as const;
+export const budgetPeriod = pgEnum('budget_period', BUDGET_PERIODS);
+export const APPROVAL_STATUSES = ['pending', 'approved', 'used', 'refused', 'expired'] as const;
+export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
+export const approvalStatus = pgEnum('approval_status', APPROVAL_STATUSES);
+
+export const orgs = pgTable('orgs', {
+  /** org_ + 32 hex. */
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  /** The org's smart account (Kernel v3.1 passkey account) or Safe on Robinhood Chain, lower case; null until known. */
+  accountAddress: text('account_address'),
+  accountKind: text('account_kind', { enum: ['kernel', 'safe'] }),
+  tier: text('tier').notNull().default('standard'),
+  createdAt: ts('created_at').notNull().defaultNow(),
+});
+
+export const orgMembers = pgTable(
+  'org_members',
+  {
+    /** mem_ + 32 hex. */
+    id: text('id').primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id),
+    role: memberRole('role').notNull(),
+    /** A label the owner chose (not an email). */
+    label: text('label').notNull().default(''),
+    /** A pending invite: sha256 of the one-time code; cleared when the invite is accepted. */
+    inviteHash: text('invite_hash'),
+    inviteExpiresAt: ts('invite_expires_at'),
+    addedBy: text('added_by'),
+    addedAt: ts('added_at').notNull().defaultNow(),
+    removedAt: ts('removed_at'),
+  },
+  (t) => [index('org_members_org_idx').on(t.orgId), uniqueIndex('org_members_invite_uq').on(t.inviteHash)],
+);
+
+/** How a member signs: a passkey (P-256 public key) or a wallet address. The same passkey or wallet may sit in many orgs. */
+export const memberCredentials = pgTable(
+  'member_credentials',
+  {
+    id: bigserial('id', { mode: 'bigint' }).primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id),
+    memberId: text('member_id')
+      .notNull()
+      .references(() => orgMembers.id),
+    kind: credentialKind('kind').notNull(),
+    /** Passkey: the WebAuthn credential id (base64url) and the uncompressed P-256 key as two 32-byte hex words. */
+    credentialId: text('credential_id'),
+    pubX: text('pub_x'),
+    pubY: text('pub_y'),
+    rpId: text('rp_id'),
+    /** Last seen signature counter (0 for authenticators that do not count). */
+    counter: integer('counter').notNull().default(0),
+    /** Wallet: lower case address. */
+    walletAddress: text('wallet_address'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('member_credentials_org_passkey_uq').on(t.orgId, t.credentialId),
+    uniqueIndex('member_credentials_org_wallet_uq').on(t.orgId, t.walletAddress),
+    index('member_credentials_credential_idx').on(t.credentialId),
+    index('member_credentials_wallet_idx').on(t.walletAddress),
+    index('member_credentials_member_idx').on(t.memberId),
+  ],
+);
+
+/** One spending policy per org. Null limits mean no limit of that kind; an org without a row may not buy (fail closed). */
+export const orgPolicies = pgTable('org_policies', {
+  orgId: text('org_id')
+    .primaryKey()
+    .references(() => orgs.id),
+  /** Most one card may carry (face value, USD micros). */
+  maxPerCardMicros: micros('max_per_card_micros'),
+  budgetPeriod: budgetPeriod('budget_period'),
+  /** Most the org may spend in one budget period (face value, USD micros, UTC periods). */
+  budgetMicros: micros('budget_micros'),
+  /** n of the n-of-m approval rule (m is the org's live owner and approver count); 0 means no approval needed. */
+  approvalThreshold: integer('approval_threshold').notNull().default(0),
+  /** Orders at or under this total need no approval; null means every order needs the n approvals. */
+  approvalAboveMicros: micros('approval_above_micros'),
+  /** Product ids and regions allowed; null means any. */
+  allowedProducts: jsonb('allowed_products').$type<string[] | null>(),
+  allowedRegions: jsonb('allowed_regions').$type<string[] | null>(),
+  memoRequired: boolean('memo_required').notNull().default(false),
+  costCenterRequired: boolean('cost_center_required').notNull().default(false),
+  version: integer('version').notNull().default(0),
+  updatedBy: text('updated_by'),
+  updatedAt: ts('updated_at').notNull().defaultNow(),
+});
+
+/** An order or batch waiting for approvers. subject_hash binds every approval to the exact proposal. */
+export const approvalRequests = pgTable(
+  'approval_requests',
+  {
+    /** apr_ + 32 hex. */
+    id: text('id').primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id),
+    kind: text('kind', { enum: ['order', 'batch'] }).notNull(),
+    subjectHash: text('subject_hash').notNull(),
+    requestedBy: text('requested_by')
+      .notNull()
+      .references(() => orgMembers.id),
+    totalMicros: micros('total_micros').notNull(),
+    threshold: integer('threshold').notNull(),
+    status: approvalStatus('status').notNull().default('pending'),
+    /** The proposal as shown to approvers (product, amount, memo, cost center; the recipient email only as a hash). */
+    summary: jsonb('summary').notNull().default({}),
+    batchId: text('batch_id'),
+    /** Set when the approved request was spent on an order. */
+    orderId: text('order_id'),
+    usedAt: ts('used_at'),
+    expiresAt: ts('expires_at').notNull(),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [
+    index('approval_requests_org_idx').on(t.orgId),
+    uniqueIndex('approval_requests_order_uq').on(t.orderId),
+  ],
+);
+
+/** One approval per approver per request: a passkey assertion (or wallet signature) over the request's challenge. */
+export const approvals = pgTable(
+  'approvals',
+  {
+    id: bigserial('id', { mode: 'bigint' }).primaryKey(),
+    requestId: text('request_id')
+      .notNull()
+      .references(() => approvalRequests.id),
+    memberId: text('member_id')
+      .notNull()
+      .references(() => orgMembers.id),
+    kind: credentialKind('kind').notNull(),
+    /** The base64url challenge that was signed (derived from the request id and subject hash). */
+    challenge: text('challenge').notNull(),
+    /** Passkey credential id, or the wallet address. */
+    signer: text('signer').notNull(),
+    /** The signature as received: the WebAuthn assertion response, or { signature } for a wallet. */
+    sig: jsonb('sig').notNull(),
+    ts: ts('ts').notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('approvals_request_member_uq').on(t.requestId, t.memberId)],
+);
+
+/** Org-scoped API keys. Only a sha256 of the key and its first characters are kept; the key is shown once. */
+export const apiKeys = pgTable(
+  'api_keys',
+  {
+    /** key_ + 32 hex. */
+    id: text('id').primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id),
+    /** The org member (role api) that acts for this key. */
+    memberId: text('member_id')
+      .notNull()
+      .references(() => orgMembers.id),
+    name: text('name').notNull().default(''),
+    /** kst_ plus the first 8 characters of the secret part: enough to tell keys apart, never enough to use one. */
+    prefix: text('prefix').notNull(),
+    hash: text('hash').notNull(),
+    scopes: jsonb('scopes').$type<string[]>().notNull(),
+    /** Requests per minute for this key. */
+    rateLimit: integer('rate_limit').notNull(),
+    createdBy: text('created_by'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+    lastUsedAt: ts('last_used_at'),
+    revokedAt: ts('revoked_at'),
+  },
+  (t) => [
+    uniqueIndex('api_keys_hash_uq').on(t.hash),
+    index('api_keys_prefix_idx').on(t.prefix),
+    index('api_keys_org_idx').on(t.orgId),
+  ],
+);
+
+/** Sign-in sessions (passkey or wallet). Only the sha256 of the token is stored. */
+export const authSessions = pgTable(
+  'auth_sessions',
+  {
+    id: bigserial('id', { mode: 'bigint' }).primaryKey(),
+    tokenHash: text('token_hash').notNull(),
+    kind: credentialKind('kind').notNull(),
+    /** Passkey credential id or lower case wallet address. */
+    principal: text('principal').notNull(),
+    ipHash: text('ip_hash'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+    expiresAt: ts('expires_at').notNull(),
+  },
+  (t) => [
+    uniqueIndex('auth_sessions_token_uq').on(t.tokenHash),
+    index('auth_sessions_expires_idx').on(t.expiresAt),
+  ],
+);
+
+/** Outgoing webhooks (filled by the webhooks lane). The signing secret is kept encrypted; its hash finds duplicates. */
+export const webhookEndpoints = pgTable(
+  'webhook_endpoints',
+  {
+    /** whk_ + 32 hex. */
+    id: text('id').primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id),
+    url: text('url').notNull(),
+    secretHash: text('secret_hash').notNull(),
+    secretEnc: text('secret_enc').notNull(),
+    events: jsonb('events').$type<string[]>().notNull(),
+    active: boolean('active').notNull().default(true),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [index('webhook_endpoints_org_idx').on(t.orgId)],
+);
+
+/** A bulk CSV order (filled by the bulk lane). */
+export const batches = pgTable(
+  'batches',
+  {
+    /** bat_ + 32 hex. */
+    id: text('id').primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id),
+    createdBy: text('created_by').references(() => orgMembers.id),
+    csvHash: text('csv_hash').notNull(),
+    rows: integer('rows').notNull().default(0),
+    ok: integer('ok').notNull().default(0),
+    failed: integer('failed').notNull().default(0),
+    totalMicros: micros('total_micros').notNull().default(sql`0`),
+    status: text('status', {
+      enum: [
+        'draft',
+        'validated',
+        'awaiting_approval',
+        'approved',
+        'paying',
+        'fulfilling',
+        'completed',
+        'failed',
+      ],
+    })
+      .notNull()
+      .default('draft'),
+    approvalRequestId: text('approval_request_id'),
+    reportRef: text('report_ref'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+    updatedAt: ts('updated_at').notNull().defaultNow(),
+  },
+  (t) => [index('batches_org_idx').on(t.orgId), uniqueIndex('batches_org_csv_uq').on(t.orgId, t.csvHash)],
+);
+
+/** One CSV row of a batch. The recipient email is only hashed here. */
+export const batchRows = pgTable(
+  'batch_rows',
+  {
+    id: bigserial('id', { mode: 'bigint' }).primaryKey(),
+    batchId: text('batch_id')
+      .notNull()
+      .references(() => batches.id),
+    rowNo: integer('row_no').notNull(),
+    emailHash: text('email_hash').notNull(),
+    amountMicros: micros('amount_micros').notNull(),
+    productId: text('product_id'),
+    name: text('name'),
+    memo: text('memo'),
+    costCenter: text('cost_center'),
+    status: text('status', {
+      enum: ['pending', 'invalid', 'invoiced', 'paid', 'fulfilled', 'failed', 'review', 'refunded'],
+    })
+      .notNull()
+      .default('pending'),
+    error: text('error'),
+    orderId: text('order_id'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('batch_rows_batch_row_uq').on(t.batchId, t.rowNo),
+    index('batch_rows_order_idx').on(t.orderId),
+  ],
+);
+
+/** What an org order carries beyond the buyer path (orders.org_id holds the org). */
+export const orgOrders = pgTable(
+  'org_orders',
+  {
+    orderId: text('order_id').primaryKey(),
+    orgId: text('org_id')
+      .notNull()
+      .references(() => orgs.id),
+    memberId: text('member_id')
+      .notNull()
+      .references(() => orgMembers.id),
+    amountMicros: micros('amount_micros').notNull(),
+    memo: text('memo'),
+    costCenter: text('cost_center'),
+    approvalRequestId: text('approval_request_id'),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [index('org_orders_org_created_idx').on(t.orgId, t.createdAt)],
+);

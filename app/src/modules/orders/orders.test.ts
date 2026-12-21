@@ -35,7 +35,14 @@ import type { RelayRequestState } from '../relay/client';
 import { advanceOrder, orderDeps, orderSettings } from './advance';
 import { drainProviderEvents, EVENTS_LIST } from './events';
 import { checkLanded, checkNativeLanded, type ReceiptView, type TxView } from './landed';
+import { markDelivered } from './owner';
 import { refundPlan } from './refund';
+import {
+  type RelayStatusDetail,
+  relayRefundDeps,
+  settleRelayRefund,
+  sweepRelayRefunds,
+} from './relay-refund';
 import {
   getOrder,
   recordBuiltOrder,
@@ -45,7 +52,7 @@ import {
   submitTx,
   transition,
 } from './repository';
-import { assertTransition, IllegalTransition, TRANSITIONS } from './states';
+import { assertTransition, IllegalTransition, RELAY_REFUND_ONLY, TRANSITIONS } from './states';
 import { ABANDON_AFTER_MS, getTopupStatus, pollTopup, pollTopups } from './topups';
 import { closeOrdersQueue, enqueueAdvance, ORDERS_PREFIX, ORDERS_QUEUE, startOrderWorker } from './worker';
 
@@ -178,6 +185,9 @@ const issueCalls: { invoiceId: string; idemKey: string }[] = [];
 let issueImpl: CardProvider['issue'] = (invoiceId, idemKey) => mockProvider.issue(invoiceId, idemKey);
 
 const original = { ...orderDeps };
+const originalRelayRefund = { ...relayRefundDeps };
+let relayDetail: RelayStatusDetail | null = null;
+const SOLVER = '0xf70da97812cb96acdf810712aa562db8dfa3dbef' as const;
 
 beforeAll(async () => {
   await runMigrations(config.DATABASE_URL);
@@ -214,6 +224,9 @@ beforeEach(async () => {
     },
   });
   orderDeps.relayStatus = async () => relayState;
+  relayDetail = null;
+  relayRefundDeps.status = async () => relayDetail;
+  relayRefundDeps.solvers = async () => [SOLVER];
   orderDeps.now = () => now();
   orderDeps.alert = async (key, level) => {
     alerts.push({ key, level });
@@ -230,6 +243,7 @@ beforeEach(async () => {
 
 afterAll(async () => {
   Object.assign(orderDeps, original);
+  Object.assign(relayRefundDeps, originalRelayRefund);
   await closeOrdersQueue();
   await closeDb();
   await closeRedis();
@@ -268,17 +282,28 @@ describe('state machine', () => {
       for (const to of all) {
         const legal = TRANSITIONS[from].includes(to);
         const actor = from === 'review' ? 'owner' : 'worker';
-        if (legal) expect(() => assertTransition(from, to, actor)).not.toThrow();
-        else expect(() => assertTransition(from, to, actor)).toThrow(IllegalTransition);
+        const proof = { relayRefund: RELAY_REFUND_ONLY.has(`${from}>${to}`) };
+        if (legal) expect(() => assertTransition(from, to, actor, proof)).not.toThrow();
+        else expect(() => assertTransition(from, to, actor, proof)).toThrow(IllegalTransition);
       }
   });
   test('terminal states have no exits', () => {
     for (const s of ['fulfilled', 'refunded', 'expired'] as const) expect(TRANSITIONS[s]).toEqual([]);
   });
-  test('only the owner leaves review', () => {
+  test('only the owner leaves review (the worker only to refunded, with a matched Relay refund)', () => {
     for (const to of ['refunded', 'paid', 'fulfilled'] as const) {
       expect(() => assertTransition('review', to, 'worker')).toThrow('owner only');
       expect(() => assertTransition('review', to, 'owner')).not.toThrow();
+    }
+    expect(() => assertTransition('review', 'refunded', 'worker', { relayRefund: true })).not.toThrow();
+    for (const to of ['paid', 'fulfilled'] as const)
+      expect(() => assertTransition('review', to, 'worker', { relayRefund: true })).toThrow('owner only');
+  });
+  test('landed or bridged -> refunded needs a matched Relay refund, whoever asks', () => {
+    for (const from of ['landed', 'bridged'] as const) {
+      expect(() => assertTransition(from, 'refunded', 'worker')).toThrow('matched Relay refund');
+      expect(() => assertTransition(from, 'refunded', 'owner')).toThrow('matched Relay refund');
+      expect(() => assertTransition(from, 'refunded', 'worker', { relayRefund: true })).not.toThrow();
     }
   });
   test('every legal move works in the database and writes an audit row', async () => {
@@ -1005,7 +1030,13 @@ describe('worker', () => {
       const keys = await getRedis().keys(`${ORDERS_PREFIX}:${ORDERS_QUEUE}:*`);
       expect(keys.length).toBeGreaterThan(0);
       const schedulers = await getRedis().zrange(`${ORDERS_PREFIX}:${ORDERS_QUEUE}:repeat`, '0', '-1');
-      expect(schedulers.sort()).toEqual(['orders-provider-events', 'orders-sweep', 'orders-topups']);
+      expect(schedulers.sort()).toEqual([
+        'orders-provider-events',
+        'orders-sweep',
+        'orders-topups',
+        'settlement-reconcile',
+        'settlement-relay-refunds',
+      ]);
     } finally {
       await w.close();
     }
@@ -1070,5 +1101,228 @@ describe('owner refund', () => {
     const f = await inReview();
     relayState = 'success';
     expect(await advanceOrder(f.order.orderId)).toBe('review');
+  });
+});
+
+// ---------- Relay refund matching (spec section 6) ----------
+
+describe('Relay refund matching', () => {
+  async function landedWithRefund(
+    o: { amount?: bigint; from?: string; linked?: boolean; payWith?: 'USDG' | 'ETH' } = {},
+  ): Promise<{ f: Fixture; refundTx: Hex; depositTx: Hex }> {
+    const f = await makeOrder({ payWith: o.payWith });
+    relayState = 'pending';
+    let depositTx: Hex;
+    if (o.payWith === 'ETH') {
+      await recordBuiltOrder(f.order);
+      depositTx = hash32(`tx-${f.order.orderId}`);
+      await submitTx(f.order.orderId, [depositTx, hash32(`fee-${f.order.orderId}`)]);
+      await transition(f.order.orderId, 'built', 'landed', { actor: 'worker' });
+    } else {
+      depositTx = await builtAndSubmitted(f, ok(goodLogs(f)));
+      expect(await advanceOrder(f.order.orderId)).toBe('landed');
+    }
+    const refundTx = hash32(`refund-${f.order.orderId}`);
+    chainReceipts.set(refundTx, ok([transferLog(USDG, o.from ?? DEPOSITORY, BUYER, o.amount ?? f.amountIn)]));
+    relayState = 'refund';
+    relayDetail = {
+      status: 'refund',
+      inTxHashes: o.linked === false ? [hash32('someone-else')] : [depositTx],
+      txHashes: [refundTx],
+      originChainId: 4663,
+      refundFailReason: null,
+    };
+    return { f, refundTx, depositTx };
+  }
+
+  test('matched (Relay status refund, exact USDG back from the depository, linked): refunded once, with ledger', async () => {
+    const { f, refundTx } = await landedWithRefund();
+    const id = f.order.orderId;
+    expect(await advanceOrder(id)).toBe('refunded');
+    const [r] = await getDb().select().from(refunds).where(eq(refunds.orderId, id));
+    expect(r?.source).toBe('relay');
+    expect(r?.amount).toBe(f.amountIn);
+    expect(r?.txHash).toBe(refundTx);
+    const ledger = await getDb().select().from(ledgerEntries).where(eq(ledgerEntries.orderId, id));
+    const net = (acct: string) =>
+      ledger.filter((l) => l.account === acct).reduce((s, l) => s + l.debit - l.credit, 0n);
+    expect(net('relay_in_flight')).toBe(0n);
+    expect(net('buyer')).toBe(-f.fee); // the deposit came back; the Kestrel fee stays with the fee Safe
+    expect(net('fee_safe')).toBe(f.fee);
+    const audit = await getDb().select().from(auditLog).where(eq(auditLog.orderId, id));
+    expect(audit.some((a) => a.actor === 'worker' && a.toStatus === 'refunded')).toBe(true);
+    // again: nothing more happens
+    expect((await settleRelayRefund(id)).reason).toBe('not_matchable_status');
+    expect((await getDb().select().from(refunds)).length).toBe(1);
+  });
+
+  test('a solver address from Relay counts as a Relay address', async () => {
+    const { f } = await landedWithRefund({ from: SOLVER });
+    expect(await advanceOrder(f.order.orderId)).toBe('refunded');
+  });
+
+  for (const [name, o, why] of [
+    ['an amount net of refund gas (not exact)', { amount: 52_329_999n }, 'no_exact_transfer'],
+    ['USDG from an address that is not Relay', { from: OTHER }, 'no_exact_transfer'],
+    ['a refund not linked to our deposit', { linked: false }, 'deposit_not_linked'],
+    ['an ETH order (no log to check)', { payWith: 'ETH' as const }, 'eth_not_matched'],
+  ] as const)
+    test(`${name}: stays in review`, async () => {
+      const { f } = await landedWithRefund(o);
+      expect(await advanceOrder(f.order.orderId)).toBe('review');
+      const row = await getOrder(f.order.orderId);
+      expect(row?.reviewReason).toBe('relay_refund');
+      const audit = await getDb().select().from(auditLog).where(eq(auditLog.orderId, f.order.orderId));
+      expect(audit.some((a) => (a.detail as { match?: string }).match === why)).toBe(true);
+      expect((await getDb().select().from(refunds)).length).toBe(0);
+    });
+
+  test('Relay says the refund failed, or the status is unreadable: stays in review', async () => {
+    const { f } = await landedWithRefund();
+    if (relayDetail) relayDetail.refundFailReason = 'AMOUNT_TOO_LOW_TO_REFUND';
+    expect(await advanceOrder(f.order.orderId)).toBe('review');
+    relayDetail = null;
+    expect((await settleRelayRefund(f.order.orderId)).reason).toBe('status_unreadable');
+    expect(await status(f.order.orderId)).toBe('review');
+  });
+
+  test('one refund transfer is recorded once: a second order claiming it stays in review', async () => {
+    const a = await landedWithRefund();
+    expect(await advanceOrder(a.f.order.orderId)).toBe('refunded');
+    const b = await landedWithRefund();
+    if (relayDetail) relayDetail.txHashes = [a.refundTx];
+    expect(await advanceOrder(b.f.order.orderId)).toBe('review');
+    expect((await getDb().select().from(refunds)).length).toBe(1);
+    expect(alerts.some((x) => x.key === `order-review:${b.f.order.orderId}` && x.level === 'critical')).toBe(
+      true,
+    );
+  });
+
+  test('a review order closes later when the refund shows up (sweep), crediting what the ledger moved', async () => {
+    const { f } = await landedWithRefund();
+    const saved = relayDetail;
+    relayDetail = null; // not visible yet
+    expect(await advanceOrder(f.order.orderId)).toBe('review');
+    relayDetail = saved;
+    expect(await sweepRelayRefunds()).toEqual({ checked: 1, refunded: 1 });
+    expect(await status(f.order.orderId)).toBe('refunded');
+    expect(await sweepRelayRefunds()).toEqual({ checked: 0, refunded: 0 });
+  });
+
+  test('bridged then review: the refund credits provider_invoice', async () => {
+    const f = await makeOrder();
+    await toBridged(f);
+    const id = f.order.orderId;
+    await transition(id, 'bridged', 'review', { actor: 'worker', reason: 'relay_refund' });
+    const refundTx = hash32(`refund-${id}`);
+    chainReceipts.set(refundTx, ok([transferLog(USDG, DEPOSITORY, BUYER, f.amountIn)]));
+    relayDetail = {
+      status: 'refund',
+      inTxHashes: [hash32(`tx-${id}`)],
+      txHashes: [refundTx],
+      originChainId: 4663,
+      refundFailReason: null,
+    };
+    expect((await settleRelayRefund(id)).status).toBe('refunded');
+    const rows = await getDb().select().from(ledgerEntries).where(eq(ledgerEntries.orderId, id));
+    const credit = rows.find((r) => r.entryRef === `relay-refund:${id}` && r.credit > 0n);
+    expect(credit?.account).toBe('provider_invoice');
+  });
+});
+
+// ---------- review exit: the Provider delivered late ----------
+
+describe('owner exit: Provider delivered late', () => {
+  async function stuckLanded(): Promise<Fixture> {
+    const f = await makeOrder();
+    await builtAndSubmitted(f, ok(goodLogs(f)));
+    expect(await advanceOrder(f.order.orderId)).toBe('landed');
+    now = () => Date.now() + (orderSettings.stuckSec + 5) * 1000;
+    expect(await advanceOrder(f.order.orderId)).toBe('review');
+    now = () => Date.now();
+    return f;
+  }
+  async function issueFailedTwice(): Promise<Fixture> {
+    const f = await makeOrder();
+    await toBridged(f);
+    await mockControl.markPaid(f.order.invoiceId);
+    issueImpl = async () => {
+      throw new ProviderError('unknown', 'unavailable');
+    };
+    expect(await advanceOrder(f.order.orderId)).toBe('paid');
+    expect(await advanceOrder(f.order.orderId)).toBe('review');
+    issueImpl = (invoiceId, idemKey) => mockProvider.issue(invoiceId, idemKey);
+    return f;
+  }
+
+  test('invoice not paid at the Provider: refused, nothing changes', async () => {
+    const f = await stuckLanded();
+    await expect(markDelivered(f.order.orderId, { reason: 'Provider says delivered' })).rejects.toThrow(
+      'not paid',
+    );
+    expect(await status(f.order.orderId)).toBe('review');
+  });
+
+  test('invoice paid, no card yet: back to paid with a fresh issue budget, bridge posted, worker fulfils', async () => {
+    const f = await stuckLanded();
+    const id = f.order.orderId;
+    await mockControl.markPaid(f.order.invoiceId);
+    const r = await markDelivered(id, { reason: 'Relay was slow; the Provider confirmed payment' });
+    expect(r.order.status).toBe('paid');
+    expect(r.order.issueAttempts).toBe(0);
+    const refs = (await getDb().select().from(ledgerEntries).where(eq(ledgerEntries.orderId, id))).map(
+      (l) => l.entryRef.split(':')[0],
+    );
+    expect(refs).toContain('bridge');
+    expect(await advanceOrder(id)).toBe('fulfilled');
+    const audit = await getDb().select().from(auditLog).where(eq(auditLog.orderId, id));
+    const exit = audit.find((a) => a.actor === 'owner' && a.toStatus === 'paid');
+    expect((exit?.detail as { exit?: string } | undefined)?.exit).toBe('provider_delivered_late');
+  });
+
+  test('issue counter spent, Provider made the card after all: the worker does not bounce it back', async () => {
+    const f = await issueFailedTwice();
+    const id = f.order.orderId;
+    expect((await getOrder(id))?.issueAttempts).toBe(2);
+    const r = await markDelivered(id, { reason: 'Provider issued late' });
+    expect(r.order.status).toBe('paid');
+    expect(await advanceOrder(id)).toBe('fulfilled');
+  });
+
+  test('card delivered at the Provider: straight to fulfilled with the card on record', async () => {
+    const f = await issueFailedTwice();
+    const id = f.order.orderId;
+    const { cardId } = await mockProvider.issue(f.order.invoiceId, id);
+    await mockControl.deliver(cardId, '1234');
+    const r = await markDelivered(id, { reason: 'Provider delivered late', providerCardId: cardId });
+    expect(r.order.status).toBe('fulfilled');
+    const [card] = await getDb().select().from(cards).where(eq(cards.orderId, id));
+    expect(card?.providerCardId).toBe(cardId);
+    expect(card?.status).toBe('delivered');
+    expect(card?.last4).toBe('1234');
+  });
+
+  test('a failed card, an order not in review, or no reason: refused', async () => {
+    const f = await issueFailedTwice();
+    const id = f.order.orderId;
+    const { cardId } = await mockProvider.issue(f.order.invoiceId, id);
+    await mockControl.failCard(cardId);
+    await expect(markDelivered(id, { reason: 'x', providerCardId: cardId })).rejects.toThrow('failed');
+    await expect(markDelivered(id, { reason: '  ' })).rejects.toThrow('reason');
+    const g = await makeOrder();
+    await recordBuiltOrder(g.order);
+    await expect(markDelivered(g.order.orderId, { reason: 'x' })).rejects.toThrow('not review');
+    expect(await status(id)).toBe('review');
+  });
+
+  test('no landed payment of ours on record: refused', async () => {
+    const f = await makeOrder();
+    await recordBuiltOrder(f.order);
+    await transition(f.order.orderId, 'built', 'review', {
+      actor: 'worker',
+      reason: 'paid_without_landed_payment',
+    });
+    await mockControl.markPaid(f.order.invoiceId);
+    await expect(markDelivered(f.order.orderId, { reason: 'x' })).rejects.toThrow('No landed payment');
   });
 });

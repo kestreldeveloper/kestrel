@@ -5,6 +5,7 @@ import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeCheckoutBatch } from '../../shared/decode';
 import { assessCheckout, recordVelocity } from '../fraud';
 import { recordBuiltOrder } from '../orders/repository';
+import { type OrgCheckout, orgCheckoutGate } from '../orgs/gate';
 import { getProvider, ProviderError } from '../provider';
 import { NATIVE, quoteInvoicePay } from '../relay/client';
 import { assertQuoteIsSafe, QuoteRefused } from './guard';
@@ -62,7 +63,7 @@ export function batchHash(calls: Call[]): Hex {
   return keccak256(toHex(JSON.stringify(calls.map((c) => [c.to.toLowerCase(), c.data, c.value.toString()]))));
 }
 
-export async function createCheckout(req: {
+export type CheckoutRequest = {
   buyer: `0x${string}`;
   productId: string;
   amountMicros: bigint;
@@ -72,7 +73,31 @@ export async function createCheckout(req: {
   /** Client IP and country from the request (null when unknown); the fraud checks run before anything is created. */
   ip?: string | null;
   country?: string | null;
-}): Promise<CheckoutOrder> {
+  /** An organization order (orgs module): the member's role, the org policy and approvals are checked first. */
+  org?: OrgCheckout;
+};
+
+export async function createCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
+  if (!req.org) return buildCheckout(req);
+  if (!EMAIL_RE.test(req.recipientEmail)) throw new AppError('VALIDATION', 'Recipient email is not valid.');
+  const hold = await orgCheckoutGate({
+    ...req.org,
+    productId: req.productId,
+    amountMicros: req.amountMicros,
+    recipientEmail: req.recipientEmail,
+    buyer: req.buyer,
+    payWith: req.payWith ?? 'USDG',
+  });
+  try {
+    const order = await buildCheckout(req);
+    await hold.commit({ orderId: order.orderId, amountMicros: req.amountMicros });
+    return order;
+  } finally {
+    await hold.release();
+  }
+}
+
+async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
   const payWith = req.payWith ?? 'USDG';
   const feeSafe = checkoutSettings.feeSafe();
   if (!feeSafe) throw new AppError('NO_CAPACITY', 'Checkout is not open yet.');
