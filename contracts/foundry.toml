@@ -23,6 +23,8 @@ fs_permissions = [{ access = "read-write", path = "../app/deployments" }, { acce
 
 [fuzz]
 runs = 512
+# Fixed, so the same commit gives the same result on every machine. Look for new inputs with FOUNDRY_FUZZ_SEED=<number>.
+seed = "0x4b"
 
 [invariant]
 # 200 runs x depth 500 = 100,000 calls per suite (audit minimum).
