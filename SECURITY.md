@@ -95,7 +95,9 @@ and `IRelayDepository` carries NatSpec.
 
 ### ReceiptAnchor
 
-Store of hourly Merkle roots over `CheckoutReceipt` events: `hourIndex = unix time / 3600` maps to one root.
+Store of hourly Merkle roots of Kestrel's receipts: `hourIndex = unix time / 3600` maps to one root. The roots are
+built by the worker's anchoring job over every landed order, whatever the pay path (see Receipt anchoring below; the
+contract's NatSpec still says `CheckoutReceipt` events, which is narrower than what is anchored).
 Anchoring is contiguous from `FIRST_HOUR`, the immutable hour of deploy: each anchor must be for exactly `nextHour`
 (the last anchored hour + 1), only after that hour has ended, so nothing before deploy can be written and no hour can
 be skipped or written twice. An hour with no receipts is anchored with the zero root. Writers: the owner (the same
@@ -130,6 +132,58 @@ the owner, who can also replace the anchorer at any time); it cannot backfill, s
   6. each log credits at most one order, and each order id and Relay request id is credited once.
 - **No on-chain fee cap.** The fee is whatever the buyer signed. The server's quote guard and the site's pre-signature
   check limit it; the contract only guarantees the fee goes to the fee Safe.
+
+## Receipt anchoring
+
+The worker's hourly job (`app/src/modules/receipts/`) is the anchorer `ReceiptAnchor` names. It runs every
+`ANCHOR_EVERY_SEC` in one worker at a time (Redis lock; correctness does not depend on it).
+
+- **Leaf (`kestrel.receipt.v1`).** One leaf per landed order:
+  `keccak256(keccak256(abi.encode(bytes32 keccak256("kestrel.receipt.v1"), uint256 chainId, bytes16 orderId,
+  address payer, uint8 payWith, uint256 amountIn, uint256 fee, bytes32 relayRequestId, bytes32 txHash,
+  uint64 landedAt)))`: `orderId` is the 32 hex digits after `ord_`; `payWith` 0 is USDG, 1 is ETH; amounts are in the
+  pay unit (USDG micros or wei) and `fee = total - amountIn`; `txHash` is the landed payment transaction (zero when none
+  was recorded); `landedAt` is the app's landing time in seconds. A field that does not fit its type stops the seal
+  (alert); nothing is guessed. The tree is OpenZeppelin's StandardMerkleTree shape: leaves sorted, inner node =
+  keccak256 of the sorted pair, so a proof is checked with `MerkleProof.verify`. A leaf hashes 32 bytes and an inner
+  node 64, and verifiers rebuild the leaf from the fields, so an inner node is never accepted as a receipt
+  (property-tested in `leaf.test.ts`). An hour with no leaves anchors the zero root; one leaf is its own root.
+- **Which hour a receipt is in.** Hours are sealed in chain order (`nextHour`), never before the hour ended
+  `ANCHOR_LAG_SEC` ago and the chain clock passed its end. Sealing an hour takes every landed order not already in a
+  sealed hour whose `landedAt` is before the hour's end, under one advisory lock, and checks that none is left. An
+  order whose landing is committed after its hour was sealed therefore goes into the next sealed hour (its leaf keeps
+  the real `landedAt`): no receipt can land in an already-anchored hour and be left out. Orders that landed before
+  `FIRST_HOUR` go into the first hour. The proof endpoint reports the anchoring hour. Sealed rows (`receipt_hours`,
+  `receipt_leaves`) are never edited; the job re-derives the root from the stored leaves before every send and stops
+  (critical alert) if they disagree.
+- **Sending.** One transaction per hour, contiguous from `nextHour`, at most `ANCHOR_MAX_HOURS_PER_RUN` per run. The
+  chain is read first, so a re-run is a no-op. The transaction is simulated, signed, and its hash, nonce and signed
+  bytes are stored before the broadcast. After a broadcast that may have reached the node, only those same bytes are
+  sent again (dropped or stuck: rebroadcast, warning alert); a new transaction is signed only when the stored one is
+  provably dead (reverted, or its nonce used by another transaction with no receipt for it). The contract accepts only
+  `nextHour`, so no hour is written twice. The first failure stops the run (no later hour is sent, none skipped).
+- **Anchored means safe.** An hour is marked `anchored` (and the proof says `anchored: true`) only once the chain's
+  `safe` block holds its root, not on receipt.
+- **Never supersede.** If the chain holds another root for a sealed hour (an owner anchor or supersede, or a reorg), the
+  hour is marked `mismatch`, a critical alert names both roots, and the job sends nothing until the chain holds the
+  sealed root again. Only the owner Safe can `supersede`; the job never calls it. Anchored hours of the last week are
+  read back each run, so an owner supersede is caught too.
+- **Key.** The anchorer key is an encrypted Web3 v3 keystore (`cast wallet new`) whose path is
+  `ANCHORER_KEYSTORE_FILE`; the password is in `ANCHORER_PASSWORD_FILE`. Both owned by `kestrel-worker`, chmod 600 (the
+  job refuses group- or world-readable files). Only the paths are in the environment: a key, mnemonic, seed or
+  password variable for the anchorer stops the boot (`config.ts`), and the decrypted key lives only in the signer (no
+  log, no file, no argument). Without the files, or when they do not open, the job only watches (critical alert) and
+  hours are not anchored. A key that is not the contract's `anchorer` sends nothing (critical alert).
+- **Alerts and health.** Lag (the oldest finished hour not on chain) over `ANCHOR_ALERT_LAG_SEC` (2 h) is critical.
+  `/health` shows `receiptAnchor.lastAnchoredHour` and its lag when anchoring is on.
+- **Proofs.** `GET /v1/receipts/{orderId}/proof` (public, rate limited per network) returns the fields, leaf, path,
+  root, hour and status. The SDKs (`sdk/src/receipts.ts` `verifyReceiptOnChain`, `sdk-python/kestrel/receipts.py`
+  `verify_receipt_on_chain`) rebuild the leaf, fold the path and compare with `ReceiptAnchor.rootOf(hour)` read at the
+  `safe` block from the address the caller holds. Shared vectors: `sdk-python/tests/receipt_vectors.json`.
+- **Limits.** The database is the only copy of the leaves: a restore that loses `receipt_leaves` rows of hours not yet
+  anchored would put those orders into a later hour, and losing anchored rows loses their proofs (the roots stay on
+  chain). Backups cover both tables. A gas price rise above a signed transaction's price leaves it pending (stuck
+  alert): the job does not re-sign it at a higher price; the owner can wait or clear the nonce.
 
 ## Decode before sign (site and SDKs)
 

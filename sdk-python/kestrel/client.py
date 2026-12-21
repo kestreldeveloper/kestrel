@@ -240,6 +240,10 @@ class Kestrel:
     def get_topup(self, topup_id: str) -> Topup:
         return self._req("GET", f"/v1/topup/{urllib.parse.quote(topup_id, safe='')}")
 
+    def receipt_proof(self, order_id: str) -> dict:
+        """The Merkle proof of a landed order's receipt; check it with receipts.verify_receipt_on_chain."""
+        return self._req("GET", f"/v1/receipts/{urllib.parse.quote(order_id, safe='')}/proof")
+
     def submitted(
         self,
         order_id: str,

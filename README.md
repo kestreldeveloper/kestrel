@@ -43,6 +43,9 @@ The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public 
 - Batches: `GET`/`POST /v1/orgs/:id/batches`, `GET .../batches/:batchId`, `GET .../report.csv`, `POST .../approval`,
   `POST .../pay`, `POST .../submitted`.
 - Org webhooks: `GET`/`POST /v1/orgs/:id/webhooks`, `POST .../webhooks/:hookId/disable`, `POST .../rotate`.
+- Receipts: `GET /v1/receipts/:orderId/proof` (public): a landed order's receipt, its Merkle path and the hourly root
+  the worker anchors on ReceiptAnchor; the SDKs' `verifyReceiptOnChain` / `verify_receipt_on_chain` check it against
+  the chain (SECURITY.md, Receipt anchoring).
 - `GET /v1/ledger` (API key with `ledger:read`); `GET /v1/openapi.json`.
 
 ## Checks
@@ -60,7 +63,8 @@ bash contracts/script/fork-run.sh   # every transaction Kestrel sends or asks a 
 ```
 It starts anvil (4663 at the latest block on 127.0.0.1:18700, Arbitrum One on :18701), Postgres (:5483) and Redis
 (:6433), deploys with `Deploy.s.sol`, checks with VerifyDeploy, runs the owner Safe setters, every buyer path through
-the app's own builders, SDK checks and worker (Relay API and Provider mocked), refund matching and anchoring, then stops
+the app's own builders, SDK checks and worker (Relay API and Provider mocked), refund matching, and receipt anchoring by the worker's own
+hourly job (sealing, anchoring, a proof checked against the chain, an owner supersede caught), then stops
 each process by its pid. Results: `contracts/cache/fork-run/result.json` and `tables.md`. Keys come from anvil's public
 test mnemonic (indexes 40 to 56) and are fork-only.
 
@@ -135,7 +139,10 @@ Broadcast only with the owner's go.
    ```
    It writes `/etc/kestrel/db.env` itself and `/etc/kestrel/api.env` and `worker.env` from
    `app/scripts/server/env.example`. Fill every `#OWNER` line there on the server (`FEE_SAFE_ADDRESS`,
-   `ALERT_WEBHOOK_URL`), set `CHECKOUT_ADDRESS` from the deployment record, and keep `PROVIDER_MODE=mock` until go.
+   `ALERT_WEBHOOK_URL`, `RECEIPT_ANCHOR_ADDRESS` from the deployment record, and in `worker.env` the anchorer's
+   `ANCHORER_KEYSTORE_FILE` and `ANCHORER_PASSWORD_FILE`: an encrypted keystore from `cast wallet new` and its password
+   file, both `kestrel-worker`-owned and chmod 600, for the address the owner Safe set as ReceiptAnchor's anchorer), set
+   `CHECKOUT_ADDRESS` from the deployment record, and keep `PROVIDER_MODE=mock` until go.
    After DNS points at the box: `./provision.sh --enable-caddy`.
 7. **Deploy the app** (as root on the server, from the pinned copy). It refuses while an `#OWNER` line or `__DOMAIN__`
    is left, runs the migrations first (`kestrel-migrate.service`), then starts `kestrel-api` and `kestrel-worker` and

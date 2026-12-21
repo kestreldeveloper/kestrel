@@ -267,6 +267,19 @@ export const catalogLimit = (c: Context<Env>) => {
   );
 };
 
+/** GET /v1/receipts/{orderId}/proof per client network (each request rebuilds one hour's tree from the database). */
+export const receiptProofLimit = (c: Context<Env>) => {
+  const per = config.RECEIPT_PROOF_RATE_PER_IP_MIN;
+  return enforceNetworkLimit(
+    c,
+    'receipt-proof-ip',
+    clientIp(c),
+    per,
+    per * rateLimitSettings.ipv6Site48Multiplier(),
+    60,
+  );
+};
+
 /**
  * Review r3-money-02: self-serve org creation (POST /v1/orgs) per rolling day per client network and per IPv6 /48, so
  * throwaway orgs for the new-org pool cost one network each a few times a day.

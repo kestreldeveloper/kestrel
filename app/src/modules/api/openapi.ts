@@ -825,6 +825,57 @@ export function openApiDocument() {
           responses: { '200': { description: 'Order', content: json(Order) }, '404': error },
         },
       },
+      '/v1/receipts/{orderId}/proof': {
+        get: {
+          summary:
+            "Merkle proof of a landed order's receipt in its hourly root on ReceiptAnchor. Check it yourself: " +
+            'rebuild the leaf from `receipt` (encoding kestrel.receipt.v1, SECURITY.md), fold `proof` and compare ' +
+            'with ReceiptAnchor.rootOf(hour) on chain (SDK: verifyReceiptOnChain). `pending`: landed, its hour not ' +
+            'sealed yet; `sealed`: not in the safe block yet; `anchored`: the safe block holds `root`; `mismatch`: ' +
+            'the chain holds another root (being corrected by the owner).',
+          parameters: [{ name: 'orderId', in: 'path', required: true, schema: str }],
+          responses: {
+            '200': {
+              description: 'Receipt proof',
+              content: json({
+                type: 'object',
+                required: ['orderId', 'status', 'chainId', 'anchor', 'hour', 'anchored'],
+                properties: {
+                  orderId: str,
+                  status: { enum: ['pending', 'sealed', 'anchored', 'mismatch'] },
+                  chainId: { type: 'integer' },
+                  anchor: { ...address, nullable: true },
+                  version: { enum: ['kestrel.receipt.v1'] },
+                  hour: { type: 'integer', nullable: true },
+                  hourStart: str,
+                  receipt: {
+                    type: 'object',
+                    properties: {
+                      chainId: { type: 'integer' },
+                      orderId: str,
+                      payer: address,
+                      payWith: { enum: ['USDG', 'ETH'] },
+                      amountIn: units,
+                      fee: units,
+                      relayRequestId: hex32,
+                      txHash: hex32,
+                      landedAt: { type: 'integer' },
+                    },
+                  },
+                  leaf: hex32,
+                  proof: { type: 'array', items: hex32 },
+                  root: hex32,
+                  leafCount: { type: 'integer' },
+                  anchored: { type: 'boolean' },
+                  anchorTx: { ...hex32, nullable: true },
+                },
+              }),
+            },
+            '404': error,
+            '429': error,
+          },
+        },
+      },
       '/v1/topup/quote': {
         post: {
           summary:

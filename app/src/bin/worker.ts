@@ -5,16 +5,19 @@ import { closeRedis } from '../lib/redis';
 import { GEOIP_CHECK_EVERY_MS, geoipPass } from '../modules/fraud/geoip-check';
 import { ensureSanctionsLoaded, startSanctionsRefresh } from '../modules/fraud/sanctions';
 import { closeOrdersQueue, startOrderWorker } from '../modules/orders';
+import { startAnchorLoop } from '../modules/receipts/worker';
 
 // The worker role: settles orders (landed, bridged, paid, issued) and reads Provider events on the money queue,
 // delivers webhooks on the webhooks queue, polls top-ups on the topups queue, refreshes
-// the OFAC list daily, and writes a heartbeat file that kestrel-watch reads.
+// the OFAC list daily, anchors each finished hour's receipt root on ReceiptAnchor (receipts/anchor.ts), and writes a
+// heartbeat file that kestrel-watch reads.
 await ensureSanctionsLoaded();
 // three queues with their own workers and concurrency (money, webhooks, topups); exhausted money jobs alert
 const worker = await startOrderWorker();
 for (const w of Object.values(worker.workers)) alertOnExhaustedJobs(w);
 const stopSanctions = startSanctionsRefresh();
 const stopHeartbeat = startHeartbeat(config.WORKER_HEARTBEAT_FILE);
+const stopAnchor = await startAnchorLoop();
 await geoipPass();
 const geoipTimer = setInterval(() => void geoipPass(), GEOIP_CHECK_EVERY_MS);
 process.stdout.write(`kestrel worker on chain ${config.CHAIN_ID}\n`);
@@ -27,6 +30,7 @@ async function stop(signal: string) {
   clearInterval(geoipTimer);
   stopSanctions();
   stopHeartbeat();
+  await stopAnchor();
   await worker.close();
   await closeOrdersQueue();
   await closeDb();

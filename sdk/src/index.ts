@@ -13,6 +13,7 @@ import {
   topupSource,
   type WireContract,
 } from './decode';
+import type { ReceiptProof } from './receipts';
 
 export * from './batches';
 export {
@@ -35,6 +36,18 @@ export {
   topupSource,
   type WireContract,
 } from './decode';
+export {
+  checkReceiptFields,
+  processReceiptProof,
+  RECEIPT_LEAF_TAG,
+  RECEIPT_LEAF_VERSION,
+  type ReceiptChainReader,
+  type ReceiptFields,
+  type ReceiptProof,
+  receiptLeaf,
+  verifyReceiptOnChain,
+  verifyReceiptProof,
+} from './receipts';
 export { DEFAULT_TOLERANCE_SEC, parseSignatureHeader, signWebhook, verifyWebhook } from './webhooks';
 
 /** A card product. Money is USD with 6 decimals, as strings. */
@@ -175,6 +188,10 @@ export class Kestrel {
   }
   getTopup(id: string) {
     return this.req<Topup>('GET', `/v1/topup/${encodeURIComponent(id)}`);
+  }
+  /** The Merkle proof of a landed order's receipt; check it with verifyReceiptOnChain (never trust it as sent). */
+  receiptProof(orderId: string) {
+    return this.req<ReceiptProof>('GET', `/v1/receipts/${encodeURIComponent(orderId)}/proof`);
   }
 }
 

@@ -64,6 +64,13 @@
       "when": 1797849908743,
       "tag": "0008_mon_l3_client_source",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797861680678,
+      "tag": "0009_receipt_anchoring",
+      "breakpoints": true
     }
   ]
 }

@@ -325,7 +325,35 @@ const envSchema = z.object({
   ORG_CREATE_PER_48_DAY: z.coerce.number().int().min(1).max(10_000).default(20),
   /** Minutes of PUBLIC unpaid-quote holds one recipient email takes per rolling 24 h (after that: no hold). Audit LIM-01. */
   VELOCITY_EMAIL_HOLD_BUDGET_MIN: z.coerce.number().int().min(0).max(1440).default(60),
+
+  // Receipt anchoring (SECURITY.md "Receipt anchoring"): the worker seals each finished hour's landed orders into a
+  // Merkle root and anchors it on ReceiptAnchor. The anchorer key is an encrypted keystore (Web3 v3, what
+  // `cast wallet new` writes) read from a file with its password in another file (both chmod 600, owned by the worker
+  // user); no key or password is ever taken from the environment. Address empty: no anchoring and no monitor.
+  // Keystore or password file empty: the job only watches (lag alerts, root checks) and sends nothing.
+  RECEIPT_ANCHOR_ADDRESS: optionalAddress,
+  ANCHORER_KEYSTORE_FILE: z.string().default(''),
+  ANCHORER_PASSWORD_FILE: z.string().default(''),
+  /** An hour is sealed only this long after it ends, so every order that landed in it is committed. */
+  ANCHOR_LAG_SEC: z.coerce.number().int().min(60).max(3000).default(600),
+  /** How often the worker runs the anchor job. */
+  ANCHOR_EVERY_SEC: z.coerce.number().int().min(10).max(3600).default(60),
+  /** Most hours anchored in one run (catch-up after downtime continues on the next run). */
+  ANCHOR_MAX_HOURS_PER_RUN: z.coerce.number().int().min(1).max(168).default(24),
+  /** Alert when the oldest finished hour has waited longer than this for its anchor. */
+  ANCHOR_ALERT_LAG_SEC: z.coerce.number().int().min(600).max(86_400).default(7200),
+  /** An anchor transaction still pending after this long is sent again with the same nonce and a higher gas price. */
+  ANCHOR_TX_STUCK_SEC: z.coerce.number().int().min(60).max(3600).default(600),
+  /** GET /v1/receipts/{orderId}/proof requests per minute per client network. */
+  RECEIPT_PROOF_RATE_PER_IP_MIN: z.coerce.number().int().min(1).max(6000).default(60),
 });
+
+/**
+ * Names that would carry the anchorer's key or password in the environment. Refused at boot: the key lives only in
+ * the encrypted keystore file and its password only in the password file.
+ */
+export const FORBIDDEN_SECRET_ENV =
+  /^(ANCHOR|ANCHORER|RECEIPT_ANCHOR)_.*(PRIVATE_?KEY|MNEMONIC|SEED|PASSWORD|PASSPHRASE)$/;
 
 type Env = z.infer<typeof envSchema>;
 
@@ -362,6 +390,8 @@ export function loadConfig(env: Record<string, string | undefined>): { config: C
     throw new ConfigError([...new Set(result.error.issues.map((i) => String(i.path[0] ?? 'environment')))]);
   }
   const parsed = result.data;
+  const leaked = Object.keys(env).filter((k) => FORBIDDEN_SECRET_ENV.test(k) && env[k]);
+  if (leaked.length) throw new ConfigError(leaked);
   // r3-money-01: a landed payment proves the buyer paid only through the fee, which must come from the buyer. With a
   // zero fee a stranger could pay a deposit naming any wallet and put a paid card on it, so production refuses it.
   if (parsed.NODE_ENV === 'production' && parsed.KESTREL_FEE_BPS === 0)

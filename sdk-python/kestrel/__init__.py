@@ -29,6 +29,16 @@ from .decode import (
     decode_checkout_batch,
     decode_topup_batch,
 )
+from .receipts import (
+    RECEIPT_LEAF_TAG,
+    RECEIPT_LEAF_VERSION,
+    ReceiptInvalid,
+    keccak256,
+    process_receipt_proof,
+    receipt_leaf,
+    verify_receipt_on_chain,
+    verify_receipt_proof,
+)
 
 __all__ = [
     "KESTREL_FEE_BPS",
@@ -56,4 +66,12 @@ __all__ = [
     "decode_topup_batch",
     "verify_order",
     "verify_topup",
+    "RECEIPT_LEAF_TAG",
+    "RECEIPT_LEAF_VERSION",
+    "ReceiptInvalid",
+    "keccak256",
+    "process_receipt_proof",
+    "receipt_leaf",
+    "verify_receipt_on_chain",
+    "verify_receipt_proof",
 ]

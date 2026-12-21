@@ -11,7 +11,6 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
   type Address,
-  concatHex,
   encodeFunctionData,
   type Hex,
   keccak256,
@@ -32,6 +31,7 @@ import {
   DEPOSITORY,
   erc20,
   Fork,
+  finding,
   forgeScript,
   log,
   MULTICALL3,
@@ -1094,7 +1094,7 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
   return appConcluded;
 }
 
-// ------------------------------------------------------------------ 4. receipt anchoring (moves time: runs last)
+// ------------------------------------------------------------------ 4. receipt anchoring by the real job (moves time: runs last)
 
 async function phaseAnchor(d: { ownerSafe: Address; checkout: Address; anchor: Address }) {
   const area = 'anchor';
@@ -1108,33 +1108,80 @@ async function phaseAnchor(d: { ownerSafe: Address; checkout: Address; anchor: A
   const call = (fn: string, args: unknown[]) =>
     encodeFunctionData({ abi: receiptAnchorAbi, functionName: fn as never, args: args as never });
   const first = await read<bigint>('FIRST_HOUR');
-  // the hour's root over the CheckoutReceipt events of the run (no app job builds roots yet: computed here)
-  const logs = await fork.pub.getLogs({
-    address: d.checkout,
-    fromBlock: BigInt(meta.deployBlock as string),
-    toBlock: 'latest',
-  });
-  const receipts = parseEventLogs({ abi: kestrelCheckoutAbi, eventName: 'CheckoutReceipt', logs });
-  const root = receipts.length
-    ? keccak256(concatHex(receipts.map((r) => r.args.orderHash).sort()))
-    : zeroHash;
-  meta.anchorRoot = { hour: first.toString(), receipts: receipts.length, root };
+  const F = Number(first);
 
-  const now = (await fork.pub.getBlock()).timestamp / 3600n;
-  if (now === first) {
+  // the real job (app/src/modules/receipts/anchor.ts) against the app database of phase 3, the chain clock as its clock
+  const { getDb, closeDb } = await import('../../src/db/client');
+  const { closeRedis } = await import('../../src/lib/redis');
+  const { orders } = await import('../../src/db/schema');
+  const { runAnchorJob } = await import('../../src/modules/receipts/anchor');
+  const { getHour, leavesOf } = await import('../../src/modules/receipts/store');
+  const { receiptProof } = await import('../../src/modules/receipts/routes');
+  const { verifyReceipt } = await import('../../src/modules/receipts/leaf');
+  const { isNotNull } = await import('drizzle-orm');
+  let chainNow = Number((await fork.pub.getBlock()).timestamp);
+  const alerts: string[] = [];
+  const job = async (what: string, account: LocalAccount | null = a.anchorer) => {
+    chainNow = Number((await fork.pub.getBlock()).timestamp);
+    const r = await runAnchorJob({
+      client: fork.pub as never,
+      account,
+      anchor: d.anchor,
+      chainId: 4663,
+      now: () => chainNow * 1000,
+      alert: async (key) => {
+        alerts.push(key);
+      },
+      settings: {
+        lagSec: 60,
+        maxHoursPerRun: 24,
+        alertLagSec: 7200,
+        stuckSec: 300,
+        receiptTimeoutMs: 30_000,
+        verifyPerRun: 50,
+      },
+    });
+    for (const m of r.mined)
+      if (m.txHash)
+        fork.record(
+          area,
+          `anchor job: anchor(hour ${m.hour - F === 0 ? 'first' : `first+${m.hour - F}`}) (${what})`,
+          await fork.pub.getTransactionReceipt({ hash: m.txHash }),
+          `mined; root ${m.root}`,
+        );
+    return r;
+  };
+  const advanceTo = async (t: number) => {
+    const ts = Number((await fork.pub.getBlock()).timestamp);
+    if (t > ts) await fork.test.increaseTime({ seconds: t - ts });
+    await fork.test.mine({ blocks: 1 });
+  };
+  // the safe block trails the head; mine past it so the job can count hours anchored
+  const settle = () => fork.test.mine({ blocks: 80 });
+
+  const landed = (await getDb().select({ id: orders.id }).from(orders).where(isNotNull(orders.landedAt))).map(
+    (o) => o.id,
+  );
+  meta.anchorLandedOrders = landed.length;
+
+  if (Math.floor(chainNow / 3600) === F) {
+    const before = await job('first hour not over');
+    check(
+      area,
+      'job before the first hour ends: nothing sent',
+      'ok;0',
+      `${before.state};${before.mined.length}`,
+    );
     const r = await fork.send(
       area,
       'anchor(current hour) before it is over (HourNotOver)',
       a.anchorer,
-      { to: d.anchor, data: call('anchor', [first, root]) },
+      { to: d.anchor, data: call('anchor', [first, zeroHash]) },
       'reverted',
     );
     conclude([r.hash], `contract refused: ${r.reason}`);
   }
-  const target = (first + 3n) * 3600n + 60n;
-  const ts = (await fork.pub.getBlock()).timestamp;
-  if (target > ts) await fork.test.increaseTime({ seconds: Number(target - ts) });
-  await fork.test.mine({ blocks: 1 });
+  await advanceTo((F + 2) * 3600 + 120);
   for (const [what, from, hour] of [
     ['anchor by a stranger (NotAnchorer)', a.stranger, first],
     ['anchor of a later hour first (OutOfOrder)', a.anchorer, first + 1n],
@@ -1143,28 +1190,65 @@ async function phaseAnchor(d: { ownerSafe: Address; checkout: Address; anchor: A
       area,
       what,
       from,
-      { to: d.anchor, data: call('anchor', [hour, root]) },
+      { to: d.anchor, data: call('anchor', [hour, zeroHash]) },
       'reverted',
     );
     conclude([r.hash], `contract refused: ${r.reason}`);
   }
-  const ok = await fork.send(
+
+  const run1 = await job('two finished hours');
+  check(
     area,
-    `anchor(first hour, root of ${receipts.length} receipts) by the anchorer`,
-    a.anchorer,
-    { to: d.anchor, data: call('anchor', [first, root]) },
+    'job: anchors first and first+1, one tx each',
+    `${F},${F + 1}`,
+    run1.mined.map((m) => m.hour).join(),
   );
-  conclude([ok.hash], 'anchored');
+  check(area, 'nextHour after the job', String(F + 2), String(await read<bigint>('nextHour')));
+  const again = await job('re-run, nothing due');
+  check(area, 're-run sends nothing (reads the chain first)', '0', String(again.mined.length));
+  await settle();
+  const run2 = await job('safe block reached');
+  check(area, 'hours marked anchored once the safe block holds them', `${F},${F + 1}`, run2.confirmed.join());
+  const h0 = await getHour(F);
+  const h1 = await getHour(F + 1);
+  check(area, 'rootOf(first) = the sealed root', String(h0?.root), await read<Hex>('rootOf', [first]));
+  check(area, 'rootOf(first+1) = the sealed root', String(h1?.root), await read<Hex>('rootOf', [first + 1n]));
+  const sealedIds = [...(await leavesOf(F)), ...(await leavesOf(F + 1))].map((l) => l.orderId).sort();
+  check(
+    area,
+    'every landed order of the run is a leaf (none left out)',
+    [...landed].sort().join(),
+    sealedIds.join(),
+  );
+  meta.anchorRoots = {
+    first: h0?.root,
+    firstLeaves: h0?.leafCount,
+    next: h1?.root,
+    nextLeaves: h1?.leafCount,
+  };
+  const sample = landed[0];
+  if (sample) {
+    const p = await receiptProof(sample);
+    const ok =
+      p !== null &&
+      p.hour !== null &&
+      verifyReceipt(p.receipt, p.proof, await read<Hex>('rootOf', [BigInt(p.hour)]));
+    check(area, 'GET /v1/receipts/{orderId}/proof verifies against rootOf on chain', 'true', String(ok));
+  } else finding('anchor: no landed order in the run, so no receipt proof was checked against the chain');
+
+  // owner Safe anchors an empty hour itself (the job never sealed it: nothing landed then)
+  await advanceTo((F + 3) * 3600 + 120);
   const own = await safeExec(
     fork,
     area,
-    'owner Safe: anchor(next hour, empty root)',
+    'owner Safe: anchor(first+2, empty root)',
     d.ownerSafe,
     owners,
     d.anchor,
-    call('anchor', [first + 1n, zeroHash]),
+    call('anchor', [first + 2n, zeroHash]),
   );
   conclude([own.hash], 'anchored by the owner');
+  const root = (h0?.root ?? zeroHash) as Hex;
   const newRoot = keccak256(toHex(`fork-run correction ${root}`));
   await safeExec(
     fork,
@@ -1175,6 +1259,14 @@ async function phaseAnchor(d: { ownerSafe: Address; checkout: Address; anchor: A
     d.anchor,
     call('supersede', [first, newRoot, 'fork run: corrected root']),
   );
+  const halted = await job('after an owner supersede');
+  check(
+    area,
+    'job sees the superseded root: halts, critical alert, sends nothing',
+    `halted;root-mismatch:${F};0`,
+    `${halted.state};${alerts.find((k) => k.startsWith('receipts:root-mismatch'))?.slice(9)};${halted.mined.length}`,
+  );
+  check(area, 'first hour marked mismatch', 'mismatch', String((await getHour(F))?.status));
   await safeExec(
     fork,
     area,
@@ -1203,14 +1295,33 @@ async function phaseAnchor(d: { ownerSafe: Address; checkout: Address; anchor: A
     'reverted',
   );
   conclude([r2.hash], `contract refused: ${r2.reason}`);
+  await safeExec(
+    fork,
+    area,
+    'owner Safe: supersede(first hour) back to the sealed root',
+    d.ownerSafe,
+    owners,
+    d.anchor,
+    call('supersede', [first, root, 'fork run: restored']),
+  );
+  const resumed = await job('after the owner restored the root');
+  check(area, 'job resumes once the chain holds the sealed root again', 'ok', resumed.state);
+  await settle();
+  await job('safe block reached again');
+  check(area, 'first hour anchored again', 'anchored', String((await getHour(F))?.status));
   const hist = await read<Hex[]>('history', [first]);
   check(
     area,
-    'history(first hour) = [first root]; rootOf = corrected root',
-    `${root};${newRoot}`,
+    'history(first hour) = [sealed root, correction]; rootOf = sealed root',
+    `${root},${newRoot};${root}`,
     `${hist.join()};${await read<Hex>('rootOf', [first])}`,
   );
-  check(area, 'isAnchored(next hour)', 'true', String(await read<boolean>('isAnchored', [first + 1n])));
+  check(area, 'isAnchored(first+2)', 'true', String(await read<boolean>('isAnchored', [first + 2n])));
+  const watch = await job('without a key', null);
+  check(area, 'job without a key only watches', 'watching;0', `${watch.state};${watch.mined.length}`);
+  meta.anchorAlerts = alerts;
+  await closeRedis();
+  await closeDb();
 }
 
 // ------------------------------------------------------------------ report

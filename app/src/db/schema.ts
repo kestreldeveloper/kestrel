@@ -104,6 +104,8 @@ export const orders = pgTable(
     index('orders_tx_hash_idx').on(t.txHash),
     index('orders_status_idx').on(t.status),
     index('orders_batch_idx').on(t.batchId),
+    /** Receipt anchoring seals landed orders by landing time. */
+    index('orders_landed_at_idx').on(t.landedAt),
   ],
 );
 
@@ -777,4 +779,55 @@ export const authAudit = pgTable(
     index('auth_audit_org_ts_idx').on(t.orgId, t.ts),
     index('auth_audit_target_idx').on(t.targetMemberId),
   ],
+);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Receipt anchoring (SECURITY.md "Receipt anchoring"): every landed order gets one leaf, sealed into exactly one hour;
+// the hourly job anchors each sealed hour's root on ReceiptAnchor. Sealed rows are never edited: a late receipt goes
+// into the next hour that is not sealed yet, so no receipt is ever left out and none is anchored twice.
+
+export const RECEIPT_HOUR_STATUSES = ['sealed', 'anchored', 'mismatch'] as const;
+export type ReceiptHourStatus = (typeof RECEIPT_HOUR_STATUSES)[number];
+
+/** One row per sealed hour (hour = unix seconds / 3600, the ReceiptAnchor hour index). */
+export const receiptHours = pgTable(
+  'receipt_hours',
+  {
+    hour: bigint('hour', { mode: 'number' }).primaryKey(),
+    /** The Merkle root of the hour's leaves; the zero root for an hour with none. */
+    root: text('root').notNull(),
+    leafCount: integer('leaf_count').notNull(),
+    /** sealed (not on chain yet), anchored (the chain holds this root), mismatch (the chain holds another root). */
+    status: text('status', { enum: RECEIPT_HOUR_STATUSES }).notNull().default('sealed'),
+    /** The root last read from the chain for this hour (set when anchored or mismatched). */
+    chainRoot: text('chain_root'),
+    /** The job's anchor transaction: hash, nonce and signed bytes, stored before it is broadcast. Only these bytes
+     * are ever sent again for the hour (receipts/anchor.ts); they hold no secret (a signed public transaction). */
+    txHash: text('tx_hash'),
+    txNonce: integer('tx_nonce'),
+    txRaw: text('tx_raw'),
+    txSentAt: ts('tx_sent_at'),
+    sealedAt: ts('sealed_at').notNull().defaultNow(),
+    anchoredAt: ts('anchored_at'),
+    /** Last time the job read the chain root of this anchored hour back (owner supersedes show up as a mismatch). */
+    verifiedAt: ts('verified_at'),
+  },
+  (t) => [
+    check('receipt_hours_status_ck', sql`${t.status} in ('sealed', 'anchored', 'mismatch')`),
+    index('receipt_hours_status_idx').on(t.status),
+  ],
+);
+
+/** One leaf per landed order: the receipt fields as sealed and their leaf hash. The order id is unique: one hour. */
+export const receiptLeaves = pgTable(
+  'receipt_leaves',
+  {
+    orderId: text('order_id').primaryKey(),
+    hour: bigint('hour', { mode: 'number' }).notNull(),
+    leaf: text('leaf').notNull(),
+    /** The leaf's fields (receipts/leaf.ts ReceiptFields), amounts as decimal strings. */
+    fields: jsonb('fields').notNull(),
+    createdAt: ts('created_at').notNull().defaultNow(),
+  },
+  (t) => [index('receipt_leaves_hour_idx').on(t.hour)],
 );

@@ -19,6 +19,8 @@ import { sanctionsAgeHours } from './modules/fraud/sanctions';
 import { apiKeyAuthorizer } from './modules/orgs/apikeys';
 import { orgRoutes } from './modules/orgs/routes';
 import { providerWebhooks } from './modules/provider/webhooks';
+import { receiptRoutes } from './modules/receipts/routes';
+import { lastAnchoredHour } from './modules/receipts/store';
 import { mountLedgerRoutes } from './modules/settlement/routes';
 import { webhookRoutes } from './modules/webhooks/routes';
 
@@ -39,6 +41,30 @@ export const healthSettings = {
       return age === null ? null : Math.round(age * 10) / 10;
     } catch {
       return null;
+    } finally {
+      clearTimeout(t);
+    }
+  },
+  /** Receipt anchoring (null when off): the last hour the job saw anchored with its own root, read with a short bound. */
+  receiptAnchor: async (
+    nowMs = Date.now(),
+    enabled = config.RECEIPT_ANCHOR_ADDRESS !== '',
+  ): Promise<{ lastAnchoredHour: number | null; lagSec: number | null } | null> => {
+    if (!enabled) return null;
+    let t: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const last = await Promise.race([
+        lastAnchoredHour(),
+        new Promise<undefined>((resolve) => {
+          t = setTimeout(() => resolve(undefined), 300);
+        }),
+      ]);
+      if (last === undefined) return { lastAnchoredHour: null, lagSec: null };
+      // the hour after the last anchored one is due once it ends: lag counts from there
+      const lagSec = last === null ? null : Math.max(0, Math.floor(nowMs / 1000) - (last + 2) * 3600);
+      return { lastAnchoredHour: last, lagSec };
+    } catch {
+      return { lastAnchoredHour: null, lagSec: null };
     } finally {
       clearTimeout(t);
     }
@@ -74,8 +100,10 @@ export function createApp() {
     else return siteCors(c, next);
   });
   // ok means this process answers; the rest is read by kestrel-watch and the run sheet (never secrets)
-  app.get('/health', async (c) =>
-    c.json({
+  app.get('/health', async (c) => {
+    // present only when anchoring is on: the last hour the worker saw anchored, and how far behind that is
+    const receiptAnchor = await healthSettings.receiptAnchor();
+    return c.json({
       ok: true,
       chainId: config.CHAIN_ID,
       version: config.APP_VERSION,
@@ -84,8 +112,9 @@ export function createApp() {
       providerLiveWrites: config.PROVIDER_LIVE_WRITES,
       ordersClosed: ordersClosed(),
       sanctionsAgeHours: await healthSettings.sanctionsAgeHours(),
-    }),
-  );
+      ...(receiptAnchor ? { receiptAnchor } : {}),
+    });
+  });
   // audit LIM-03: every /v1 request runs as its client network, so its Provider calls come out of that client's share
   app.use('/v1/*', (c, next) => {
     const ip = clientIpFrom(c, peerOf(c));
@@ -102,6 +131,7 @@ export function createApp() {
   orgRoutes(app);
   batchRoutes(app);
   webhookRoutes(app);
+  receiptRoutes(app);
   mountLedgerRoutes(app, { authorize: apiKeyAuthorizer('ledger:read') });
   apiDocs(app);
   return app;
