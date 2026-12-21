@@ -9,6 +9,7 @@ test("known pages pass, everything else is a 404", () => {
     "/pricing/",
     "/order/ord_1",
     "/card",
+    "/developers",
     "/blog/card-rules",
     "/dashboard/team",
   ])

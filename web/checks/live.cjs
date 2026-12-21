@@ -23,6 +23,7 @@ const routes = [
   "/blog",
   "/waitlist",
   "/docs",
+  "/developers",
   "/case-study",
   "/privacy",
   "/terms",
@@ -300,10 +301,14 @@ function api(route) {
             Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) - innerWidth,
         }));
         if (audit.over > 1) issues.push(`${width} ${route} overflows by ${audit.over}px`);
-        for (const re of FALSE)
+        for (const re of FALSE) {
+          // the API reads this header (app/src/lib/idempotency.ts), and the developer page documents where
+          if (route === "/developers" && re.source === "Idempotency-Key") continue;
           if (re.test(audit.text)) issues.push(`${width} ${route} false claim ${re}`);
+        }
         const shot = {
           "/": "home",
+          "/developers": "developers",
           "/dashboard": "dashboard-signin",
           "/checkout": "checkout",
           ["/order/" + ORDER]: "order",

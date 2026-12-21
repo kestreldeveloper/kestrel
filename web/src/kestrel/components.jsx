@@ -154,6 +154,7 @@ export function Resources() {
         ["Roadmap", "/#roadmap"],
         ["About us", "/#about-us"],
         ["Documentation", "/docs"],
+        ["Developers", "/developers"],
       ].map(([label, href]) => (
         <a className="footer-resource" key={href} href={href}>
           {label}

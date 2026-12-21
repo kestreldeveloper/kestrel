@@ -38,8 +38,8 @@ const topics = [
   ["launch", "Release plans", Globe],
 ];
 
-function Contents() {
-  const [current, setCurrent] = useState("sandbox");
+export function Contents({ topics: list = topics, label: navLabel = "Documentation topics" }) {
+  const [current, setCurrent] = useState(list[0][0]);
   const [menu, setMenu] = useState(false);
   const [filter, setFilter] = useState("");
   const [index, setIndex] = useState({});
@@ -47,14 +47,14 @@ function Contents() {
   const nav = useRef(null);
 
   useEffect(() => {
-    const sections = topics.map(([id]) => document.getElementById(id));
+    const sections = list.map(([id]) => document.getElementById(id));
     setIndex(Object.fromEntries(sections.map((el) => [el.id, el.textContent.toLowerCase()])));
     let frame = 0;
     function sync() {
       frame = 0;
       const top = window.innerWidth < 810 ? 162 : 130;
       const visible = sections.filter((el) => el.getBoundingClientRect().top <= top);
-      setCurrent(visible.at(-1)?.id || "sandbox");
+      setCurrent(visible.at(-1)?.id || list[0][0]);
     }
     function schedule() {
       if (!frame) frame = requestAnimationFrame(sync);
@@ -67,7 +67,7 @@ function Contents() {
       window.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
     };
-  }, []);
+  }, [list]);
 
   useEffect(() => {
     if (!menu) return;
@@ -83,7 +83,7 @@ function Contents() {
   }, [menu]);
 
   const query = filter.trim().toLowerCase();
-  const results = topics.filter(
+  const results = list.filter(
     ([id, name]) => name.toLowerCase().includes(query) || index[id]?.includes(query),
   );
   function go(id) {
@@ -95,12 +95,12 @@ function Contents() {
     if (location.hash === "#" + id) target?.scrollIntoView();
     else location.hash = id;
   }
-  const label = topics.find(([id]) => id === current)[1];
+  const label = list.find(([id]) => id === current)[1];
   return (
     <nav
       ref={nav}
       className="kd-contents"
-      aria-label="Documentation topics"
+      aria-label={navLabel}
       onKeyDown={(e) => {
         if (e.key !== "Escape") return;
         if (filter) setFilter("");
@@ -164,7 +164,7 @@ function Contents() {
   );
 }
 
-function Topic({ id, title, children }) {
+export function Topic({ id, title, children }) {
   return (
     <section className="kd-topic" id={id} tabIndex={-1} aria-labelledby={id + "-title"}>
       <h2 id={id + "-title"}>{title}</h2>
@@ -173,7 +173,7 @@ function Topic({ id, title, children }) {
   );
 }
 
-function Facts({ rows, mono = false }) {
+export function Facts({ rows, mono = false }) {
   return (
     <dl className={"kd-facts" + (mono ? " kd-mono" : "")}>
       {rows.map(([name, value]) => (
@@ -186,7 +186,7 @@ function Facts({ rows, mono = false }) {
   );
 }
 
-function Sample({ name, text }) {
+export function Sample({ name, text }) {
   return (
     <div className="kd-sample">
       <div>

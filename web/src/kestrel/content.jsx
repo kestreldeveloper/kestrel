@@ -24,6 +24,7 @@ import {
 } from "./components.jsx";
 import { money, toCSV } from "./workspace.js";
 import { Docs } from "./Docs.jsx";
+import { Developers } from "./Developers.jsx";
 const guides = {
   "provider-and-issuer": {
     label: "Platform essentials",
@@ -464,6 +465,8 @@ export default function Content({ path }) {
       <main id="main">
         {path === "/docs" ? (
           <Docs />
+        ) : path === "/developers" ? (
+          <Developers />
         ) : path === "/case-study" ? (
           <CaseDetail />
         ) : path === "/privacy" ? (

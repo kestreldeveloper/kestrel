@@ -1432,7 +1432,7 @@ function DevelopersScreen({ orgId, owner, confirm, setNotice }) {
           <h3>Building the integration?</h3>
           <p>Read the API reference and the webhook signature check.</p>
         </div>
-        <Button href="/docs#api" subtle>
+        <Button href="/developers" subtle>
           Open documentation <ArrowUpRight size={15} />
         </Button>
       </div>
