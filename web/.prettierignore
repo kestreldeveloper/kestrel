@@ -1,0 +1,24 @@
+node_modules
+dist
+.output
+.vinxi
+pnpm-lock.yaml
+package-lock.json
+bun.lock
+routeTree.gen.ts
+# Payment code shared with the server and SDK (decode.test.ts compares it byte for byte); biome style, not prettier.
+src/lib/api.ts
+src/lib/audit.test.ts
+src/lib/bulk.ts
+src/lib/bulk.test.ts
+src/lib/cardTopup.ts
+src/lib/cardTopup.test.ts
+src/lib/decode.ts
+src/lib/decode.test.ts
+src/lib/money.ts
+src/lib/money.test.ts
+src/lib/pay.ts
+src/lib/pay.test.ts
+src/lib/useApi.ts
+src/lib/wagmi.ts
+src/config.ts

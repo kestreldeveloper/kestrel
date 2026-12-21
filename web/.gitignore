@@ -4,3 +4,9 @@ dist/
 .env.local
 *.log
 *.tsbuildinfo
+.output/
+.nitro/
+.tanstack/
+.vercel/
+.vinxi/
+checks/results/

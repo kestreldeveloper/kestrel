@@ -63,6 +63,31 @@ export type Checkout = {
   calls: ApiCall[];
   /** KestrelCheckout path (USDG, once the contract is live): one permit signature, then one transaction. */
   contract?: CheckoutContract;
+  /**
+   * Two-step card Provider: 'card' is the order quoted at checkout; with `topupRequired` it pays the issue invoice only
+   * and the card's balance is a second payment once the card is issued. 'topup' is that second payment.
+   */
+  leg?: 'card' | 'topup';
+  parentOrderId?: string;
+  topupRequired?: boolean;
+  /** What the second payment is expected to cost, shown with the first (USD micros). */
+  topupEstimate?: { providerMicros: string; kestrelFeeMicros: string };
+  progress?: OrderProgress;
+};
+
+export type OrderProgress = {
+  status: string;
+  leg: 'card' | 'topup';
+  supportId: string | null;
+  topup?: {
+    /** Issued and never loaded, with no load payment open. */
+    due: boolean;
+    /** Issued or fulfilled, with no load payment open: the payer can load it (again). */
+    available?: boolean;
+    /** Load payments credited to the card so far. */
+    credited?: number;
+    latest: { orderId: string; status: string } | null;
+  };
 };
 
 export type CheckoutContract = {
@@ -124,6 +149,12 @@ export const api = {
   topupQuote: (body: { buyer: string; originChainId: number; amountUsd: string }) =>
     request<Topup>('/v1/topup/quote', { method: 'POST', body: JSON.stringify(body) }),
   topup: (id: string) => request<Topup>(`/v1/topup/${encodeURIComponent(id)}`),
+  /** The second payment of a two-step card, once it is issued: only the wallet that paid the card order. */
+  cardTopup: (id: string, body: { buyer: string; payWith?: PayAsset; atomic?: boolean; amountUsd?: string }) =>
+    request<Checkout>(`/v1/checkout/${encodeURIComponent(id)}/topup`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   submitted: (id: string, txHashes: string[]) =>
     request<unknown>(`/v1/checkout/${encodeURIComponent(id)}/submitted`, {
       method: 'POST',

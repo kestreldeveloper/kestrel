@@ -1,0 +1,434 @@
+/* Live pages (checkout, order, status, contracts) and the signed-in workspace screens, in the site's own palette:
+   ui.css variables, glass panels, Inter Display headings, JetBrains Mono figures. */
+.live-page {
+  max-width: 1128px;
+  margin: 0 auto;
+  padding: 144px 24px 96px;
+  color: #fff;
+  font-family: Inter, sans-serif;
+}
+.live-page h1 {
+  font:
+    600 clamp(36px, 5vw, 56px) / 1.05 "Inter Display",
+    Inter,
+    sans-serif;
+  letter-spacing: -0.03em;
+  margin: 0 0 16px;
+}
+.live-page h2 {
+  font:
+    600 20px/1.25 "Inter Display",
+    Inter,
+    sans-serif;
+  letter-spacing: -0.01em;
+  margin: 0 0 12px;
+}
+.live-page p {
+  line-height: 1.6;
+  margin: 0 0 12px;
+}
+.live-page a {
+  color: #fff;
+  text-decoration-color: var(--k-border);
+  text-underline-offset: 3px;
+}
+.live-page a:hover {
+  text-decoration-color: var(--k-orange);
+}
+.live-page .page.narrow {
+  max-width: 720px;
+  margin: 0 auto;
+}
+.live-page .page-head {
+  max-width: 720px;
+  margin-bottom: 32px;
+}
+.live-page .muted,
+.live-page .detail {
+  color: var(--k-dim);
+}
+.live-page .small {
+  font-size: 13px;
+}
+.live-page .mono,
+.live-page .num {
+  font-family: "JetBrains Mono", "Geist Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.live-page .num {
+  text-align: right;
+}
+.live-page .addr {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.live-page .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+.live-page .plain {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.live-panel {
+  padding: 24px;
+}
+.live-page .checkout-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+  margin-bottom: 24px;
+}
+.live-page .live-panel + .live-panel {
+  margin-top: 24px;
+}
+.live-page fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0 0 20px;
+  display: grid;
+  gap: 14px;
+}
+.live-page legend {
+  font:
+    600 13px/1 "Inter Display",
+    Inter,
+    sans-serif;
+  color: var(--k-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  margin-bottom: 12px;
+}
+.live-page label {
+  display: grid;
+  gap: 8px;
+  color: var(--k-muted);
+  font-size: 13px;
+}
+.live-page label.radio {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fff;
+}
+.live-page input:not([type="radio"]):not([type="checkbox"]),
+.live-page select,
+.live-page textarea {
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--k-border);
+  border-radius: 10px;
+  background: #ffffff08;
+  color: #fff;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 15px;
+}
+.live-page input:focus-visible,
+.live-page select:focus-visible,
+.live-page textarea:focus-visible {
+  outline: 2px solid var(--k-orange);
+  outline-offset: 1px;
+}
+.live-page input[aria-invalid="true"] {
+  border-color: var(--k-orange);
+}
+.live-page .field-error,
+.live-page .warn-text {
+  color: var(--k-orange);
+  font-size: 13px;
+}
+.live-page .radio-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.live-page .terms {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--k-dim);
+  display: grid;
+  gap: 4px;
+}
+.live-page .connect-row,
+.live-page .lookup {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: end;
+  margin: 12px 0;
+}
+.live-page .lookup label {
+  flex: 1;
+  min-width: 220px;
+}
+.live-page .live-block {
+  width: 100%;
+  justify-content: center;
+  margin-top: 12px;
+}
+.live-page .k-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  translate: none;
+}
+.live-page button.link {
+  background: none;
+  border: 0;
+  color: var(--k-orange);
+  padding: 0;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.live-page .notice {
+  font-size: 14px;
+  line-height: 1.55;
+  color: #fff;
+  border: 1px solid var(--k-border);
+  border-left: 3px solid var(--k-muted);
+  border-radius: 10px;
+  background: #ffffff06;
+  padding: 12px 14px;
+  margin: 12px 0;
+}
+.live-page .notice p:last-child {
+  margin: 0;
+}
+.live-page .notice-ok {
+  border-left-color: #7fb69a;
+}
+.live-page .notice-warn {
+  border-left-color: #d6b25e;
+}
+.live-page .notice-error {
+  border-left-color: var(--k-orange);
+}
+.live-page table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  margin: 12px 0;
+}
+.live-page caption {
+  text-align: left;
+  color: var(--k-dim);
+  font-size: 12px;
+  padding-bottom: 8px;
+}
+.live-page th,
+.live-page td {
+  text-align: left;
+  padding: 10px 8px;
+  border-bottom: 1px solid #ffffff12;
+  vertical-align: top;
+}
+.live-page th {
+  font-weight: 500;
+  color: var(--k-muted);
+}
+.live-page td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+.live-page tr.total th,
+.live-page tr.total td {
+  color: #fff;
+  font-weight: 600;
+  border-bottom: 0;
+  border-top: 1px solid var(--k-border);
+}
+.live-page .pay-line {
+  font-size: 18px;
+}
+.live-page .lock {
+  font-size: 14px;
+  color: var(--k-muted);
+}
+.live-page .lock-low {
+  color: var(--k-orange);
+}
+.live-page .step {
+  color: var(--k-orange);
+  font-size: 14px;
+}
+.live-page .facts {
+  display: grid;
+  gap: 0;
+  margin: 24px 0;
+}
+.live-page .facts > div {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr);
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid #ffffff12;
+}
+.live-page .facts dt {
+  color: var(--k-dim);
+}
+.live-page .facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.live-page .status-summary {
+  font-size: 18px;
+}
+.live-page .status-summary.ok {
+  color: #7fb69a;
+}
+.live-page .status-summary.down {
+  color: var(--k-orange);
+}
+.live-page .state-ok {
+  color: #7fb69a;
+}
+.live-page .state-down {
+  color: var(--k-orange);
+}
+.live-page .state-checking {
+  color: var(--k-dim);
+}
+.live-page .wallet {
+  position: relative;
+  display: inline-block;
+}
+.live-page .menu {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 200px;
+  display: grid;
+  border: 1px solid var(--k-border);
+  border-radius: 12px;
+  background: #121212;
+  padding: 6px;
+}
+.live-page .menu button {
+  background: none;
+  border: 0;
+  color: #fff;
+  text-align: left;
+  padding: 10px;
+  border-radius: 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.live-page .menu button:hover {
+  background: #ffffff10;
+}
+.live-page .topup-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: start;
+}
+.live-page .topup-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 12px;
+  align-items: end;
+  margin: 16px 0;
+}
+.live-page .contracts td:nth-child(2) {
+  min-width: 0;
+}
+@media (max-width: 809px) {
+  .live-page {
+    padding: 120px 16px 64px;
+  }
+  .live-page .checkout-grid,
+  .live-page .topup-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .live-page .facts > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .live-page .contracts,
+  .live-page .contracts tbody,
+  .live-page .contracts tr,
+  .live-page .contracts th,
+  .live-page .contracts td {
+    display: block;
+  }
+  .live-page .contracts tr {
+    padding: 8px 0;
+    border-bottom: 1px solid #ffffff12;
+  }
+  .live-page .contracts th,
+  .live-page .contracts td {
+    border: 0;
+    padding: 4px 0;
+  }
+}
+
+/* signed-in workspace: sign-in, org picker and the not-at-launch panel */
+.ws-auth {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 96px 16px;
+}
+.ws-auth-card {
+  width: min(100%, 480px);
+  padding: 32px;
+  display: grid;
+  gap: 18px;
+}
+.ws-auth-card h1 {
+  font:
+    600 32px/1.1 "Inter Display",
+    Inter,
+    sans-serif;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+.ws-auth-card .k-button {
+  width: 100%;
+  justify-content: center;
+}
+.ws-auth-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ws-auth-tabs button[aria-pressed="true"] {
+  border-color: var(--k-orange);
+}
+.ws-not-at-launch {
+  padding: 24px;
+  display: grid;
+  gap: 8px;
+}
+.ws-secret {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ws-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.ws-scopes label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.live-page.ws-embedded {
+  padding: 0;
+  max-width: none;
+  margin: 0;
+}
+.live-page.ws-embedded .page-head {
+  margin-bottom: 20px;
+}
+.live-page .table-scroll {
+  overflow-x: auto;
+}

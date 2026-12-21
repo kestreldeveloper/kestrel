@@ -111,7 +111,7 @@ jobs:
         working-directory: app
 
   web:
-    name: web (install, lint, typecheck, tests, static export)
+    name: web (install, lint, typecheck, tests, build)
     if: github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -127,8 +127,9 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile --ignore-scripts
         working-directory: web
-      # web has no separate typecheck script: `lint` is `biome check . && tsc -b --noEmit`.
-      - run: bun run lint && bun run test && bun run build
+      # The site (TanStack Start): eslint, tsc, vitest, then the production build. The browser checks in web/checks
+      # need a running server and Chrome, so they run locally (bun run checks / checks:demo), not here.
+      - run: bun run lint && bun run typecheck && bun run test && bun run build
         working-directory: web
 
   sdk:

@@ -1,0 +1,31 @@
+/* User-requested identity and motion refinement, layered over the preserved source. */
+.brand-mark{background:url('/brand/kestrel-logo-transparent.png') center/125% 125% no-repeat;border-radius:0}
+.card-watermark{position:absolute;right:-3%;top:6%;width:59%;aspect-ratio:1;background:url('/brand/kestrel-logo-transparent.png') center/contain no-repeat;opacity:.07;pointer-events:none;transform:rotate(-12deg);mix-blend-mode:screen}
+#hero .kfr-1a0h3hm:after{content:'';position:absolute;inset:0;z-index:2;pointer-events:none;background:linear-gradient(180deg,rgba(0,0,0,.12),transparent 38%,rgba(0,0,0,.18) 58%,rgba(0,0,0,.75) 100%)}
+#hero .kfr-1bgsizk{translate:var(--hero-x,0px) var(--hero-y,0px);transition:translate 1.4s var(--k-ease);inset:-2%!important;width:104%!important;height:104%!important}
+#hero .kfr-r77l27{position:relative;z-index:3}
+#hero .kfr-1bgsizk img{object-position:51% 44%!important}
+#final-cta .brand-mark{opacity:.7}
+#final-cta .kfr-vtw973{width:190px;height:190px;left:calc(50% - 95px);top:8px}
+#final-cta .kfr-13r3ix2{width:190px;height:190px}
+.k-button,.kfr-3ZTKo{position:relative;isolation:isolate;overflow:hidden;transition:background .3s,border-color .3s,box-shadow .3s,translate .3s var(--k-ease)}
+.k-button:before,.kfr-3ZTKo:before{content:'';position:absolute;inset:-100%;z-index:-1;pointer-events:none;background:linear-gradient(105deg,transparent 42%,#ffffff13 49%,transparent 56%);transform:translateX(-55%);transition:transform .8s var(--k-ease)}
+.k-button:hover:before,.kfr-3ZTKo:hover:before{transform:translateX(55%)}
+.k-button:hover,.kfr-3ZTKo:hover{translate:0 -2px;box-shadow:inset 0 1px 0 #ffffff33,0 8px 24px #0004}
+.k-button svg,.text-link svg,.footer-resource{transition:transform .35s var(--k-ease),color .25s}
+.k-button:hover svg,.text-link:hover svg{transform:translate(2px,-1px)}
+.footer-resource:hover{transform:translateX(3px)}
+.phone-art .payment-card{animation:gentle-float 6s ease-in-out infinite;animation-play-state:paused}
+.phone-art.is-on-screen .payment-card{animation-play-state:running}
+.phone-status svg{animation:signal-glow 3s ease-in-out infinite;animation-play-state:paused}.phone-art.is-on-screen .phone-status svg{animation-play-state:running}
+#card-section [data-kfr-name="cards"]>[class$="-container"]{transition:translate .6s var(--k-ease),filter .6s}
+#card-section [data-kfr-name="cards"]>[class$="-container"]:hover{translate:0 -10px;filter:brightness(1.12)}
+.workflow-line{stroke-dasharray:1497.953125 1497.953125;animation:workflow-trace 4s linear infinite;animation-play-state:paused}
+#how-it-works.is-on-screen .workflow-line{animation-play-state:running}
+#how-it-works [data-workflow-step]{transition:filter .4s}
+#how-it-works [data-workflow-step]:hover{filter:brightness(1.2)}
+@keyframes workflow-trace{from{stroke-dashoffset:0}to{stroke-dashoffset:-2995.90625}}
+@keyframes gentle-float{0%,100%{translate:0 0}50%{translate:0 -7px}}
+@keyframes signal-glow{0%,100%{opacity:.45}50%{opacity:1;filter:drop-shadow(0 0 5px #fa8039)}}
+@media(max-width:809px){#hero .kfr-1bgsizk{height:72%!important;inset:0 -2% auto!important}#hero .kfr-1bgsizk img{object-position:51% 40%!important}#hero .kfr-1a0h3hm:after{background:linear-gradient(180deg,#0001,transparent 30%,#0005 49%,#000 72%)}}
+@media(prefers-reduced-motion:reduce){.workflow-line{animation:none!important;stroke-dasharray:none}.phone-art *{animation:none!important;transition:none!important}#hero .kfr-1bgsizk{translate:none!important}.k-button:hover,.kfr-3ZTKo:hover{translate:none}}

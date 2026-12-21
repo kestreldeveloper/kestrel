@@ -56,7 +56,7 @@ job_app() {
 }
 job_web() {
   need bun "curl -fsSL https://bun.sh/install | bash -s bun-v1.4.5" || return 1
-  (cd web && rm -f tsconfig.tsbuildinfo && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run test && bun run build)
+  (cd web && rm -f tsconfig.tsbuildinfo && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run typecheck && bun run test && bun run build)
 }
 job_sdk() {
   need bun "curl -fsSL https://bun.sh/install | bash -s bun-v1.4.5" || return 1

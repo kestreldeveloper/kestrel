@@ -1,0 +1,246 @@
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "./nav";
+import { useAccount } from "wagmi";
+import { CHAIN_ID, config } from "../../config";
+import { ApiError, api, type Checkout } from "../../lib/api";
+import { decodeCardTopup, shownTotal } from "../../lib/cardTopup";
+import { type DecodedBatch, DecodeRefused } from "../../lib/decode";
+import { ethWithUsd, parseUsd, usd, usdg } from "../../lib/money";
+import { decodeAndSend, paymentHashes, supportsAtomic, walletError } from "../../lib/pay";
+import { LockCountdown, msLeft } from "./Countdown";
+import { DecodedLines } from "./DecodedLines";
+import { FeeTable } from "./FeeTable";
+import { ErrorBox, Notice } from "./ui";
+import { WalletButton } from "./WalletButton";
+
+/**
+ * Loading a card: once the card is issued, the wallet that paid the card order builds a load payment (the card's
+ * balance), the site decodes it here, and only then asks the wallet to sign.
+ */
+const OPEN_LOAD: ReadonlySet<string> = new Set([
+  "quoted",
+  "built",
+  "landed",
+  "bridged",
+  "paid",
+  "review",
+]);
+
+export function CardTopupPanel({ card }: { card: Checkout }) {
+  const navigate = useNavigate();
+  const { address, chainId, isConnected } = useAccount();
+  const t = card.progress?.topup;
+  const [leg, setLeg] = useState<Checkout | null>(null);
+  // the amount asked when the load payment was built: the decode holds the payment to it
+  const [asked, setAsked] = useState<bigint | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+  const [payError, setPayError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState("");
+  const [atomic, setAtomic] = useState<boolean | null>(null);
+  // The first load is the card's face value; later loads are whatever the payer asks for (the API holds the caps).
+  const [amount, setAmount] = useState(() => (Number(card.fees.cardMicros) / 1e6).toFixed(2));
+  const loadMicros = parseUsd(amount);
+
+  useEffect(() => {
+    setLeg(null);
+    setAtomic(null);
+    if (!address) return;
+    let live = true;
+    void supportsAtomic(address, CHAIN_ID).then((a) => live && setAtomic(a));
+    return () => {
+      live = false;
+    };
+  }, [address]);
+
+  const decode = useMemo((): { ok: DecodedBatch } | { refused: string } | null => {
+    if (!leg || !address) return null;
+    try {
+      return {
+        ok: decodeCardTopup(
+          leg,
+          card,
+          {
+            buyer: address,
+            usdg: config.usdg,
+            depositories: config.relayDepositories,
+            feeSafe: config.feeSafe ?? "",
+          },
+          asked ?? undefined,
+        ),
+      };
+    } catch (e) {
+      return {
+        refused:
+          e instanceof DecodeRefused
+            ? e.message
+            : "Will not ask for a signature: the payment could not be read.",
+      };
+    }
+  }, [leg, card, address, asked]);
+
+  if (!t) return null;
+  const est = card.topupEstimate;
+  // The card stays open for loads: the payer can load it whenever the card order is issued or fulfilled and no load
+  // payment is in progress. The API answers with the daily cap message when a load would pass a cap.
+  const status = card.progress?.status ?? card.status;
+  const latestOpen = !!t.latest && OPEN_LOAD.has(t.latest.status);
+  const due = t.available ?? ((status === "issued" || status === "fulfilled") && !latestOpen);
+
+  async function build() {
+    if (!address) return;
+    if (loadMicros === null || loadMicros <= 0n) {
+      setError(new Error("Enter the amount to load in USD, up to 2 decimals."));
+      return;
+    }
+    setError(null);
+    setPayError(null);
+    setBusy(true);
+    try {
+      // the batch decode is what the site checks, so this panel always asks for the batch (never the contract path)
+      setLeg(
+        await api.cardTopup(card.orderId, {
+          buyer: address,
+          payWith: "USDG",
+          atomic: atomic ?? false,
+          amountUsd: amount.trim(),
+        }),
+      );
+      setAsked(loadMicros);
+    } catch (e) {
+      setError(e as Error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pay() {
+    if (!leg || !address || !decode || !("ok" in decode)) return;
+    const { unit, total } = shownTotal(leg);
+    setPayError(null);
+    setBusy(true);
+    try {
+      const res = await decodeAndSend({
+        account: address,
+        chainId: CHAIN_ID,
+        calls: leg.calls,
+        allowed: {
+          buyer: address,
+          usdg: config.usdg,
+          depositories: config.relayDepositories,
+          feeSafe: config.feeSafe ?? "",
+          ...(leg.depositId !== undefined ? { depositId: leg.depositId } : {}),
+        },
+        shownTotal: total,
+        unit,
+        stillValid: () => msLeft(leg.lockedUntil, Date.now()) > 0,
+        onStep: setStep,
+      });
+      let note = "";
+      const hashes = paymentHashes(decode.ok, res);
+      if (hashes.length > 0) {
+        setStep("Recording the payment");
+        try {
+          await api.submitted(leg.orderId, hashes);
+        } catch (e) {
+          note = e instanceof ApiError && e.status === 404 ? "unrecorded" : "failed";
+        }
+      }
+      const qs = new URLSearchParams({ tx: res.hashes.join(",") });
+      if (note) qs.set("note", note);
+      navigate(`/order/${encodeURIComponent(leg.orderId)}?${qs}`);
+    } catch (e) {
+      setPayError(e instanceof DecodeRefused ? e.message : walletError(e));
+    } finally {
+      setBusy(false);
+      setStep("");
+    }
+  }
+
+  return (
+    <section className="k-glass live-panel topup-leg" aria-live="polite">
+      <h2>Load the card</h2>
+      {due ? (
+        <p>
+          {status === "issued"
+            ? "Your card is issued with a zero balance. Load it from the wallet that paid for the card."
+            : "You can load this card again from the wallet that paid for it."}
+        </p>
+      ) : (
+        <p className="muted">
+          {t.latest && latestOpen
+            ? `The load payment ${t.latest.orderId} is ${t.latest.status}. This page updates on its own.`
+            : "The card can be loaded once it is issued."}
+        </p>
+      )}
+      {est && !leg && (
+        <p className="small muted">
+          Expected: about {usd(est.providerMicros)} to the Provider for the{" "}
+          {usd(card.fees.cardMicros)} balance, plus a Kestrel fee of {usd(est.kestrelFeeMicros)} and
+          the bridge fee. The exact figures are shown before you sign.
+        </p>
+      )}
+      {due && !isConnected && <WalletButton />}
+      {due && isConnected && chainId !== CHAIN_ID && (
+        <Notice tone="warn">Switch your wallet to Robinhood Chain to load the card.</Notice>
+      )}
+      {error && <ErrorBox error={error} />}
+      {due && isConnected && !leg && (
+        <label>
+          <span>Amount to load (USD)</span>
+          <input
+            inputMode="decimal"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            disabled={busy}
+          />
+        </label>
+      )}
+      {due && isConnected && !leg && (
+        <button
+          type="button"
+          className="k-button"
+          disabled={busy || chainId !== CHAIN_ID}
+          onClick={() => void build()}
+        >
+          {busy ? "Building the payment…" : "Load the card"}
+        </button>
+      )}
+      {leg && (
+        <>
+          <LockCountdown until={leg.lockedUntil} asset={leg.pay?.asset ?? "USDG"} />
+          <FeeTable fees={leg.fees} caption="Load payment, in USD" />
+          {leg.pay && (
+            <p className="pay-line">
+              You pay{" "}
+              <strong className="mono">
+                {leg.pay.asset === "ETH"
+                  ? ethWithUsd(leg.pay.amount, leg.ethUsdPrice8)
+                  : usdg(leg.pay.amount)}
+              </strong>
+            </p>
+          )}
+          {decode && "ok" in decode && (
+            <DecodedLines decoded={decode.ok} unit={leg.pay?.asset ?? "USDG"} />
+          )}
+          {decode && "refused" in decode && (
+            <Notice tone="error">
+              <strong>{decode.refused}.</strong> The payment returned by the server does not match
+              what this site expects, so your wallet will not be asked to sign it.
+            </Notice>
+          )}
+          {payError && <Notice tone="error">{payError}</Notice>}
+          {step && <p className="step">{step}…</p>}
+          <button
+            type="button"
+            className="k-button"
+            disabled={busy || !decode || !("ok" in decode) || chainId !== CHAIN_ID}
+            onClick={() => void pay()}
+          >
+            {busy ? "Waiting for your wallet…" : "Load the card and sign"}
+          </button>
+        </>
+      )}
+    </section>
+  );
+}

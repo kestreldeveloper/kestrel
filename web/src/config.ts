@@ -5,8 +5,13 @@ const env = import.meta.env;
 
 export const CHAIN_ID = 4663 as const;
 
+/** The production API. VITE_API_URL overrides it (a local API in development, a staging API on a preview). */
+export const DEFAULT_API_URL = 'https://api.get-kestrel.com';
+
 export const config = {
-  apiUrl: (env.VITE_API_URL ?? '').replace(/\/+$/, ''),
+  apiUrl: (env.VITE_API_URL?.trim() || DEFAULT_API_URL).replace(/\/+$/, ''),
+  /** Sample workspace with fictional data, kept in this browser only. Off unless VITE_DEMO=1; never set it on get-kestrel.com. */
+  demo: env.VITE_DEMO === '1',
   wcProjectId: env.VITE_WC_PROJECT_ID?.trim() || undefined,
   docsUrl: env.VITE_DOCS_URL?.trim() || undefined,
   /** Fee treasury Safe. Undefined = every checkout is refused before the signature prompt. */

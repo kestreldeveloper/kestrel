@@ -1,0 +1,16 @@
+html {scroll-behavior:smooth;color-scheme:dark}
+body {background:#000;color:#fff}
+button,input,select,textarea {font:inherit}
+a,button,input { -webkit-tap-highlight-color:transparent }
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible {outline:2px solid #fa8039;outline-offset:5px}
+.source-faq-answer{font-family:'Inter Display',sans-serif;font-size:16px;line-height:1.45;color:#c2c2c2;padding-top:16px;width:100%}
+.source-faq-answer[hidden]{display:none}
+.kfr-Fomnl[aria-expanded=true]{height:auto!important;flex-direction:column!important}
+.kfr-Fomnl[aria-expanded=true] .kfr-1ld7j9b{width:100%}
+.kfr-Fomnl[aria-expanded=true] .kfr-1gs99av{transform:rotate(45deg)!important}
+.kfr-3ZTKo:hover{filter:brightness(1.2)}
+.source-mobile-menu{position:fixed;inset:0;background:#0d0d0d;z-index:100;display:grid;place-items:center;font-family:'Inter Display',sans-serif}
+.source-mobile-menu>div{display:grid;gap:8px;text-align:center}
+.source-mobile-menu a{font-family:'Inter Display',sans-serif;font-size:40px;line-height:1.2;letter-spacing:-.04em;text-decoration:none;color:#c2c2c2}
+.source-mobile-menu button{position:absolute;bottom:64px;left:calc(50% - 22px);width:44px;height:44px;background:transparent;border:0;color:white;font-size:32px;cursor:pointer}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}

@@ -12,7 +12,7 @@ See [SECURITY.md](SECURITY.md).
 ## Layout
 - `app/`: API and worker (Bun, Hono, Drizzle, viem)
 - `contracts/`: KestrelCheckout and ReceiptAnchor (Foundry)
-- `web/`: storefront and org console
+- `web/`: the website at get-kestrel.com (see [Website](#website)): marketing pages, checkout, order page and the org workspace
 - `sdk/`: TypeScript client with the pre-signing check (not published; see [sdk/README.md](sdk/README.md))
 - `sdk-python/`: Python client with the same check (not published; the same limits apply)
 - `.tool-versions`: pinned Bun, Python and Node versions
@@ -50,40 +50,51 @@ The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public 
 - `GET /v1/ledger` (API key with `ledger:read`); `GET /v1/openapi.json`.
 
 ## Order flow (two-step card)
-With a Provider whose face value is a separate top-up (izipay; `faceValue: 'topup'` in the adapter), one card is two
-orders that share the normal order machine (`app/src/modules/orders/states.ts`):
+With a Provider whose face value is a separate top-up (izipay; `faceValue: 'topup'` in the adapter), a card is one
+card order plus one top-up order per payment onto it, all on the normal order machine
+(`app/src/modules/orders/states.ts`):
 
 | Order | States | Pays | Kestrel fee |
 | --- | --- | --- | --- |
-| Card order (`leg: card`) | built, landed, bridged, paid, **issued**, then **fulfilled** or **unfunded** | izipay's issue invoice (10 USD) plus the Relay fee | none |
-| Top-up (`leg: topup`, `parentOrderId` = the card order) | built, landed, bridged, paid, fulfilled (or expired, refunded, review) | izipay's top-up invoice for the face value (3% plus 0.10 USD) plus the Relay fee | 1.5% of the face value, less any fee already paid on this card |
+| Card order (`leg: card`) | built, landed, bridged, paid, **issued**, then **fulfilled** | izipay's issue invoice (10 USD) plus the Relay fee | none |
+| Top-up (`leg: topup`, `parentOrderId` = the card order) | built, landed, bridged, paid, fulfilled (or expired, refunded, review) | izipay's top-up invoice for the amount (2.5% plus 0.10 USD) plus the Relay fee | 1.5% of the amount, less the card's fee credit |
 
 1. The buyer quotes and pays the card order as today. Its quote shows the expected second payment
-   (`topupEstimate`). When izipay issues the card, the worker stores it and moves the order `paid -> issued`: the
-   card exists with a zero balance.
-2. `GET /v1/checkout/:id` returns `progress.topup` (`due`, `deadline`, `attemptsLeft`, the latest top-up). While
-   `due`, the card order's payer calls `POST /v1/checkout/:id/topup` (`buyer`, `payWith`, `atomic`). The API asks
+   (`topupEstimate`) and says plainly that the card is issued first and then loaded by a second payment. When izipay
+   issues the card, the worker stores it and moves the order `paid -> issued`: the card exists with a zero balance.
+2. `GET /v1/checkout/:id` returns `progress.topup`: `due` (the first top-up is still to pay), `available` (a top-up can
+   be built now), `credited` (how many top-ups are on the card) and the latest top-up. The card order's payer calls
+   `POST /v1/checkout/:id/topup` (`buyer`, `payWith`, `atomic`, and `amountUsd` for a repeat top-up). The API asks
    izipay for a top-up invoice for the card, bound to the card order and to the new order id (izipay's idempotency
    key), and returns a normal order with the calls to sign. Another wallet gets `404`, as for an unknown order. One
    top-up can be open per card (a database index enforces it); asking again returns the open one while it can still
    be signed.
 3. The worker treats the top-up like any payment: it must land with its own Relay deposit from the payer, bridge, and
-   then wait for izipay to report the top-up `completed` (the card is credited) before `paid -> fulfilled`. The card
-   order then moves `issued -> fulfilled`; that move needs a credited top-up in code (`TOPUP_CREDITED_ONLY`).
-4. Expiry and refunds follow the first payment: an unpaid top-up expires with its price lock or invoice; a top-up whose
-   Relay order fails or refunds is refunded in USDG on Robinhood Chain to the paying wallet, and its Kestrel fee is
-   credited to the next attempt; a top-up izipay has been paid for but has not credited 30 minutes after bridging goes
-   to review (`topup_not_credited`) for the team. The card order waits in `issued` while a top-up is open.
-5. **Unfunded.** If no top-up is fulfilled within `TOPUP_LEG_WINDOW_SEC` of issue (default 7 days) or after
-   `TOPUP_LEG_MAX_ATTEMPTS` built top-ups (default 5), and none is open, the card order ends `unfunded`. The buyer
-   sees: the card was issued with a zero balance, its balance was never paid, and the issue fee is not refundable once
-   the card is issued. The card stays at zero; nothing else is charged.
+   then wait for izipay to report the top-up `completed` (the card is credited) before `paid -> fulfilled`. The first
+   credited top-up moves the card order `issued -> fulfilled`; that move needs a credited top-up in code
+   (`TOPUP_CREDITED_ONLY`).
+4. **No deadline, repeatable.** An issued card stays open for top-ups for as long as it exists: there is no window and
+   no attempt cap, and no state ends a card for an unpaid top-up (`unfunded` is left in the database enum only; no
+   transition reaches it). The first top-up is the face value the card was quoted for. After it, the payer may top the
+   same card up again any number of times, one open at a time, naming the amount (whole cents, inside the product's
+   range). Each top-up is its own payment with its own Kestrel fee in the same operation.
+5. **Daily caps.** Repeat top-ups are held to three caps per UTC day, in USD put on cards: per payer wallet
+   (`CARD_TOPUP_PAYER_DAY_MICROS`, default 250 USD), per org for an org's cards (`CARD_TOPUP_ORG_DAY_MICROS`, default
+   1,250 USD) and across everyone (`CARD_TOPUP_GLOBAL_DAY_MICROS`, default 5,000 USD). Every top-up opened that day
+   counts, the first ones too, except expired and refunded ones; the first top-up itself is never refused by them (its
+   amount was checked on the velocity windows with the card). A refusal says what is left ("You can top up 20 USD more
+   today."). While orders are closed (wind-down) a repeat top-up is refused; a first top-up still completes its card.
+6. Expiry and refunds follow the first payment: an unpaid top-up expires with its price lock or invoice; a top-up whose
+   Relay order fails or refunds is refunded in USDG on Robinhood Chain to the paying wallet, and its Kestrel fee stays
+   as credit on the card for the next top-up; a top-up izipay has been paid for but has not credited 30 minutes after
+   bridging goes to review (`topup_not_credited`) with a critical alert for the team. The card order waits in `issued`
+   while its first top-up is open.
 
 The site's order page offers the second signature when the order is `issued`, decodes the top-up before the wallet
 sees it (`web/src/lib/cardTopup.ts`: a top-up of this card, for this card amount, fee within 1.5% in total), and the
 SDKs do the same with `cardTopup` plus `verifyCardTopup` / `card_topup` plus `verify_card_topup`
-(`sdk-python/tests/card_topup_vectors.json` is shared by both). A one-invoice Provider (the mock) keeps the single
-payment with the fee.
+(`sdk-python/tests/card_topup_vectors.json` is shared by both); for a repeat top-up pass its amount as `cardMicros`.
+A one-invoice Provider (the mock) keeps the single payment with the fee.
 
 ## Card Provider (izipay)
 The live Provider is izipay (D7), in `app/src/modules/provider/izipay.ts`; `PROVIDER_MODE=mock` and
@@ -96,14 +107,14 @@ writes are off.
 - **Money rules.** Kestrel never asks izipay to pay from the account balance; any answer funded from the balance, or a
   first answer already paid with no invoice, is refused (`FUNDED_FROM_BALANCE`). An invoice on another network, with
   no expiry or above the issue fee plus the network fee is never shown as payable.
-- **Fees.** Quote = izipay issue fee (10 USD) + the smallest whole-cent top-up that lands the face value at 3% plus
+- **Fees.** Quote = izipay issue fee (10 USD) + the smallest whole-cent top-up that lands the face value at 2.5% plus
   0.10 USD network fee (half-up cents, as izipay answers); minimum top-up 5 USD.
 - **Two payments per card.** izipay's issue invoice pays the issue fee only, and the face value is a second top-up
   invoice izipay opens only after the card is issued (`409 CARD_NOT_READY` before). So a card order is paid in two
   signatures, both from the same wallet; Kestrel never holds the money between them (D4). See Order flow below.
 - **Cardholder emails.** izipay requires a cardholder email and sends card codes there: `IZIPAY_CARDHOLDER_EMAILS` is
   Kestrel's own team inbox pool (slot = position, append only, `-` retires an address). Each order is pinned to one
-  slot; new cards stop at `IZIPAY_CARDS_PER_EMAIL` and at izipay's account limit `IZIPAY_DAILY_CARD_LIMIT` (10 a day,
+  slot; new cards stop at `IZIPAY_CARDS_PER_EMAIL` and at izipay's account limit `IZIPAY_DAILY_CARD_LIMIT` (50 a day on the live plan,
   shared with any other user of the same izipay account). Production refuses live mode with no active email.
 - **Checks.** `bun test src/modules/provider`; the fork run with `FORK_RUN_PROVIDER=live` runs the order path through
   the adapter against the recorded-response mock (`app/scripts/fork-run/izipay-mock.ts`, no network);
@@ -114,7 +125,7 @@ writes are off.
 ```bash
 cd app && bun run typecheck && bunx biome check . && bun test src
 cd contracts && forge build && forge test
-cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run test && bun run build
+cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run typecheck && bun run test && bun run build
 cd sdk && bun test && cd ../sdk-python && python3 -I -m unittest discover -s tests -t .
 .github/scripts/ci-local.sh   # every CI job on this machine (logs and the commit sha in .ci-local/logs/<time>/)
 ```
@@ -213,11 +224,40 @@ Broadcast only with the owner's go.
    KESTREL_ALLOW_REAL_DEPLOY=1 /usr/local/lib/kestrel/deploy.sh --sha <40-hex commit on origin/main>
    /usr/local/lib/kestrel/deploy.sh --check
    ```
-8. **Site (`web/`).** Copy `web/.env.example` to `web/.env` and set `VITE_API_URL` (the API origin) and
-   `VITE_FEE_SAFE` (the fee Safe; empty refuses every checkout), then build and serve `web/dist` as static files:
-   ```bash
-   cd web && bun install --frozen-lockfile --ignore-scripts && bun run build
-   ```
+8. **Site (`web/`).** Deployed on Vercel from this repository; see [Website](#website).
+
+## Website
+`web/` is the website at get-kestrel.com: a TanStack Start app (Vite, server-rendered shell, React pages). The design,
+copy and animations are the design team's; the pages that move money run on the real API through `src/lib/`:
+
+| Route | Uses |
+| --- | --- |
+| `/`, `/pricing`, `/blog`, `/blog/<guide>`, `/waitlist`, `/docs`, `/case-study`, `/privacy`, `/terms` | static content; the interest form stores only in the visitor's browser |
+| `/checkout` | `GET /v1/catalog`, `POST /v1/checkout/quote` (or `POST /v1/orgs/:id/checkout/quote` and `POST /v1/orgs/:id/approvals` from the workspace), decode-before-sign, `POST /v1/checkout/:id/submitted`, cross-chain top-up via `POST /v1/topup/quote` |
+| `/order`, `/order/:id` | `GET /v1/checkout/:id`; loading the card: `POST /v1/checkout/:id/topup`, decoded before signing |
+| `/status` | `GET /v1/health`, `GET /v1/catalog`, the chain's RPC |
+| `/contracts` | `src/config/contracts.json` (deployment record) |
+| `/dashboard` | sign-in (`/v1/auth/*`, passkey or wallet), create or join an org, then orders, bulk batches, approvals, ledger and audit log, team, API keys, webhooks, policy, support, each under `/v1/orgs/:id/...`; owner changes ask for a fresh passkey or wallet proof. Card pools say "not available at launch". |
+
+The browser keeps the session token in sessionStorage for the tab only. The sample workspace with invented data
+(`src/kestrel/dashboard.jsx`) is built only with `VITE_DEMO=1` and is never the get-kestrel.com build.
+
+Settings (Vercel project, root directory `web`, framework TanStack Start; `web/vercel.json` pins the install and build
+commands). Environment variables, all read at build time:
+- `VITE_API_URL`: API origin, default `https://api.get-kestrel.com`; it is also the only API host in the CSP.
+- `VITE_FEE_SAFE`: the fee Safe address; empty refuses every checkout.
+- `VITE_WC_PROJECT_ID`: WalletConnect project id (optional; adds WalletConnect hosts to the CSP).
+- `SITE_LAUNCHED`: leave unset until launch. Unset, every response carries `X-Robots-Tag: noindex, nofollow` and
+  `/robots.txt` disallows everything; `SITE_LAUNCHED=1` and a redeploy lifts both.
+
+Headers (CSP limited to the API, the RPCs and Relay hosts checkout uses, HSTS, frame denial, referrer and permissions
+policy) are set for every path in `web/site-headers.ts`, through the build's route rules and the server.
+
+Checks: `bun run lint`, `typecheck`, `test` and `build` run in CI. The browser checks need Chrome and a local server:
+`bun run build && bun run start` (port 5192) then `bun run checks` (every route at 390, 768, 1280 and 1920 px, headers,
+robots, removed claims, and the signed-in workspace, checkout and order pages against an invented API answered in the
+browser); `bun run dev:demo` (port 5193) then `bun run checks:demo` for the sample workspace's own suite.
+Screenshots go to `web/checks/results/`. Font licences: `web/licenses/fonts-OFL.txt`.
 
 ## Deployments
 None yet.
