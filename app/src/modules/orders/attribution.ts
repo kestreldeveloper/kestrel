@@ -33,7 +33,8 @@ export type ClaimSpec = {
   txHash: string;
   /** -1 for an ETH fee: a plain transfer leaves no log, the transaction itself is the claim. */
   logIndex: number;
-  kind: 'deposit' | 'fee';
+  /** funding (MON-04): the payer's USDG Transfer that funded a deposit, claimed so it funds one deposit only. */
+  kind: 'deposit' | 'fee' | 'funding';
   /** The row's order; null for a batch's one fee transfer. */
   orderId: string | null;
   amount: bigint;
@@ -164,7 +165,10 @@ export function matchPayment(
   // Audit MON-01 (M-1): the deposit event's `from` is the depositor ARGUMENT, which anyone may set to anyone. A deposit
   // counts only when the payer's own funds paid it, in the deposit's own transaction:
   //  - USDG: an exact USDG Transfer(payer -> that depository, amount) logged before the deposit event (the depository
-  //    pulls from its caller, so this holds for an EOA and for a smart account alike); each Transfer funds one row;
+  //    pulls from its caller, so this holds for an EOA and for a smart account alike); each Transfer funds one row.
+  //    Audit MON-04: the Transfer must sit after the depository's previous deposit event in that transaction (the
+  //    depository's pull for THIS deposit, not an earlier deposit's), and it is claimed (kind funding) like any other
+  //    log, so in a shared bundle another order can never count the payer's own funding Transfer;
   //  - ETH: the deposit transaction's sender is the payer (a plain transfer leaves no log; the ETH fee already needs
   //    tx.from == payer, and the ETH path is EOA-only);
   //  - KestrelCheckout: a receipt from the configured checkout is judged by checkContractLanded below (CheckoutReceipt
@@ -192,18 +196,26 @@ export function matchPayment(
       return t && eq(t.from, x.payer) ? '' : null;
     }
     if (contractShaped(e)) return '';
+    // MON-04: only Transfers after this depository's previous deposit event in the same transaction
+    const after = all
+      .filter((d) => d.txHash === e.txHash && eq(d.depository, depository) && d.logIndex < e.logIndex)
+      .reduce((m, d) => Math.max(m, d.logIndex), -1);
     const f = funding
       .filter(
         (t) =>
           t.transactionHash.toLowerCase() === e.txHash &&
           t.logIndex < e.logIndex &&
+          t.logIndex > after &&
           eq(t.args.to, depository) &&
           t.args.value === amount &&
-          !fundUsed.has(key(t.transactionHash, t.logIndex)),
+          !fundUsed.has(key(t.transactionHash, t.logIndex)) &&
+          !taken(t.transactionHash, t.logIndex),
       )
       .sort((a, b) => b.logIndex - a.logIndex)[0];
     return f ? key(f.transactionHash, f.logIndex) : null;
   };
+  const fundingLog = (k: string) =>
+    funding.find((t) => key(t.transactionHash, t.logIndex) === k) as (typeof funding)[number];
   for (const row of x.rows) {
     const withId = all.filter(
       (e) => e.id === row.depositId.toLowerCase() && eq(e.depository, row.depository),
@@ -223,7 +235,6 @@ export function matchPayment(
       return fundKey !== null;
     });
     if (!hit) return { ok: false, reason: idSeen ? 'deposit_mismatch' : 'no_deposit_event' };
-    if (fundKey) fundUsed.add(fundKey);
     used.add(key(hit.txHash, hit.logIndex));
     claims.push({
       txHash: hit.txHash,
@@ -233,8 +244,20 @@ export function matchPayment(
       amount: hit.amount,
       block: hit.block,
     });
+    if (fundKey) {
+      fundUsed.add(fundKey);
+      const t = fundingLog(fundKey);
+      claims.push({
+        txHash: t.transactionHash.toLowerCase(),
+        logIndex: t.logIndex,
+        kind: 'funding',
+        orderId: row.orderId,
+        amount: t.args.value,
+        block: t.blockNumber,
+      });
+    }
   }
-  const depositTxs = new Set(claims.map((c) => c.txHash));
+  const depositTxs = new Set(claims.filter((c) => c.kind === 'deposit').map((c) => c.txHash));
   const blockOf = (h: string) => sent.find((s) => eq(s.hash, h))?.receipt.blockNumber ?? 0n;
   const done = (path: 'batch' | 'contract'): MatchResult => {
     let block = 0n;

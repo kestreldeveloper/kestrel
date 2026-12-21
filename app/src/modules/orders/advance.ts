@@ -132,7 +132,10 @@ const depositUsd = (o: OrderRow) => o.totalMicros - o.kestrelFeeMicros;
  * The KestrelCheckout order rebuilt from the stored row (what the service signed off and the buyer's call carries):
  * the deposit id comes from the stored depositErc20 call, deadline = the price lock in seconds. Null if unreadable.
  */
-function contractOrderHash(order: OrderRow, op: BuiltOpRow): { orderHash: Hex; depositId: Hex } | null {
+export function contractOrderHash(
+  order: OrderRow,
+  op: BuiltOpRow,
+): { orderHash: Hex; depositId: Hex } | null {
   const deposit = (op.calls as { data: Hex }[])[1];
   if (!deposit) return null;
   try {

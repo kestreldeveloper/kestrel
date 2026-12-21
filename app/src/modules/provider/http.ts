@@ -20,6 +20,8 @@ export const httpSettings = {
   expiryPerMin: () => config.PROVIDER_EXPIRY_PER_MIN,
   /** r3-money-03: calls per minute only the expiry lane may use (public quotes stop below them). */
   expiryFloorPerMin: () => config.PROVIDER_EXPIRY_FLOOR_PER_MIN,
+  /** LIM-03: one client's share of the public lane, in percent of its ceiling. */
+  publicClientPct: () => config.PROVIDER_PUBLIC_CLIENT_PCT,
 };
 
 /** The Provider's per-minute budget split by lane (lib/upstream.ts). */
@@ -28,6 +30,7 @@ export const providerBudget = () => ({
   fulfilReserve: httpSettings.fulfilReservePerMin(),
   laneCaps: { expiry: httpSettings.expiryPerMin() },
   laneFloors: { expiry: httpSettings.expiryFloorPerMin() },
+  publicClientPct: httpSettings.publicClientPct(),
 });
 
 const FORK_CHAIN_IDS: readonly number[] = [31337];

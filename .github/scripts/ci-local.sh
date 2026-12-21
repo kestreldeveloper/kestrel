@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Local CI: runs the same jobs, with the same commands, as .github/workflows/ci.yml.
 # The workflow skips itself on a private repository, so this script is the CI for the private repo.
-# Usage: .github/scripts/ci-local.sh [--only job[,job...]] [--list]
-#   jobs: hygiene contracts app web guard semgrep gitleaks slither
-# Logs: .ci-local/logs/<timestamp>/<job>.log. Exit 0 only if every selected job passed.
+# Usage: .github/scripts/ci-local.sh [--only job[,job...]] [--fail-fast] [--list]
+#   jobs: hygiene contracts app web sdk sdkpy guard semgrep gitleaks slither
+#   --fail-fast   stop at the first failed job (the pre-push hook, .githooks/pre-push, uses it)
+# Logs: .ci-local/logs/<timestamp>/<job>.log, plus HEAD (the commit sha and whether the tree was clean). Exit 0 only if every selected job passed.
 # A missing scanner binary FAILS its job with the install command (never a silent skip).
 # The app job needs Postgres (kestrel_test) and Redis on localhost; see README Requirements.
 set -uo pipefail
@@ -11,17 +12,21 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 export PATH="$HOME/.foundry/bin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 export LC_ALL="${LC_ALL:-en_US.UTF-8}"
-JOBS="hygiene contracts app web guard semgrep gitleaks slither"
+JOBS="hygiene contracts app web sdk sdkpy guard semgrep gitleaks slither"
 only=""
+failfast=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --only) only="${2:-}"; shift 2 ;;
+    --fail-fast) failfast=1; shift ;;
     --list) for j in $JOBS; do echo "$j"; done; exit 0 ;;
     *) echo "ci-local: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 logdir="$root/.ci-local/logs/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$logdir"
+# The commit these logs belong to (and whether the tree had uncommitted changes), so a log ties to a SHA.
+{ git rev-parse HEAD 2>/dev/null || echo "not a git checkout"; git status --porcelain 2>/dev/null | grep -q . && echo "dirty: uncommitted changes in the tree" || echo "clean"; } >"$logdir/HEAD"
 
 need() { # need <binary> <install command>
   command -v "$1" >/dev/null 2>&1 || { echo "ci-local: $1 is not installed. Install it: $2" >&2; return 1; }
@@ -48,6 +53,11 @@ job_web() {
   need bun "curl -fsSL https://bun.sh/install | bash -s bun-v1.4.5" || return 1
   (cd web && rm -f tsconfig.tsbuildinfo && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run test && bun run build)
 }
+job_sdk() {
+  need bun "curl -fsSL https://bun.sh/install | bash -s bun-v1.4.5" || return 1
+  (cd sdk && bun install --frozen-lockfile --ignore-scripts && bunx tsc --noEmit -p . && bun test)
+}
+job_sdkpy() { (cd sdk-python && python3 -I -m unittest discover -s tests -t .); }
 job_guard() { .githooks/public-guard.sh && bash .github/scripts/guard.test.sh && bash app/scripts/server/deploy-local.test.sh; }
 job_semgrep() { need semgrep "pipx install semgrep==1.181.0" || return 1; bash .github/scripts/semgrep.sh; }
 job_gitleaks() {
@@ -67,6 +77,7 @@ for j in $JOBS; do
     echo "ci-local: $j ok"
   else
     echo "ci-local: $j FAILED (see $logdir/$j.log)"; tail -15 "$logdir/$j.log"; failed=1
+    if [ "$failfast" -eq 1 ]; then echo "ci-local: --fail-fast, stopping after $j"; break; fi
   fi
 done
 [ "$failed" -eq 0 ] && echo "ci-local: all selected jobs green"

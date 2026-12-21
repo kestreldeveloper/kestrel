@@ -20,25 +20,39 @@ const where = (t: Target) =>
 
 /** Settings tests may change. */
 export const hintSettings = {
+  /** Hints kept per source (MON-L3: per poster, not per order). */
   max: () => config.PAYMENT_HINTS_MAX,
+  /** Hints kept per order or batch across all sources (the largest, then newest, source gives way first). */
+  total: () => config.PAYMENT_HINTS_MAX * 8,
   deadSec: () => config.PAYMENT_HINT_DEAD_SEC,
   /** The clock hints are stamped with; the worker points it at its own clock so ages agree. */
   now: () => Date.now(),
 };
 
+const rank = (r: HintRow) => (r.state === 'dead' ? 0 : r.state === 'new' ? 1 : 2);
+/** The `n` hints of `rows` to drop first: never one proven ours; dead ones, then the oldest. */
+const dropOrder = (rows: HintRow[], n: number) =>
+  rows
+    .filter((r) => r.state !== 'ours')
+    .sort((a, b) => rank(a) - rank(b) || Number(a.id - b.id))
+    .slice(0, Math.max(n, 0));
+
 /**
- * Stores transaction hashes as hints for an order or a batch. A hash already stored is left as it is. Past the cap the
- * oldest hint that is not proven ours is dropped (dead ones first), so junk can never push out the real payment once
- * the worker has seen it. Returns the hashes now stored.
+ * Stores transaction hashes as hints for an order or a batch, under the poster's source. A hash this source already
+ * stored is left as it is. Audit MON-L3: the window is per source. Past `max` for this source, its own oldest hint
+ * that is not proven ours is dropped (dead ones first), so one source's junk never pushes out another source's
+ * hint (an ETH fee that is not mined yet has only its hint). Past `total` for the order, the source holding the most
+ * hints (the newest such source on a tie) gives way. Returns the hashes now stored.
  */
 export async function addHints(
   t: Target,
   hashes: string[],
-  opts: { userOpHash?: string } = {},
+  opts: { userOpHash?: string; source?: string } = {},
   db: DbOrTx = getDb(),
 ): Promise<string[]> {
   const clean = [...new Set(hashes.map((h) => h.toLowerCase()))];
   if (clean.some((h) => !TX_HASH.test(h))) throw new AppError('VALIDATION', 'Bad transaction hash.');
+  const source = opts.source ?? '';
   return db.transaction(async (tx) => {
     for (const h of clean)
       await tx
@@ -47,34 +61,61 @@ export async function addHints(
           orderId: t.orderId ?? null,
           batchId: t.batchId ?? null,
           txHash: h,
+          source,
           userOpHash: opts.userOpHash?.toLowerCase() ?? null,
           createdAt: new Date(hintSettings.now()),
         })
         .onConflictDoNothing();
-    const rows = await tx.select().from(paymentHints).where(where(t)).orderBy(asc(paymentHints.id));
-    const over = rows.length - hintSettings.max();
-    if (over > 0) {
-      const rank = (r: HintRow) => (r.state === 'dead' ? 0 : r.state === 'new' ? 1 : 2);
-      const drop = rows
-        .filter((r) => r.state !== 'ours')
-        .sort((a, b) => rank(a) - rank(b) || Number(a.id - b.id))
-        .slice(0, over)
-        .map((r) => r.id);
-      if (drop.length) await tx.delete(paymentHints).where(inArray(paymentHints.id, drop));
+    let rows = await tx.select().from(paymentHints).where(where(t)).orderBy(asc(paymentHints.id));
+    const mine = rows.filter((r) => r.source === source);
+    const drop = new Set(dropOrder(mine, mine.length - hintSettings.max()).map((r) => r.id));
+    rows = rows.filter((r) => !drop.has(r.id));
+    while (rows.length > hintSettings.total()) {
+      const by = new Map<string, HintRow[]>();
+      for (const r of rows) by.set(r.source, [...(by.get(r.source) ?? []), r]);
+      const first = (g: HintRow[]) => Number((g[0] as HintRow).id);
+      const [, biggest] = [...by.entries()]
+        .filter(([, g]) => dropOrder(g, 1).length > 0)
+        .sort(([, a], [, b]) => b.length - a.length || first(b) - first(a))[0] ?? [null, null];
+      const gone = biggest ? dropOrder(biggest, 1)[0] : undefined;
+      if (!gone) break;
+      drop.add(gone.id);
+      rows = rows.filter((r) => r.id !== gone.id);
     }
-    const kept = await tx.select({ h: paymentHints.txHash }).from(paymentHints).where(where(t));
+    if (drop.size) await tx.delete(paymentHints).where(inArray(paymentHints.id, [...drop]));
+    const kept = await tx
+      .select({ h: paymentHints.txHash })
+      .from(paymentHints)
+      .where(and(where(t), eq(paymentHints.source, source)));
     return kept.map((r) => r.h);
   });
 }
 
-/** Hints the worker should read, newest first (dead ones are skipped). */
+/**
+ * Hints the worker should read (dead ones are skipped). MON-L3: fair across sources, so one source's junk cannot
+ * crowd the read window either: each source's newest hint first, sources in the order they first reported, then
+ * each source's next newest, and so on.
+ */
 export async function liveHints(t: Target, db: DbOrTx = getDb()): Promise<HintRow[]> {
   const rows = await db
     .select()
     .from(paymentHints)
     .where(and(where(t), ne(paymentHints.state, 'dead')))
     .orderBy(asc(paymentHints.id));
-  return rows.reverse();
+  const firstSeen = await db
+    .select({ source: paymentHints.source, first: sql<string>`min(${paymentHints.id})::text` })
+    .from(paymentHints)
+    .where(where(t))
+    .groupBy(paymentHints.source);
+  const order = new Map(firstSeen.map((f) => [f.source, BigInt(f.first)]));
+  const by = new Map<string, HintRow[]>();
+  for (const r of [...rows].reverse()) by.set(r.source, [...(by.get(r.source) ?? []), r]);
+  const groups = [...by.entries()]
+    .sort(([a], [b]) => Number((order.get(a) ?? 0n) - (order.get(b) ?? 0n)))
+    .map(([, g]) => g);
+  const out: HintRow[] = [];
+  for (let i = 0; out.length < rows.length; i++) for (const g of groups) if (g[i]) out.push(g[i] as HintRow);
+  return out;
 }
 
 export async function setHintState(
@@ -214,7 +255,7 @@ export async function claimCounts(orderIds: string[], db: DbOrTx = getDb()) {
     if (!r.orderId) continue;
     const e = m.get(r.orderId) ?? { deposit: 0, fee: 0, batchFee: false };
     if (r.kind === 'deposit') e.deposit += r.n;
-    else e.fee += r.n;
+    else if (r.kind === 'fee') e.fee += r.n;
     m.set(r.orderId, e);
   }
   return m;

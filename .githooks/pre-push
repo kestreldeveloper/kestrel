@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# pre-push hook: run the local CI (.github/scripts/ci-local.sh, every job of .github/workflows/ci.yml) before any push,
+# and refuse the push on the first failed job (--fail-fast). The private repository's GitHub jobs skip by design, so
+# this hook is what makes CI run on every push.
+#
+# Install once per clone:  git config core.hooksPath .githooks   (or: bash .github/scripts/setup-hooks.sh)
+# Needs what ci-local.sh needs: Bun, Foundry, Python 3, semgrep, gitleaks, slither, and Postgres (kestrel_test) plus
+# Redis on localhost for the app job (TEST_DATABASE_URL / REDIS_URL to point elsewhere). See README "Checks".
+#
+# Skipping is explicit and loud: KESTREL_SKIP_PREPUSH=1 git push ...   (nothing else skips it; `git push --no-verify`
+# also bypasses every git hook, so never use it out of habit). A skipped push must still get a green ci-local run on the
+# pushed commit before it is released.
+set -uo pipefail
+root="$(git rev-parse --show-toplevel)"
+if [ "${KESTREL_SKIP_PREPUSH:-}" = "1" ]; then
+  {
+    echo "################################################################################"
+    echo "pre-push: SKIPPED by KESTREL_SKIP_PREPUSH=1. Local CI did NOT run on this push."
+    echo "pre-push: run .github/scripts/ci-local.sh on the pushed commit before any release."
+    echo "################################################################################"
+  } >&2
+  exit 0
+fi
+# git feeds the refs on stdin; nothing to check when the push deletes refs only.
+if ! [ -t 0 ]; then
+  refs="$(cat)"
+  if [ -n "$refs" ] && ! printf '%s\n' "$refs" | awk '$2 != "0000000000000000000000000000000000000000" {f=1} END {exit !f}'; then
+    exit 0
+  fi
+fi
+echo "pre-push: running .github/scripts/ci-local.sh --fail-fast (KESTREL_SKIP_PREPUSH=1 skips it)" >&2
+if ! bash "$root/.github/scripts/ci-local.sh" --fail-fast </dev/null >&2; then
+  echo "pre-push: local CI failed; the push is refused. Fix it, or skip explicitly with KESTREL_SKIP_PREPUSH=1." >&2
+  exit 1
+fi

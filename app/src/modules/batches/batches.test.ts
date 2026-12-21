@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import {
   decodeFunctionData,
   encodeAbiParameters,
@@ -15,7 +15,7 @@ import { createApp } from '../../app';
 import { config } from '../../config';
 import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
-import { batchRows, builtOps, cards, orders, paymentClaims } from '../../db/schema';
+import { batchRows, builtOps, cards, orders, orgMembers, paymentClaims } from '../../db/schema';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { decodeBulkBatch } from '../../shared/decode';
 import { softAuthenticator } from '../accounts/testkit';
@@ -269,6 +269,48 @@ const upload = (orgId: string, csv: string, token: string) =>
   call('POST', `/v1/orgs/${orgId}/batches`, csv, token, 'text/csv');
 
 describe('bulk batches', () => {
+  test('audit Info (batch spend): an approver removed while the rows are built no longer carries the batch', async () => {
+    const o = await newOrg();
+    const ap = await passkeyMember(o.orgId, o.token, 'approver');
+    await getRedis().del(...(await getRedis().keys('rl:*')));
+    await post(`/v1/orgs/${o.orgId}/policy`, { approvalThreshold: 1 }, o.token);
+    const up = await upload(o.orgId, CSV, o.token);
+    const batchId = up.body.batch.batchId as string;
+    const ask = await post(`/v1/orgs/${o.orgId}/batches/${batchId}/approval`, {}, o.token);
+    const rid = ask.body.approvalRequestId as string;
+    const opts = await post(`/v1/orgs/${o.orgId}/approvals/${rid}/options`, {}, ap.token);
+    const yes = await post(
+      `/v1/orgs/${o.orgId}/approvals/${rid}/approve`,
+      { assertion: ap.auth.assert(opts.body.challenge) },
+      ap.token,
+    );
+    expect(yes.body).toMatchObject({ status: 'approved' });
+    // the only approver is removed after the gate checked the approval, while the Provider and Relay calls run
+    const quote = relayDeps.fetch;
+    let removed = false;
+    relayDeps.fetch = async (url, init) => {
+      if (!removed) {
+        removed = true;
+        await getDb()
+          .update(orgMembers)
+          .set({ removedAt: new Date() })
+          .where(and(eq(orgMembers.orgId, o.orgId), eq(orgMembers.role, 'approver')));
+      }
+      return quote(url, init);
+    };
+    const pay = await post(
+      `/v1/orgs/${o.orgId}/batches/${batchId}/pay`,
+      { buyer: BUYER, atomic: true },
+      o.token,
+    );
+    expect(removed).toBe(true);
+    expect(pay.status).toBe(409);
+    expect(pay.body.error.message).toContain('The approval for this batch is no longer valid');
+    // nothing was spent and no order row was kept
+    expect((await get(`/v1/orgs/${o.orgId}/approvals/${rid}`, o.token)).body.status).not.toBe('used');
+    expect(await getDb().select().from(orders)).toHaveLength(0);
+  });
+
   test('upload -> approval -> one atomic payment -> every row delivered -> batch.completed once', async () => {
     const o = await newOrg();
     const ap = await passkeyMember(o.orgId, o.token, 'approver');

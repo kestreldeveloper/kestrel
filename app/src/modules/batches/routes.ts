@@ -132,6 +132,11 @@ const caller = (c: Context<Env>) =>
     .update(`${c.req.header('authorization') ?? ''}|${c.req.header('cookie') ?? ''}`)
     .digest('hex')}`;
 
+/**
+ * Mounts the bulk order routes under /v1/orgs/:id/batches: upload (CSV or JSON rows), read, report.csv, ask for
+ * approval, build the payment (/pay) and report the payment transaction (/submitted). Session members need a buyer
+ * or owner role; API keys need the batch scope. Hints from /submitted are kept per reporting member (MON-L3).
+ */
 export function batchRoutes(app: Hono<Env>): void {
   app.use('/v1/orgs/:id/batches', idempotency({ caller }));
   const r = new Hono<AuthEnv>();
@@ -252,6 +257,7 @@ export function batchRoutes(app: Hono<Env>): void {
       a.orgId,
       c.req.param('batchId'),
       b.feeTxHash ? [b.txHash, b.feeTxHash] : [b.txHash],
+      a.memberId,
     );
     if (out.stored) for (const id of out.orderIds) await enqueueAdvance(id).catch(() => undefined);
     // a hint (security review r1b-money-02): accepted, never exclusive; the worker finds the payment itself

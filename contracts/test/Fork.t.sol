@@ -12,6 +12,7 @@ import {Deploy} from "../script/Deploy.s.sol";
 import {VerifyDeploy} from "../script/VerifyDeploy.s.sol";
 import {Permit2Signer} from "./utils/CheckoutBase.sol";
 import {SafeKit} from "./utils/SafeKit.sol";
+import {LogFedVerifyDeploy} from "./utils/LogFedVerifyDeploy.sol";
 
 /// @dev Runs against real Robinhood Chain 4663 state, forked at the latest block (the public RPC keeps only about
 /// ten minutes of state, so never pin an old block). Set ROBINHOOD_RPC_URL to run; skipped otherwise.
@@ -24,6 +25,8 @@ contract ForkTest is Permit2Signer, SafeKit {
     KestrelCheckout internal checkout;
     ReceiptAnchor internal anchor;
     Deploy internal script;
+    /// @dev The deploy is simulated on the fork, so its logs are not on the RPC: the verifier gets the recorded ones.
+    LogFedVerifyDeploy internal fedVerifier;
     address internal ownerSafe;
     address internal feeSafe;
     address internal buyer;
@@ -51,7 +54,10 @@ contract ForkTest is Permit2Signer, SafeKit {
         ownerSafe = _makeSafe("forkOwner", 3, 2);
         feeSafe = _makeSafe("forkFee", 3, 2);
         script = new Deploy();
+        fedVerifier = new LogFedVerifyDeploy();
+        vm.recordLogs();
         (checkout, anchor) = script.deploy(_cfg());
+        fedVerifier.feed(vm.getRecordedLogs());
         (buyer, buyerKey) = makeAddrAndKey("forkBuyer");
         deal(USDG, buyer, 1_000e6);
         assertEq(IERC20(USDG).balanceOf(buyer), 1_000e6);
@@ -187,7 +193,7 @@ contract ForkTest is Permit2Signer, SafeKit {
 
     /// VerifyDeploy on real 4663 state: pinned USDG and depository, real Safes, live codehash against the artifact.
     function test_fork_verifyDeploy() public onlyFork {
-        VerifyDeploy v = new VerifyDeploy();
+        VerifyDeploy v = fedVerifier;
         VerifyDeploy.Deployment memory d = VerifyDeploy.Deployment({
             chainId: 4663,
             checkout: address(checkout),

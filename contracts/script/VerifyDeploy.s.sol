@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {KestrelCheckout} from "../src/KestrelCheckout.sol";
 import {ReceiptAnchor} from "../src/ReceiptAnchor.sol";
 import {Deploy} from "./Deploy.s.sol";
@@ -13,8 +14,14 @@ import {Deploy} from "./Deploy.s.sol";
 /// with the same foundry.toml: bytecode_hash = "none" makes this exact), owners and pending owners, every immutable,
 /// the depository allowlist, unpaused, the anchorer and the anchor start hour; then reruns Deploy.checkConfig on live
 /// state (on 4663: the pinned USDG and Relay depository, and the real-Safe checks on the owner and fee Safe).
-/// Ownership: passes with owner == expected Safe and pendingOwner == 0, or (before the Safe accepts) with
-/// pendingOwner == expected Safe, which is reported as PENDING. Anything else fails.
+/// Ownership: passes with owner == expected Safe and pendingOwner == 0. PENDING (pendingOwner == expected Safe, not
+/// accepted yet) passes only while the current owner is the deployer named in the record's optional `deployer` field.
+/// Deploy.s.sol gives ownership straight to the Safe and never writes `deployer`, so for its deployments any PENDING
+/// state fails: an interim owner could have used its powers before handing over. Anything else fails.
+/// Allowlist: the depository allowlist is a mapping, so it is rebuilt by replaying every DepositoryUpdated log the
+/// checkout emitted from the record's `block` to now (eth_getLogs, in chunks of KESTREL_LOG_CHUNK blocks, default
+/// 10000). It fails when a log is missing for the recorded depository (logs incomplete: wrong block or RPC), when the
+/// replay disagrees with live isDepository, or when any depository other than the recorded one is allowlisted.
 /// Run: forge script script/VerifyDeploy.s.sol --rpc-url robinhood   (no --broadcast; it sends nothing)
 contract VerifyDeploy is Script {
     struct Deployment {
@@ -43,7 +50,7 @@ contract VerifyDeploy is Script {
             "KESTREL_DEPLOYMENT_FILE", string.concat("../app/deployments/", vm.toString(block.chainid), ".json")
         );
         Deployment memory d = read(path);
-        ownershipPending = check(d);
+        ownershipPending = check(d, readDeployer(path));
         console.log(ownershipPending ? "VerifyDeploy: OK, ownership PENDING acceptance" : "VerifyDeploy: OK");
     }
 
@@ -62,8 +69,27 @@ contract VerifyDeploy is Script {
         d.deployBlock = vm.parseJsonUint(j, ".block");
     }
 
-    /// @return ownershipPending True when either contract still waits for the Safe to accept ownership.
+    /// @notice The record's optional `deployer`: the only account allowed to hold ownership while the Safe has not
+    /// accepted yet. Zero when absent (Deploy.s.sol records never carry it, because it never uses an interim owner).
+    /// @param path Path of the deployment record.
+    /// @return deployer The recorded deployer, or address(0).
+    function readDeployer(string memory path) public view returns (address deployer) {
+        string memory j = vm.readFile(path);
+        if (vm.keyExistsJson(j, ".deployer")) deployer = vm.parseJsonAddress(j, ".deployer");
+    }
+
+    /// @notice Check a deployment with no recorded deployer: a PENDING ownership state always fails.
+    /// @param d The deployment record.
+    /// @return ownershipPending Always false when it returns (PENDING fails without a recorded deployer).
     function check(Deployment memory d) public returns (bool ownershipPending) {
+        return check(d, address(0));
+    }
+
+    /// @notice Check a deployment against live state.
+    /// @param d The deployment record.
+    /// @param deployer The recorded deployer (zero if none): the only allowed current owner while PENDING.
+    /// @return ownershipPending True when either contract still waits for the Safe to accept ownership.
+    function check(Deployment memory d, address deployer) public returns (bool ownershipPending) {
         if (block.chainid != d.chainId) revert VerifyFailed("chain id");
         if (d.deployBlock > block.number) revert VerifyFailed("deploy block in the future");
         if (d.checkout.code.length == 0) revert VerifyFailed("checkout has no code");
@@ -77,14 +103,15 @@ contract VerifyDeploy is Script {
 
         KestrelCheckout k = KestrelCheckout(d.checkout);
         ReceiptAnchor a = ReceiptAnchor(d.anchor);
-        bool kPending = _owner(k.owner(), k.pendingOwner(), d.owner, "checkout");
-        bool aPending = _owner(a.owner(), a.pendingOwner(), d.owner, "anchor");
+        bool kPending = _owner(k.owner(), k.pendingOwner(), d.owner, deployer, "checkout");
+        bool aPending = _owner(a.owner(), a.pendingOwner(), d.owner, deployer, "anchor");
         ownershipPending = kPending || aPending;
 
         if (address(k.PERMIT2()) != d.permit2) revert VerifyFailed("permit2");
         if (address(k.USDG()) != d.usdg) revert VerifyFailed("usdg");
         if (k.FEE_SAFE() != d.feeSafe) revert VerifyFailed("fee safe");
         if (!k.isDepository(d.depository)) revert VerifyFailed("depository not allowlisted");
+        _checkAllowlist(k, d);
         if (k.paused()) revert VerifyFailed("paused");
         if (a.anchorer() != d.anchorer) revert VerifyFailed("anchorer");
         if (a.FIRST_HOUR() != d.firstHour) revert VerifyFailed("first hour");
@@ -104,7 +131,7 @@ contract VerifyDeploy is Script {
         );
     }
 
-    function _owner(address current, address pending, address expected, string memory which)
+    function _owner(address current, address pending, address expected, address deployer, string memory which)
         internal
         pure
         returns (bool isPending)
@@ -113,8 +140,78 @@ contract VerifyDeploy is Script {
             if (pending != address(0)) revert VerifyFailed(string.concat(which, " pending owner"));
             return false;
         }
-        if (pending == expected) return true;
+        if (pending == expected) {
+            if (deployer == address(0) || current != deployer) {
+                revert VerifyFailed(string.concat(which, " interim owner is not the recorded deployer"));
+            }
+            return true;
+        }
         revert VerifyFailed(string.concat(which, " owner"));
+    }
+
+    /// @dev Rebuild the allowlist from DepositoryUpdated logs and compare it with live state: the recorded depository
+    /// must have a log (else the logs are incomplete), the replayed value of every named depository must equal live
+    /// isDepository, and no depository other than the recorded one may be allowlisted.
+    function _checkAllowlist(KestrelCheckout k, Deployment memory d) internal view {
+        Vm.EthGetLogs[] memory logs = _depositoryLogs(address(k), d.deployBlock, block.number);
+        address[] memory seen = new address[](logs.length);
+        bool[] memory allowed = new bool[](logs.length);
+        uint256 n;
+        for (uint256 i; i < logs.length; ++i) {
+            Vm.EthGetLogs memory l = logs[i];
+            if (
+                l.emitter != address(k) || l.topics.length != 2
+                    || l.topics[0] != KestrelCheckout.DepositoryUpdated.selector || l.data.length != 32 || l.removed
+            ) revert VerifyFailed("depository log shape");
+            address dep = address(uint160(uint256(l.topics[1])));
+            bool on = abi.decode(l.data, (bool));
+            uint256 j;
+            while (j < n && seen[j] != dep) ++j;
+            if (j == n) seen[n++] = dep;
+            allowed[j] = on; // logs come in chain order: the last one wins
+        }
+        bool recorded;
+        for (uint256 j; j < n; ++j) {
+            if (allowed[j] != k.isDepository(seen[j])) revert VerifyFailed("depository log mismatch");
+            if (seen[j] == d.depository) recorded = true;
+            else if (allowed[j]) revert VerifyFailed("extra depository allowlisted");
+        }
+        if (!recorded) revert VerifyFailed("depository log missing");
+    }
+
+    /// @dev Every DepositoryUpdated log of `checkout` in [fromBlock, toBlock], in chain order, read from the RPC in
+    /// chunks (public RPCs cap the range of one eth_getLogs). Virtual so local tests, which have no RPC, can feed the
+    /// logs they recorded.
+    function _depositoryLogs(address checkout, uint256 fromBlock, uint256 toBlock)
+        internal
+        view
+        virtual
+        returns (Vm.EthGetLogs[] memory logs)
+    {
+        uint256 chunk = vm.envOr("KESTREL_LOG_CHUNK", uint256(10_000));
+        if (chunk == 0) revert VerifyFailed("log chunk");
+        bytes32[] memory topics = new bytes32[](1);
+        topics[0] = KestrelCheckout.DepositoryUpdated.selector;
+        for (uint256 from = fromBlock; from <= toBlock; from += chunk) {
+            uint256 to = from + chunk - 1;
+            if (to > toBlock) to = toBlock;
+            logs = _concat(logs, vm.eth_getLogs(from, to, checkout, topics));
+        }
+    }
+
+    function _concat(Vm.EthGetLogs[] memory x, Vm.EthGetLogs[] memory y)
+        internal
+        pure
+        returns (Vm.EthGetLogs[] memory z)
+    {
+        if (y.length == 0) return x;
+        z = new Vm.EthGetLogs[](x.length + y.length);
+        for (uint256 i; i < x.length; ++i) {
+            z[i] = x[i];
+        }
+        for (uint256 i; i < y.length; ++i) {
+            z[x.length + i] = y[i];
+        }
     }
 
     /// @dev keccak of the build artifact's runtime code (immutables are zero there).

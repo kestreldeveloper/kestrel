@@ -1,6 +1,7 @@
 """Kestrel API client and decode-before-sign check. Standard library only."""
 
 from .client import (
+    KESTREL_FEE_BPS,
     ROBINHOOD,
     Catalog,
     Kestrel,
@@ -30,6 +31,7 @@ from .decode import (
 )
 
 __all__ = [
+    "KESTREL_FEE_BPS",
     "ROBINHOOD",
     "Allowed",
     "BulkExpect",

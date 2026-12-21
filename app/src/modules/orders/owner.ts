@@ -6,7 +6,7 @@ import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { countPaidCard } from '../fraud/velocity';
 import { ProviderError } from '../provider';
-import { depositIdOf, orderDeps, orderSettings } from './advance';
+import { contractOrderHash, depositIdOf, orderDeps, orderSettings } from './advance';
 import { matchPayment, type PaymentExpect, type Sent } from './attribution';
 import { readLoose } from './landed';
 import { claimsForOrder, claimsOnTxs, heldByOther, insertClaims } from './payments';
@@ -96,11 +96,19 @@ export async function refundEvidence(orderId: string): Promise<RefundEvidence> {
     invoiceState = null;
   }
   const refs = await ledgerRefs(orderId);
+  // MON-L2: the Relay route must be final before an owner refund ('unknown' when Relay cannot be read)
+  let relayState = 'unknown';
+  try {
+    relayState = await orderDeps.relayStatus(order.relayRequestId);
+  } catch {
+    relayState = 'unknown';
+  }
   return {
     depositTx: deposit?.txHash ?? null,
     feeTx: fee?.txHash ?? null,
     invoiceState,
     refunded: refs.has('refund') || refs.has('relay-refund'),
+    relayState,
   };
 }
 
@@ -147,6 +155,10 @@ export async function attachPayment(
       );
     sent.push({ hash: h as Hex, tx: s.tx, receipt: s.receipt });
   }
+  // MON-L1: the same expectation the worker builds, contract path included (a KestrelCheckout payment is judged by
+  // its CheckoutReceipt; without `contract` its deposit has no payer Transfer and could never be attached)
+  const checkout = orderSettings.checkout();
+  const rebuilt = order.payWith === 'USDG' && checkout ? contractOrderHash(order, open) : null;
   const x: PaymentExpect = {
     chainId: orderSettings.chainId(),
     payer: order.payerAddress,
@@ -154,6 +166,7 @@ export async function attachPayment(
     usdg: orderSettings.usdg(),
     rows: [{ orderId, depositId, depository: open.depository, amount: open.amountIn }],
     fee: { amount: open.feeAmount, to: open.feeRecipient },
+    contract: rebuilt ? { checkout, orderHash: rebuilt.orderHash } : null,
     allowedDepositories: orderSettings.allowedDepositories(),
   };
   const held = await claimsOnTxs(x.chainId, hashes);

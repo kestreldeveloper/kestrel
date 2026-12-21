@@ -231,5 +231,64 @@ class RedirectKeepsTheKey(unittest.TestCase):
             b.server_close()
 
 
+def transfer(to: str, amount: int) -> str:
+    return "0xa9059cbb" + word_addr(to) + word_uint(amount)
+
+
+class FeeRate(unittest.TestCase):
+    """AUDIT-SDK-05 (fixed): the fee is held to the pinned Kestrel rate; the card amount and the unit can be pinned."""
+
+    DEPOSIT = 52_290_000
+
+    def usdg(self, fee: int, card: str = "50000000") -> dict:
+        d = self.DEPOSIT
+        return {
+            "fees": {"cardMicros": card},
+            "pay": {"asset": "USDG", "amount": str(d + fee), "decimals": 6},
+            "depositId": "0x" + QUOTED_ID,
+            "calls": [
+                {"to": ROBINHOOD["usdg"], "data": approve(DEP, d), "value": "0"},
+                {"to": DEP, "data": deposit_erc20(ROBINHOOD["usdg"], d, QUOTED_ID), "value": "0"},
+                {"to": ROBINHOOD["usdg"], "data": transfer(SAFE, fee), "value": "0"},
+            ],
+        }
+
+    def eth(self, deposit: int, fee: int) -> dict:
+        return eth_order(
+            deposit + fee,
+            [{"to": DEP, "data": deposit_native(), "value": str(deposit)}, {"to": SAFE, "data": "0x", "value": str(fee)}],
+        )
+
+    def why(self, f) -> str:  # type: ignore[no-untyped-def]
+        try:
+            f()
+        except DecodeRefused as e:
+            return e.why
+        return "accepted"
+
+    def test_usdg_fee_of_three_percent_is_refused(self) -> None:
+        self.assertEqual(self.why(lambda: verify_order(self.usdg(1_500_000), BUYER, SAFE)), "fee above the Kestrel fee rate")  # type: ignore[arg-type]
+
+    def test_eth_fee_of_five_percent_is_refused(self) -> None:
+        self.assertEqual(self.why(lambda: verify_order(self.eth(10**16, 5 * 10**14), BUYER, SAFE)), "fee above the Kestrel fee rate")  # type: ignore[arg-type]
+
+    def test_pinned_card_amount_and_unit(self) -> None:
+        pin = {"card_micros": 50_000_000, "asset": "USDG"}
+        self.assertEqual(verify_order(self.usdg(784_000), BUYER, SAFE).total_out, self.DEPOSIT + 784_000)  # type: ignore[arg-type]
+        self.assertEqual(self.why(lambda: verify_order(self.usdg(784_000), BUYER, SAFE, **pin)), "fee above the Kestrel fee rate")  # type: ignore[arg-type]
+        self.assertEqual(
+            self.why(lambda: verify_order(self.usdg(760_000, "66666667"), BUYER, SAFE, **pin)),  # type: ignore[arg-type]
+            "card amount differs from the one asked for",
+        )
+        self.assertEqual(self.why(lambda: verify_order(self.eth(10**16, 10**14), BUYER, SAFE, asset="USDG")), "order is paid in another asset")  # type: ignore[arg-type]
+
+    def test_caller_rate_and_controls(self) -> None:
+        self.assertEqual(verify_order(self.usdg(1_500_000), BUYER, SAFE, max_fee_bps=300).total_out, self.DEPOSIT + 1_500_000)  # type: ignore[arg-type]
+        self.assertEqual(self.why(lambda: verify_order(self.usdg(750_000), BUYER, SAFE, max_fee_bps=True)), "fee rate to check against is not valid")  # type: ignore[arg-type]
+        ok = verify_order(self.usdg(750_000), BUYER, SAFE, "0x" + QUOTED_ID, card_micros="50000000", asset="USDG")  # type: ignore[arg-type]
+        self.assertEqual(ok.total_out, self.DEPOSIT + 750_000)
+        self.assertEqual(verify_order(self.eth(10**16, 10**14), BUYER, SAFE, asset="ETH").total_out, 10**16 + 10**14)  # type: ignore[arg-type]
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import {Vm} from "forge-std/Vm.sol";
 import {Deploy} from "../script/Deploy.s.sol";
 import {VerifyDeploy} from "../script/VerifyDeploy.s.sol";
 import {KestrelCheckout} from "../src/KestrelCheckout.sol";
 import {ReceiptAnchor} from "../src/ReceiptAnchor.sol";
 import {Permit2Signer} from "./utils/CheckoutBase.sol";
 import {MockUSDG, MockDepository} from "./utils/Mocks.sol";
+import {LogFedVerifyDeploy} from "./utils/LogFedVerifyDeploy.sol";
 
 /// @dev VerifyDeploy against a local deployment (chain 31337). Nothing is broadcast.
 contract VerifyDeployTest is Permit2Signer {
     Deploy internal script;
-    VerifyDeploy internal verifier;
+    LogFedVerifyDeploy internal verifier;
     MockUSDG internal usdg;
     MockDepository internal depo;
     address internal ownerSafe;
@@ -25,11 +27,12 @@ contract VerifyDeployTest is Permit2Signer {
         vm.roll(100);
         _etchPermit2();
         script = new Deploy();
-        verifier = new VerifyDeploy();
+        verifier = new LogFedVerifyDeploy();
         usdg = new MockUSDG();
         depo = new MockDepository();
         ownerSafe = address(new MockDepository());
         feeSafe = address(new MockDepository());
+        vm.recordLogs();
         (k, a) = script.deploy(
             Deploy.Config({
                 ownerSafe: ownerSafe,
@@ -40,6 +43,7 @@ contract VerifyDeployTest is Permit2Signer {
                 anchorer: job
             })
         );
+        verifier.feed(vm.getRecordedLogs());
     }
 
     function _d() internal view returns (VerifyDeploy.Deployment memory) {
@@ -154,23 +158,80 @@ contract VerifyDeployTest is Permit2Signer {
         VerifyDeploy.Deployment memory d0 = _d();
         _expectFail(d0, "checkout pending owner");
 
-        // Deployed to an interim owner, Safe not accepted yet: passes as PENDING.
+        // Deployed to an interim owner, Safe not accepted yet (L-7): PENDING passes only while the current owner is the
+        // recorded deployer; with no deployer in the record (every Deploy.s.sol record) it fails.
         address interim = makeAddr("interim");
+        vm.recordLogs();
         ReceiptAnchor a2 = new ReceiptAnchor(interim, job);
         vm.prank(interim);
         a2.transferOwnership(ownerSafe);
         KestrelCheckout k2 = new KestrelCheckout(interim, k.PERMIT2(), k.USDG(), feeSafe, address(depo));
         vm.prank(interim);
         k2.transferOwnership(ownerSafe);
+        verifier.feed(vm.getRecordedLogs());
         VerifyDeploy.Deployment memory d = _d();
         d.checkout = address(k2);
         d.anchor = address(a2);
-        assertTrue(verifier.check(d));
+        _expectFail(d, "checkout interim owner is not the recorded deployer");
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VerifyDeploy.VerifyFailed.selector, "checkout interim owner is not the recorded deployer"
+            )
+        );
+        verifier.check(d, makeAddr("someoneElse"));
+        assertTrue(verifier.check(d, interim));
         vm.prank(ownerSafe);
         k2.acceptOwnership();
+        // the anchor is still PENDING with the interim owner: same rule
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VerifyDeploy.VerifyFailed.selector, "anchor interim owner is not the recorded deployer"
+            )
+        );
+        verifier.check(d);
         vm.prank(ownerSafe);
         a2.acceptOwnership();
         assertFalse(verifier.check(d));
+    }
+
+    function test_readDeployer_optional() public view {
+        assertEq(verifier.readDeployer("test/fixtures/deployment.example.json"), address(0));
+    }
+
+    function test_check_allowlistReplay() public {
+        // A second depository allowlisted by the owner after deploy: refused as an extra entry.
+        address extra = address(new MockDepository());
+        vm.recordLogs();
+        vm.prank(ownerSafe);
+        k.setDepository(extra, true);
+        verifier.feed(vm.getRecordedLogs());
+        _expectFail(_d(), "extra depository allowlisted");
+        // Removed again: the replay ends with it off, and live state agrees.
+        vm.recordLogs();
+        vm.prank(ownerSafe);
+        k.setDepository(extra, false);
+        verifier.feed(vm.getRecordedLogs());
+        assertFalse(verifier.check(_d()));
+    }
+
+    function test_check_allowlistLogsIncomplete() public {
+        // Logs read from after the deploy block miss the constructor's entry: refused, never a silent pass.
+        VerifyDeploy.Deployment memory d = _d();
+        vm.roll(block.number + 5);
+        d.deployBlock = block.number;
+        _expectFail(d, "depository log missing");
+        // Replay that disagrees with live state (a log the chain does not back) is refused.
+        LogFedVerifyDeploy v2 = new LogFedVerifyDeploy();
+        vm.recordLogs();
+        vm.prank(ownerSafe);
+        k.setDepository(address(depo), false);
+        vm.prank(ownerSafe);
+        k.setDepository(address(depo), true);
+        Vm.Log[] memory logs = new Vm.Log[](1);
+        logs[0] = vm.getRecordedLogs()[0]; // keep only the "removed" log
+        v2.feed(logs);
+        vm.expectRevert(abi.encodeWithSelector(VerifyDeploy.VerifyFailed.selector, "depository log mismatch"));
+        v2.check(d);
     }
 
     function test_check_rerunsDeployRules() public {

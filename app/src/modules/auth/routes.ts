@@ -78,6 +78,11 @@ const WalletLogin = z.object({
   bearer: z.boolean().default(false),
 });
 
+/**
+ * Mounts the sign-in routes on `app`: passkey and wallet login (options, then proof), passkey add, session read,
+ * logout, sign-out everywhere (/v1/auth/sessions/revoke-all), step-up options, and org creation and invite acceptance
+ * with a first credential. Every POST reads JSON only and answers errors as `{ error: { code, message } }`.
+ */
 export function authRoutes(app: Hono<Env>): void {
   // r1b-access-07: a wallet message proves one action only. These routes (in orgs/routes.ts) accept a wallet proof
   // only when it carries their own statement and nonce purpose; every other wallet proof is a sign-in.
@@ -157,6 +162,8 @@ export function authRoutes(app: Hono<Env>): void {
       confirmedByYourCredentials: {
         apiKeys: madeWith.apiKeys,
         webhooks: madeWith.webhooks,
+        // ACC-02: invites these credentials confirmed and nobody has accepted yet
+        invites: madeWith.invites,
         notice: 'These are still active. If you did not make them, sign in again and revoke them.',
       },
     });

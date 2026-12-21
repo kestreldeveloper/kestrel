@@ -119,6 +119,7 @@ export async function revokeAllMySessions(p: Principal): Promise<{ ended: number
               sessionsEnded: ended,
               apiKeysLeft: made.apiKeys.filter((k) => k.orgId === m.orgId).map((k) => k.keyId),
               webhooksLeft: made.webhooks.filter((w) => w.orgId === m.orgId).map((w) => w.webhookId),
+              invitesLeft: made.invites.filter((i) => i.orgId === m.orgId).map((i) => i.memberId),
             },
           }))
         : [{ orgId: null, actor: p, action: 'sessions.revoke_all', detail: { sessionsEnded: ended } }],

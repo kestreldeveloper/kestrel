@@ -772,6 +772,7 @@ function webhookPaths() {
   };
 }
 
+/** The OpenAPI 3.1 document of the public API (openapi.test.ts checks every path in it is served). */
 export function openApiDocument() {
   return {
     openapi: '3.1.0',
@@ -935,6 +936,7 @@ export function openApiDocument() {
   };
 }
 
+/** Mounts GET /v1/openapi.json, which serves `openApiDocument()`. */
 export function apiDocs(app: Hono<Env>): void {
   app.get('/v1/openapi.json', (c) => {
     c.header('cache-control', 'public, max-age=300');

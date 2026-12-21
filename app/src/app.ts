@@ -1,15 +1,20 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { config } from './config';
+import { AppError } from './lib/errors';
 import { type Env, jsonError, notFound, requestId } from './lib/http';
 import { idempotency } from './lib/idempotency';
-import { orderRoutesLimit } from './lib/ratelimit';
+import { MAX_BODY_BYTES } from './lib/limits';
+import { clientIpFrom, hashIp, ipBucket, orderRoutesLimit } from './lib/ratelimit';
 import { getFastRedis } from './lib/redis';
+import { runAsClient } from './lib/upstream';
 import { ordersClosed, windDown } from './lib/windDown';
 import { apiDocs } from './modules/api/openapi';
 import { authRoutes } from './modules/auth/routes';
 import { batchRoutes } from './modules/batches/routes';
 import { checkoutRoutes } from './modules/checkout/routes';
+import { peerOf } from './modules/fraud/geofence';
 import { sanctionsAgeHours } from './modules/fraud/sanctions';
 import { apiKeyAuthorizer } from './modules/orgs/apikeys';
 import { orgRoutes } from './modules/orgs/routes';
@@ -47,6 +52,16 @@ export function createApp() {
   app.onError(jsonError);
   app.notFound(notFound);
   app.use('*', windDown()); // r1b-ops-03: the wind-down switch, before every route
+  // audit LIM-04: no route reads a body over 1 MB, even with Caddy (2 MB) bypassed
+  app.use(
+    '*',
+    bodyLimit({
+      maxSize: MAX_BODY_BYTES,
+      onError: () => {
+        throw new AppError('VALIDATION', 'The request body is larger than 1 MB.', 413);
+      },
+    }),
+  );
   // The site calls /v1 from its own origin; webhooks and health are not for browsers. No credentials are ever sent.
   const siteCors = cors({
     origin: (o) => (corsSettings.origins().includes(o) ? o : null),
@@ -71,6 +86,11 @@ export function createApp() {
       sanctionsAgeHours: await healthSettings.sanctionsAgeHours(),
     }),
   );
+  // audit LIM-03: every /v1 request runs as its client network, so its Provider calls come out of that client's share
+  app.use('/v1/*', (c, next) => {
+    const ip = clientIpFrom(c, peerOf(c));
+    return runAsClient(ip ? hashIp(ipBucket(ip)) : 'unknown', () => next());
+  });
   // r1b area A: order-creating POSTs are rate limited per client network (IPv6 /64) before anything else runs
   app.use('/v1/*', orderRoutesLimit());
   // a retried POST replays the first answer instead of running twice

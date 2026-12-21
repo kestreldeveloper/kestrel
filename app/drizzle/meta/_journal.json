@@ -50,6 +50,13 @@
       "when": 1797835731465,
       "tag": "0006_auth_audit",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797847121847,
+      "tag": "0007_lows_claims_and_hints",
+      "breakpoints": true
     }
   ]
 }

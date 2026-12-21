@@ -22,7 +22,13 @@ import { isSanctioned } from '../fraud/sanctions';
 import { emailCardsToday, reserveCards, type VelocityHold, velocitySettings } from '../fraud/velocity';
 import { addHints, hintBudget, liveHints } from '../orders/payments';
 import { insertBatchOrder } from '../orders/repository';
-import { batchSubjectHash, createApprovalRequest, liveStatus, standingStatus } from '../orgs/approvals';
+import {
+  batchSubjectHash,
+  createApprovalRequest,
+  liveApprovalCount,
+  liveStatus,
+  standingStatus,
+} from '../orgs/approvals';
 import { BUYER_ROLES } from '../orgs/gate';
 import { evaluatePolicy, periodStart } from '../orgs/policy';
 import { approverCount, getMember, getPolicy, linkOrgOrder, newId, spentSince } from '../orgs/repository';
@@ -644,6 +650,19 @@ async function recordPayment(
         .where(and(eq(batchRows.batchId, b.id), eq(batchRows.rowNo, r.rowNo)));
     }
     if (p.approvalId) {
+      // audit Info (fe39822): approvals were counted before the Provider calls; count them again here, under the
+      // request's row lock, so an approver removed or demoted meanwhile no longer carries this batch
+      const [held] = await tx.execute(
+        sql`select id from approval_requests where id = ${p.approvalId} and org_id = ${b.orgId} for update`,
+      );
+      const [ar] = held
+        ? await tx.select().from(approvalRequests).where(eq(approvalRequests.id, p.approvalId))
+        : [];
+      if (!ar || (await liveApprovalCount(ar, tx)) < ar.threshold)
+        throw new AppError(
+          'CONFLICT',
+          'The approval for this batch is no longer valid (an approver left or changed role). Ask for approval again.',
+        );
       const spent = await tx
         .update(approvalRequests)
         .set({ status: 'used', usedAt: new Date(now) })
@@ -756,6 +775,8 @@ export async function submitBatchPayment(
   orgId: string,
   batchId: string,
   txHashes: string[],
+  /** MON-L3: who reports (the member or API key member); hints are kept per source. */
+  source = '',
 ): Promise<{ batchId: string; txHashes: string[]; duplicate: boolean; stored: boolean; orderIds: string[] }> {
   const hashes = txHashes.map((h) => {
     if (!TX_HASH.test(h)) throw new AppError('VALIDATION', 'Bad transaction hash.');
@@ -772,7 +793,9 @@ export async function submitBatchPayment(
   const ids = (await getDb().select({ id: orders.id }).from(orders).where(eq(orders.batchId, b.id))).map(
     (o) => o.id,
   );
-  const before = new Set((await liveHints({ batchId: b.id })).map((h) => h.txHash));
+  const before = new Set(
+    (await liveHints({ batchId: b.id })).filter((h) => h.source === source).map((h) => h.txHash),
+  );
   const duplicate = hashes.every((h) => before.has(h));
   const waiting = await getDb()
     .select({ id: orders.id })
@@ -780,7 +803,7 @@ export async function submitBatchPayment(
     .where(and(eq(orders.batchId, b.id), eq(orders.status, 'built')));
   if (duplicate || waiting.length === 0 || !(await hintBudget(`batch:${b.id}`)))
     return { batchId: b.id, txHashes: hashes, duplicate, stored: false, orderIds: ids };
-  await addHints({ batchId: b.id }, hashes);
+  await addHints({ batchId: b.id }, hashes, { source });
   await getDb()
     .update(batches)
     .set({ paySubmittedAt: b.paySubmittedAt ?? new Date(), updatedAt: new Date() })

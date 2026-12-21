@@ -34,6 +34,8 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   ROLE: z.enum(['api', 'worker', 'migrate']).default('api'),
   PORT: z.coerce.number().int().min(1).max(65535).default(8080),
+  /** Interface the API listens on (audit LIM-04): loopback, behind Caddy on the same host. */
+  LISTEN_HOST: z.string().min(1).default('127.0.0.1'),
   LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent']).default('info'),
   DATABASE_URL: z.string().min(1).default('postgres://localhost/kestrel_dev'),
   TEST_DATABASE_URL: z.string().default(''),
@@ -310,6 +312,8 @@ const envSchema = z.object({
   VELOCITY_WALLET_HOLD_BUDGET_MIN: z.coerce.number().int().min(0).max(1440).default(60),
   /** Provider calls per minute kept for the expiry lane: public quotes stop this far below their own ceiling. */
   PROVIDER_EXPIRY_FLOOR_PER_MIN: z.coerce.number().int().min(0).max(600).default(2),
+  /** Audit LIM-03: percent of the Provider public-lane ceiling one client network may use per minute (at least 1). */
+  PROVIDER_PUBLIC_CLIENT_PCT: z.coerce.number().int().min(1).max(100).default(25),
   /** Upper bound on blocks per second, to size the final payment search over an order's whole life (measured ~8.4). */
   CHAIN_BLOCKS_PER_SEC_MAX: z.coerce.number().min(0.1).max(100).default(10),
   /** A failed Provider catalog call is remembered this long (the last good catalog is served meanwhile, if any). */

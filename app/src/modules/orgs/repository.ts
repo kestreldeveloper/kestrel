@@ -246,15 +246,36 @@ export async function acceptInvite(
 }
 
 /**
+ * ACC-02: withdraws the invites a member made that nobody has accepted yet, so an owner invite minted by a member who
+ * is then removed (or no longer an owner) cannot be redeemed later. Returns the invited member ids.
+ */
+async function revokeInvitesBy(tx: DbOrTx, orgId: string, memberId: string, now: Date): Promise<string[]> {
+  const rows = await tx
+    .update(orgMembers)
+    .set({ removedAt: now, inviteExpiresAt: now })
+    .where(
+      and(
+        eq(orgMembers.orgId, orgId),
+        eq(orgMembers.addedBy, memberId),
+        isNotNull(orgMembers.inviteHash),
+        isNull(orgMembers.removedAt),
+      ),
+    )
+    .returning({ id: orgMembers.id });
+  return rows.map((r) => r.id);
+}
+
+/**
  * Removes a member (never the last owner). An API member's keys are revoked with it. Its credentials leave with it
  * (r3-auth-04): the same wallet or passkey can be added again later, and a credential now on no member is signed out.
+ * ACC-02: the invites it made that are still open are withdrawn too, and listed in the answer.
  */
 export async function removeMember(
   orgId: string,
   memberId: string,
   now = new Date(),
   db: DbOrTx = getDb(),
-): Promise<Awaited<ReturnType<typeof dropMemberCredentials>>> {
+): Promise<Awaited<ReturnType<typeof dropMemberCredentials>> & { invitesRevoked: string[] }> {
   return db.transaction(async (tx) => {
     await lockOrg(tx, orgId);
     const m = await getMember(orgId, memberId, tx);
@@ -266,18 +287,23 @@ export async function removeMember(
       .update(apiKeys)
       .set({ revokedAt: now })
       .where(and(eq(apiKeys.memberId, memberId), isNull(apiKeys.revokedAt)));
-    return dropMemberCredentials(orgId, memberId, tx);
+    const invitesRevoked = await revokeInvitesBy(tx, orgId, memberId, now);
+    return { ...(await dropMemberCredentials(orgId, memberId, tx)), invitesRevoked };
   });
 }
 
-/** Changes a member's role (never the last owner's; API members keep the api role). */
+/**
+ * Changes a member's role (never the last owner's; API members keep the api role). ACC-02: an owner who stops being
+ * an owner loses the invites it made that are still open; their ids are returned.
+ */
 export async function setRole(
   orgId: string,
   memberId: string,
   role: Exclude<MemberRole, 'api'>,
   db: DbOrTx = getDb(),
-): Promise<void> {
-  await db.transaction(async (tx) => {
+  now = new Date(),
+): Promise<{ invitesRevoked: string[] }> {
+  return db.transaction(async (tx) => {
     await lockOrg(tx, orgId);
     const m = await getMember(orgId, memberId, tx);
     if (!m) throw new AppError('NOT_FOUND', 'Member not found.');
@@ -288,6 +314,9 @@ export async function setRole(
         'The last owner cannot change role. Make another member an owner first.',
       );
     await tx.update(orgMembers).set({ role }).where(eq(orgMembers.id, memberId));
+    const invitesRevoked =
+      m.role === 'owner' && role !== 'owner' ? await revokeInvitesBy(tx, orgId, memberId, now) : [];
+    return { invitesRevoked };
   });
 }
 

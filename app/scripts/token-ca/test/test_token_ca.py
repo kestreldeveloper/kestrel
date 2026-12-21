@@ -199,8 +199,16 @@ class BotAPI(http.server.BaseHTTPRequestHandler):
             return self.reply({"ok": True, "result": [{"status": "creator", "user": {"id": ADMIN, "is_bot": False}},
                                                       {"status": "administrator", "user": {"id": OTHER_BOT, "is_bot": True}}]})
         if method == "sendMessage":
+            res = {"message_id": 1000 + len(st["sent"]), "chat": {"id": CHAT, "type": "supergroup"}}
+            rp = json.loads(fields.get("reply_parameters") or "null")
+            if rp:  # as Telegram: a reply returns the original message (the pipeline's re-read, L-6)
+                orig = next((u["message"] for u in st["updates"] if u["message"].get("message_id") == rp["message_id"]), None)
+                if orig is None and not rp.get("allow_sending_without_reply"):
+                    return self.reply({"ok": False, "description": "Bad Request: message to be replied not found"}, code=400)
+                if orig is not None:
+                    res["reply_to_message"] = orig
             st["sent"].append(fields)
-            return self.reply({"ok": True, "result": {"message_id": 1000 + len(st["sent"])}})
+            return self.reply({"ok": True, "result": res})
         if method in ("getMe", "setMyCommands"):
             return self.reply({"ok": True, "result": {"username": "kestrel_test_bot"} if method == "getMe" else True})
         return self.reply({"ok": False, "description": "unknown method"})
@@ -466,6 +474,37 @@ class TokenCA(unittest.TestCase):
         open(self.spool, "w").write(json.dumps({"address": self.tok["sym"], "chat_id": str(CHAT), "from_id": ADMIN, "message_id": 1}))
         self.assertEqual(self.wrapper("run")[0], 1)
         self.assertFalse(os.path.exists(f"{self.tlhome}/state.json"))
+
+    def forged(self, **req):
+        os.makedirs(os.path.dirname(self.spool), exist_ok=True)
+        open(self.spool, "w").write(json.dumps(dict({"address": self.tok["good"], "chat_id": str(CHAT), "from_id": ADMIN}, **req)))
+        return self.wrapper("run")
+
+    def test_forged_sender_in_spool_is_refused(self):
+        """L-6: a compromised listener user writes the spool. It names a real admin as from_id, but the message it points
+        at was sent by a member, names another address, or does not exist. The pipeline reads the message again from
+        Telegram and refuses each one; nothing is committed."""
+        head = self.g("rev-parse", "main", cwd=self.origin)
+        self.msg(self.tok["good"], sender=MEMBER)  # a member's bare address: the listener ignores it, the message exists
+        cases = [
+            ({"message_id": 500 + self.uid}, "sender does not match"),
+            ({"message_id": 99999}, "could not be read again"),
+        ]
+        self.msg(f"/token {self.tok['dec5']}")  # an admin's real /token for another address
+        cases.append(({"message_id": 500 + self.uid}, "address does not match"))
+        self.msg(f"/token {self.tok['good']}", date=int(time.time()) - 2 * 3600)  # an admin's old message
+        cases.append(({"message_id": 500 + self.uid}, "too old"))
+        for req, want in cases:
+            code, out, posts = self.forged(**req)
+            self.assertEqual(code, 1, (req, out, posts))
+            self.assertIn(want, "\n".join(posts) + out, req)
+            self.assertFalse(os.path.exists(f"{self.tlhome}/state.json"), req)
+        self.assertEqual(self.g("rev-parse", "main", cwd=self.origin), head)
+        # control: the same spool pointing at the admin's own live message is accepted
+        self.msg(f"/token {self.tok['good']}")
+        code, out, posts = self.forged(message_id=500 + self.uid)
+        self.assertEqual(code, 0, out + "\n".join(posts))
+        self.assertEqual(self.state()["address"], self.m.to_checksum(self.tok["good"]))
 
     def test_failed_step_then_resume(self):
         env_file = f"{self.d}/api.env"

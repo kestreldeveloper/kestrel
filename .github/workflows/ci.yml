@@ -1,4 +1,4 @@
-# CI for the contracts, the app and the repository checks. GitHub-hosted runners, no secrets, read-only token.
+# CI for the contracts, the app, the two SDKs and the repository checks. GitHub-hosted runners, no secrets, read-only token.
 # Every action is pinned to a full commit SHA (the tag is in the comment); every downloaded tool is pinned to a
 # version (gitleaks is also checked against its published SHA-256). .github/scripts/check-hygiene.py enforces the pins.
 #
@@ -130,6 +130,40 @@ jobs:
       # web has no separate typecheck script: `lint` is `biome check . && tsc -b --noEmit`.
       - run: bun run lint && bun run test && bun run build
         working-directory: web
+
+  sdk:
+    name: sdk (install, typecheck, tests)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile --ignore-scripts
+        working-directory: sdk
+      - run: bunx tsc --noEmit -p .
+        working-directory: sdk
+      - run: bun test
+        working-directory: sdk
+
+  sdkpy:
+    name: sdk-python (unit tests, shared decode vectors)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python3 -I -m unittest discover -s tests -t .
+        working-directory: sdk-python
 
   guard:
     name: guard (public guard and its tests)

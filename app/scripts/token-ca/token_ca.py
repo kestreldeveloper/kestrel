@@ -16,7 +16,9 @@ Two halves, two users (privilege separation):
                         installed) and sets the bot's command menu for the team group (setMyCommands) when it starts.
   token_ca.py run [--dry-push]     the PIPELINE (root, kestrel-token-ca.service, started by kestrel-token-ca.path when
                         the spool file appears, through /usr/local/sbin/kestrel-token-ca). Treats the spool as untrusted:
-                        checks the chat, the sender (admins read again), the address and every chain check itself,
+                        checks the chat, the sender (admins read again), the address and every chain check itself, and
+                        reads the spooled message again from Telegram (a reply to it returns the original), so the sender
+                        id, chat, date and address must match what Telegram says, not what the listener wrote (L-6),
                         records the accepted address (runs once), then the steps below. --dry-push: every push must go
                         to a local bare repo and the public copy is skipped (rehearsals).
   token_ca.py resume [--dry-push]  root: continue after a failed step (finished steps are not repeated)
@@ -59,6 +61,7 @@ E = os.environ.get
 ADDR_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 CMD_RE = re.compile(r"^\s*(?:/token(?:@[A-Za-z0-9_]{1,64})?\s+)?(0x[0-9a-fA-F]{40})\s*$")
 ASK_RE = re.compile(r"^\s*/token(?:@[A-Za-z0-9_]{1,64})?(?:\s.*)?$", re.S)
+REREAD_MAX_AGE_S = 3600  # the pipeline starts seconds after the listener spools; an older message is not a live /token
 ANON_ADMIN_BOT = 1087968824  # GroupAnonymousBot: "from" of a message an admin sends as the group itself
 TOKEN_RE = re.compile(r"bot[0-9]{3,}:[A-Za-z0-9_-]{20,}")
 STEPS_ARMED = ["pause", "commit", "push", "publishfix", "rebase", "preflight", "apienv", "resume", "live", "owner"]
@@ -279,6 +282,18 @@ class Bot:
         if not d.get("ok"):
             log(f"sendMessage failed: {str(d.get('description', ''))[:120]}")
         return d.get("ok", False)
+
+    def reread(self, message_id):
+        """The team-group message with this id, as Telegram itself returns it (L-6). The Bot API has no "get message",
+        so the pipeline replies to it (allow_sending_without_reply false) and reads the reply's reply_to_message: the
+        sender, chat, date and text come from Telegram, not from the spool. None when it is gone or not answered."""
+        if not isinstance(message_id, int) or isinstance(message_id, bool):
+            return None
+        d = self.call("sendMessage", {"chat_id": self.chat, "text": "Second check: reading this request again from Telegram.",
+                                      "disable_web_page_preview": "true",
+                                      "reply_parameters": json.dumps({"message_id": message_id, "allow_sending_without_reply": False})})
+        orig = (d.get("result") or {}).get("reply_to_message") if d.get("ok") else None
+        return orig if isinstance(orig, dict) and orig.get("message_id") == message_id else None
 
     def admins(self):
         """Current human admins of the team group (user ids), read live. None when Telegram did not answer."""
@@ -909,8 +924,35 @@ class Pipeline:
                 return "Telegram did not answer the admin check"
             if not isinstance(fid, int) or isinstance(fid, bool) or fid not in admins:
                 return "the sender is not an admin of the team group (checked again)"
+        why = self.same_as_telegram(r)
+        if why:
+            return why
         why, self.facts = token_facts(addr)
         return why
+
+    def same_as_telegram(self, r):
+        """L-6: the spool is written by the unprivileged listener, so its from_id, chat and address are claims. Read the
+        message again from Telegram and require the same chat, sender (and sender chat), a recent date, and text that is
+        a /token (or bare) address equal to the spooled one. None when it matches, else the reason."""
+        orig = self.bot.reread(r.get("message_id"))
+        if orig is None:
+            return "the request's message could not be read again from Telegram"
+        if str((orig.get("chat") or {}).get("id")) != self.bot.chat:
+            return "the request's message is not in the team group (read again from Telegram)"
+        frm, sc = orig.get("from") or {}, orig.get("sender_chat") or {}
+        if frm.get("id") != r.get("from_id") or isinstance(frm.get("id"), bool):
+            return "the request's sender does not match the message on Telegram"
+        if frm.get("id") == ANON_ADMIN_BOT and str(sc.get("id")) != self.bot.chat:
+            return "the request's sender does not match the message on Telegram"
+        if frm.get("is_bot") and frm.get("id") != ANON_ADMIN_BOT:
+            return "the request's message was sent by a bot"
+        date = orig.get("date")
+        if not isinstance(date, int) or isinstance(date, bool) or date < int(time.time()) - REREAD_MAX_AGE_S:
+            return "the request's message is too old"
+        m = CMD_RE.match(orig.get("text") if isinstance(orig.get("text"), str) else "")
+        if not m or normalise(m.group(1))[0] != r["address"]:
+            return "the request's address does not match the message on Telegram"
+        return None
 
     def accept(self, dry_push=False):
         r = self.take_spool()

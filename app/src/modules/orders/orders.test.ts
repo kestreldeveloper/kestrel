@@ -1267,6 +1267,32 @@ describe('owner refund', () => {
     const audit = await getDb().select().from(auditLog).where(eq(auditLog.orderId, id));
     expect(audit.some((a) => a.actor === 'owner' && a.toStatus === 'refunded')).toBe(true);
   });
+  test('MON-L2: no owner refund while the Relay route is open, or after Relay refunded the buyer itself', async () => {
+    const f = await inReview();
+    const id = f.order.orderId;
+    const full = f.amountIn + f.fee;
+    for (const open of ['pending', 'waiting', 'unknown'] as const) {
+      relayState = open;
+      await expect(recordOwnerRefund(id, { txHash: hash32('r'), amount: full, reason: 'x' })).rejects.toThrow(
+        'the Relay route is not final',
+      );
+    }
+    relayState = 'refund';
+    await expect(recordOwnerRefund(id, { txHash: hash32('r'), amount: full, reason: 'x' })).rejects.toThrow(
+      'Relay refunded this deposit',
+    );
+    const row = await getOrder(id);
+    if (!row) throw new Error('missing');
+    relayState = 'pending';
+    const ev = await refundEvidence(id);
+    expect(() => refundPlan(row, { usdg: USDG, chainId: 4663, safe: null, nonce: null }, ev)).toThrow(
+      'not final',
+    );
+    expect(await status(id)).toBe('review');
+    relayState = 'failure';
+    await recordOwnerRefund(id, { txHash: hash32('r'), amount: full, reason: 'relay failure' });
+    expect(await status(id)).toBe('refunded');
+  });
   test('the worker never leaves review', async () => {
     const f = await inReview();
     relayState = 'success';

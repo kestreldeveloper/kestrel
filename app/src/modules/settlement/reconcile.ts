@@ -296,8 +296,12 @@ export async function runReconcile(
 
   // r1b-money-08: every deposit: / fee: posting must rest on an on-chain log claimed by that order (a batch row's fee
   // on its batch's fee claim), and no claimed log may lack its posting.
+  // (funding claims, MON-04, only mark a payer Transfer as used: no ledger posting rests on them)
   const claimRows = ids.length
-    ? await db.select().from(paymentClaims).where(inArray(paymentClaims.orderId, ids))
+    ? await db
+        .select()
+        .from(paymentClaims)
+        .where(and(inArray(paymentClaims.orderId, ids), inArray(paymentClaims.kind, ['deposit', 'fee'])))
     : [];
   const batchIds = [...new Set(windowOrders.map((o) => o.batchId).filter((b): b is string => !!b))];
   const batchFees = batchIds.length
@@ -309,7 +313,7 @@ export async function runReconcile(
   const claimsBy = new Map<string, { deposit: number; fee: number }>();
   for (const c of claimRows) {
     const e = claimsBy.get(c.orderId as string) ?? { deposit: 0, fee: 0 };
-    e[c.kind] += 1;
+    if (c.kind === 'deposit' || c.kind === 'fee') e[c.kind] += 1;
     claimsBy.set(c.orderId as string, e);
   }
   const batchHasFee = new Set(batchFees.map((c) => c.batchId));

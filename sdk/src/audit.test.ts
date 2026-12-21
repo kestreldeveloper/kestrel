@@ -306,3 +306,72 @@ describe('M-2 on a local anvil (KESTREL_ANVIL_RPC)', () => {
     expect(await pay(control)).toBe(N + f);
   }, 30_000);
 });
+
+describe('AUDIT-SDK-05 (fixed): the fee is held to the pinned Kestrel rate, and the card and unit can be pinned', () => {
+  const DEP = 52_290_000n;
+  const usdg = (fee: bigint, card = '50000000'): Order => {
+    const o = baseOrder({
+      pay: { asset: 'USDG', amount: (DEP + fee).toString(), decimals: 6 },
+      calls: [
+        {
+          to: ROBINHOOD.usdg,
+          data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [ROBINHOOD.relayDepository, DEP] }),
+          value: '0',
+        },
+        {
+          to: ROBINHOOD.relayDepository,
+          data: encodeFunctionData({
+            abi: dep,
+            functionName: 'depositErc20',
+            args: [BUYER, ROBINHOOD.usdg, DEP, QUOTED_ID],
+          }),
+          value: '0',
+        },
+        {
+          to: ROBINHOOD.usdg,
+          data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [SAFE, fee] }),
+          value: '0',
+        },
+      ],
+    });
+    o.fees = { ...o.fees, cardMicros: card };
+    return o;
+  };
+  const eth = (deposit: bigint, fee: bigint) =>
+    baseOrder({
+      pay: { asset: 'ETH', amount: (deposit + fee).toString(), decimals: 18 },
+      calls: [
+        { to: ROBINHOOD.relayDepository, data: native(), value: deposit.toString() },
+        { to: SAFE, data: '0x', value: fee.toString() },
+      ],
+    });
+  const pin = { depositId: QUOTED_ID, cardMicros: '50000000', asset: 'USDG' } as const;
+
+  test('a USDG fee of 3% of the card (the API raised it; the total shown covers it) is refused', () => {
+    expect(why(() => verifyOrder(usdg(1_500_000n), BUYER, SAFE))).toBe('fee above the Kestrel fee rate');
+  });
+  test('an ETH fee of 5% of the deposit is refused', () => {
+    expect(why(() => verifyOrder(eth(10n ** 16n, 5n * 10n ** 14n), BUYER, SAFE))).toBe('fee above the Kestrel fee rate');
+  });
+  test('with the card pinned, a fee just over 1.5% of the card is refused, and an inflated card amount too', () => {
+    expect(verifyOrder(usdg(784_000n), BUYER, SAFE).totalOut).toBe(DEP + 784_000n); // inside the deposit bound
+    expect(why(() => verifyOrder(usdg(784_000n), BUYER, SAFE, pin))).toBe('fee above the Kestrel fee rate');
+    expect(why(() => verifyOrder(usdg(760_000n, '66666667'), BUYER, SAFE, pin))).toBe(
+      'card amount differs from the one asked for',
+    );
+  });
+  test('the unit is the one asked for', () => {
+    expect(why(() => verifyOrder(eth(10n ** 16n, 10n ** 14n), BUYER, SAFE, { asset: 'USDG' }))).toBe(
+      'order is paid in another asset',
+    );
+  });
+  test('a caller-supplied rate is honoured and validated; the control passes with every pin', () => {
+    expect(verifyOrder(usdg(1_500_000n), BUYER, SAFE, { maxFeeBps: 300 }).totalOut).toBe(DEP + 1_500_000n);
+    expect(why(() => verifyOrder(usdg(750_000n), BUYER, SAFE, { maxFeeBps: 1.5 }))).toBe(
+      'fee rate to check against is not valid',
+    );
+    expect(verifyOrder(usdg(750_000n), BUYER, SAFE, pin).totalOut).toBe(DEP + 750_000n);
+    expect(verifyOrder(usdg(750_000n), BUYER, SAFE, QUOTED_ID).totalOut).toBe(DEP + 750_000n);
+    expect(verifyOrder(eth(10n ** 16n, 10n ** 14n), BUYER, SAFE, { asset: 'ETH' }).totalOut).toBe(10n ** 16n + 10n ** 14n);
+  });
+});

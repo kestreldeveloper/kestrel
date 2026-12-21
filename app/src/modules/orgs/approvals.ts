@@ -1,10 +1,11 @@
 import { isoBase64URL } from '@simplewebauthn/server/helpers';
-import { and, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, notInArray, sql } from 'drizzle-orm';
 import { encodeAbiParameters, type Hex, hexToBytes, keccak256, toHex, verifyMessage } from 'viem';
 import { config } from '../../config';
 import { type DbOrTx, getDb } from '../../db/client';
 import {
   type ApprovalStatus,
+  apiKeys,
   approvalRequests,
   approvals,
   memberCredentials,
@@ -129,14 +130,37 @@ export function liveStatus(r: RequestRow, now = new Date()): ApprovalStatus {
 }
 
 /**
+ * Audit ACC-03: who may never approve this request. The requester itself and, when the requester is an API key's
+ * member, the member who created that key (an owner proposing through their own key is still the requester).
+ */
+export async function requesterSide(
+  r: Pick<RequestRow, 'orgId' | 'requestedBy'>,
+  db: DbOrTx = getDb(),
+): Promise<string[]> {
+  const out = new Set<string>([r.requestedBy]);
+  const keys = await db
+    .select({ createdBy: apiKeys.createdBy, addedBy: orgMembers.addedBy })
+    .from(orgMembers)
+    .leftJoin(apiKeys, eq(apiKeys.memberId, orgMembers.id))
+    .where(and(eq(orgMembers.id, r.requestedBy), eq(orgMembers.orgId, r.orgId), eq(orgMembers.role, 'api')));
+  for (const k of keys) {
+    if (k.createdBy) out.add(k.createdBy);
+    if (k.addedBy) out.add(k.addedBy);
+  }
+  return [...out];
+}
+
+/**
  * Audit ACC-01: the approvals that still count. Only signatures by members who are, NOW, active (not removed, not a
- * pending invite) owners or approvers of the org, and never the requester's own. An approval by a member who was
- * removed or demoted since is ignored (its row stays, as the record of what happened).
+ * pending invite) owners or approvers of the org, and never the requester's own (nor, ACC-03, that of the member who
+ * created the requesting API key). An approval by a member who was removed or demoted since is ignored (its row
+ * stays, as the record of what happened).
  */
 export async function liveApprovalCount(
   r: Pick<RequestRow, 'id' | 'orgId' | 'requestedBy'>,
   db: DbOrTx = getDb(),
 ): Promise<number> {
+  const excluded = await requesterSide(r, db);
   const [row] = await db
     .select({ n: sql<number>`count(distinct ${approvals.memberId})::int` })
     .from(approvals)
@@ -148,7 +172,7 @@ export async function liveApprovalCount(
         inArray(orgMembers.role, ['owner', 'approver']),
         isNull(orgMembers.removedAt),
         isNull(orgMembers.inviteHash),
-        ne(approvals.memberId, r.requestedBy),
+        notInArray(approvals.memberId, excluded),
       ),
     );
   return row?.n ?? 0;
@@ -222,6 +246,12 @@ export async function approveRequest(input: {
     if (status !== 'pending') throw new AppError('CONFLICT', `This approval request is already ${status}.`);
     if (r.requestedBy === member.id)
       throw new AppError('FORBIDDEN', 'You asked for this order, so another approver must approve it.');
+    // ACC-03: an order proposed through an API key belongs to the member who created that key
+    if ((await requesterSide(r, tx)).includes(member.id))
+      throw new AppError(
+        'FORBIDDEN',
+        'This order was asked for through an API key you created, so another approver must approve it.',
+      );
     const challenge = approvalChallenge(r);
     const creds = await tx
       .select()

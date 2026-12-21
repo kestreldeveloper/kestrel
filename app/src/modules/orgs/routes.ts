@@ -233,6 +233,11 @@ function policyView(p: NonNullable<Awaited<ReturnType<typeof getPolicy>>>) {
   };
 }
 
+/**
+ * Mounts the organization routes under /v1/orgs/:id: members (invite, role, remove, credentials), policy, approvals
+ * (list, read, options, approve), API keys, audit, orders and the org checkout quote. Owner actions need a step-up
+ * proof; removing or demoting an owner withdraws the open invites it made (ACC-02).
+ */
 export function orgRoutes(app: Hono<Env>): void {
   const r = new Hono<AuthEnv>();
   r.use('/v1/orgs', async (c, next) => {
@@ -366,8 +371,8 @@ export function orgRoutes(app: Hono<Env>): void {
     const b = await jsonBody(c, RoleBody, 'Send the new role.', { stepUp: true });
     const target = c.req.param('memberId');
     const proof = await ownerStepUp(c, a, 'set-role', target);
-    await getDb().transaction(async (tx) => {
-      await setRole(a.orgId, target, b.role, tx);
+    const { invitesRevoked } = await getDb().transaction(async (tx) => {
+      const out = await setRole(a.orgId, target, b.role, tx);
       await writeAudit(
         [
           {
@@ -377,13 +382,14 @@ export function orgRoutes(app: Hono<Env>): void {
             action: 'member.role',
             targetMemberId: target,
             proof,
-            detail: { role: b.role },
+            detail: { role: b.role, invitesRevoked: out.invitesRevoked },
           },
         ],
         tx,
       );
+      return out;
     });
-    return c.json({ memberId: target, role: b.role });
+    return c.json({ memberId: target, role: b.role, invitesRevoked });
   });
 
   // r3-auth-01: removing a member (other owners and approvers included) is an owner action with a step-up; the body
@@ -405,14 +411,24 @@ export function orgRoutes(app: Hono<Env>): void {
             action: 'member.remove',
             targetMemberId: target,
             proof,
-            detail: { credentials: out.credentials, sessionsEnded: out.sessionsEnded },
+            detail: {
+              credentials: out.credentials,
+              sessionsEnded: out.sessionsEnded,
+              invitesRevoked: out.invitesRevoked,
+            },
           },
         ],
         tx,
       );
       return out;
     });
-    return c.json({ memberId: target, removed: true, sessionsEnded: gone.sessionsEnded });
+    // ACC-02: the invites this member made that were still open are withdrawn with it
+    return c.json({
+      memberId: target,
+      removed: true,
+      sessionsEnded: gone.sessionsEnded,
+      invitesRevoked: gone.invitesRevoked,
+    });
   });
 
   // ---------- credentials of a member (r2-ops-01): the member for their own, owners for any member of the org ----------
@@ -466,6 +482,7 @@ export function orgRoutes(app: Hono<Env>): void {
               sessionsEnded: g.sessionsEnded,
               apiKeysLeft: m.apiKeys.map((k) => k.keyId),
               webhooksLeft: m.webhooks.map((w) => w.webhookId),
+              invitesLeft: m.invites.map((i) => i.memberId),
             },
           },
         ],
@@ -481,6 +498,7 @@ export function orgRoutes(app: Hono<Env>): void {
       confirmedByThisCredential: {
         apiKeys: made.apiKeys.map(({ keyId, name }) => ({ keyId, name })),
         webhooks: made.webhooks.map(({ webhookId, url }) => ({ webhookId, url })),
+        invites: made.invites.map(({ memberId, role, label }) => ({ memberId, role, label })),
         notice:
           'These were confirmed with the removed credential and are still active. Revoke any you did not make.',
       },

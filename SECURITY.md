@@ -9,7 +9,11 @@ ids such as r2-money-01) are internal reviews by the team, not audits. Two autom
 `9cc5830` (not by an audit firm). Their pre-signing findings SDK-01, SDK-03, SDK-04, M-2 and L-3 to L-5 are fixed;
 SDK-02 is narrowed, not fixed: the client now refuses a deposit id that differs from the order it holds, but it still
 takes the API's first answer on which Relay order that id names. That trust is deliberate and is described under
-"Decode before sign" below. Nothing here is a third-party guarantee.
+"Decode before sign" below. A re-score of the same reviews on `fe39822` raised Lows that are fixed in the tree after
+it, each with a test that failed before the fix: ACC-02, ACC-03, MON-04, MON-L1, MON-L2, MON-L3, LIM-03, LIM-04,
+SDK-05, and repository review findings L-6 (token-CA bot) and L-7 (deploy check); the Info item on the batch
+approval re-count is fixed the same way.
+Nothing here is a third-party guarantee.
 
 ## Contracts
 
@@ -68,6 +72,14 @@ a malicious entry only affects a buyer whose own transaction or signature names 
 `setDepository`, `rescue`) take effect immediately, with no delay; allowlist changes emit `DepositoryUpdated`, so watch
 them. The deploy script pins the Relay depository on 4663 by address and runtime codehash.
 
+**Deploy check** (`contracts/script/VerifyDeploy.s.sol`, repository review L-7). Before an ownership hand-over is
+accepted, the record may say PENDING; that passes only while each contract's current owner is the `deployer` the
+record names, never any other interim owner. The check also replays every `DepositoryUpdated` log from the record's
+block (in `KESTREL_LOG_CHUNK` blocks, default 10000) and fails on a log of the wrong shape, an allowlist that differs
+from the replay, or a depository allowlisted beyond the one the record pins. Regression:
+`contracts/test/poc/L7VerifyDeployRegression.t.sol`. Every external function of `KestrelCheckout`, `ReceiptAnchor`
+and `IRelayDepository` carries NatSpec.
+
 ### ReceiptAnchor
 
 Store of hourly Merkle roots over `CheckoutReceipt` events: `hourIndex = unix time / 3600` maps to one root.
@@ -124,6 +136,11 @@ and the app tests replay it through both ports).
   wallet's own, every call must be for it, and a top-up carries no fee line.
 - **The Python client** sends only to `https` (or `http` on localhost) and follows no redirect, so the API key never
   leaves the configured host (repo audit L-4).
+- **The fee is capped client side** (audit SDK-05). The SDKs pin Kestrel's fee rate (150 bps, `KESTREL_FEE_BPS` /
+  `max_fee_bps`): the fee line in the decoded calls must not pass that rate of the card amount. When the integrator
+  passes the card amount it expects (`cardMicros` / `card_micros`), the order's card amount must equal it exactly; an
+  ETH fee is checked against the deposit with 1% slack for the ETH price. Values the integrator does not pin (the card
+  amount when not given) still come from the API.
 
 ### What the check still takes on the API's word
 
@@ -201,6 +218,9 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   from the payer to that depository in the same transaction, logged before the deposit, and each such `Transfer`
   funds one deposit (two rows need two). An ETH deposit counts only when the payer sent its transaction (`tx.from`),
   as the ETH fee already must. On the contract path the checkout pulls the funds from `msg.sender == payer` itself.
+  The funding `Transfer` must be this deposit's own pull: it sits after the depository's previous deposit event in the
+  transaction, and it is written to `payment_claims` (kind `funding`) with the deposit, so in a shared bundle another
+  order's deposit can never count it (audit MON-04).
   A deposit a stranger funded while naming the buyer is refused (`deposit_mismatch`) on every path: hints, the
   worker's search, the expiry search, one-row org batches and owner attach. So a stranger's deposit can never be
   paired with the buyer's fee: the fee stays free for the buyer's own order. Smart-wallet USDG payments still land
@@ -211,8 +231,11 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   log another order or batch already holds is skipped; a race that reaches the index is a critical alert and nothing
   lands. Reconciliation flags any `deposit:` or `fee:` ledger posting without a claim, and any claim without a posting.
 - **Reported hashes are hints, not proof.** `POST /v1/checkout/{id}/submitted` and the batch `submitted` route accept
-  any well-formed hash with 202. At most `PAYMENT_HINTS_MAX` hints are kept per order or batch (the oldest unproven
-  dropped first) and posts past `PAYMENT_HINTS_PER_MIN` are accepted but not stored. A hash already reported for
+  any well-formed hash with 202. Hints are kept per source (audit MON-L3: the poster's hashed network on the public
+  route, the reporting member on the batch route): at most `PAYMENT_HINTS_MAX` per source per order or batch (that
+  source's oldest unproven dropped first), at most 8 times that in all (taken from the source holding the most), and
+  the worker reads them round-robin across sources, so junk from one source never pushes out or hides the buyer's own
+  hint. Posts past `PAYMENT_HINTS_PER_MIN` are accepted but not stored. A hash already reported for
   another order is accepted too: hints never decide who a transaction pays, and a stranger's post can neither block nor
   replace the buyer's. Hints never mined within `PAYMENT_HINT_DEAD_SEC` stop holding the order.
 - **The worker searches on its own.** It reads hints first; when they do not match and the order is older than
@@ -221,12 +244,15 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   the payment. While the search fails the order is never expired.
 - **No refund or owner exit without proof.** `refundPlan`, `scripts/refund-review.ts` and `recordOwnerRefund` refuse an
   order with no claimed deposit, one already refunded, and one whose Provider invoice is paid or unreadable; the
-  amount is at most what the claims prove (the fee only with a claimed fee). Marking a late delivery or a Relay refund
-  also needs a claimed deposit.
+  amount is at most what the claims prove (the fee only with a claimed fee). They also refuse while the Relay route is
+  not final (pending, waiting or unreadable), and after Relay refunded the deposit itself, so the buyer is never paid
+  back twice (audit MON-L2): an owner refund needs Relay's status `success` or `failure`. Marking a late delivery or a
+  Relay refund also needs a claimed deposit.
 - **Owner attach.** A payment the worker could not tie to an order (an ETH fee nobody reported: the order goes to
   review as `deposit_without_fee`) is attached with
   `bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <hash>] --reason "<text>"`, which runs the same
-  matcher, funding rule and claims, and moves review to landed.
+  matcher, funding rule and claims, and moves review to landed. A KestrelCheckout payment attaches too: the attach
+  rebuilds the stored order hash and checks the `CheckoutReceipt` as the worker does (audit MON-L1).
 - **A paid card counts on the order's buyer** (reviews r2-money-01, r3-money-01). A landed payment proves the buyer's
   own funds moved: the deposit is funded by the buyer (above) and the fee comes from the buyer (a USDG Transfer from
   the buyer, `msg.sender == payer` in KestrelCheckout, or an ETH fee transaction from the buyer), so a stranger
@@ -324,6 +350,14 @@ How the API caps what one client, wallet, recipient or organization can order (`
   is a Relay call, not a card); a stranger can use up a wallet's daily top-up quotes but not its card buying. Wallet
   entries written before the r2 change keep counting until they are 24 h old.
 
+- **Each client has a share of the Provider's public lane** (audit LIM-03). Every `/v1` request runs as its hashed
+  client network; a public-lane Provider call also takes a permit from that client's window, at most
+  `PROVIDER_PUBLIC_CLIENT_PCT` (default 25%) of the public ceiling a minute, so one client cannot spend the whole
+  public lane and refuse every other client's quotes.
+- **Loopback and bounded bodies** (audit LIM-04). The API listens on `LISTEN_HOST` (default `127.0.0.1`; Caddy on the
+  same host is its only client). The app refuses a body over 1 MB with a JSON 413 before any route reads it, and Bun's
+  own limit is 2 MB, so the limits hold even if Caddy is bypassed.
+
 ### Limits: the one rule
 
 Only a proven buyer's own payments touch its wallet window, and every global cap is rationed per client. A wallet's
@@ -391,7 +425,12 @@ r3-auth-01, -04, -08, -09).
   still an active owner or approver of the org (not removed, not demoted, not the requester). The count is taken
   again when an approval is added, and again when the approved order or batch is built: a request whose live count
   fell below its threshold is pending again, and one approved for fewer approvals than the current policy needs is
-  refused ("Ask for approval again"). Stale approvals stay in the record but are ignored.
+  refused ("Ask for approval again"). Stale approvals stay in the record but are ignored. A batch counts again when
+  it spends the approval, under the request's row lock, after the Provider and Relay calls: an approver removed while
+  the rows were built no longer carries it.
+- **Nobody approves their own API key's order** (audit ACC-03). An order proposed through an API key belongs to the
+  member who created that key (and the member who added the key's member): that member cannot approve it, and an
+  approval by them does not count.
 - **An approval is spent only by the member who asked for it** (audit L-1). Another buyer of the same org naming the
   approval id is refused (403); the approval stays for its requester. An API key with `webhooks:write`
   manages webhooks without a step-up: creating that key needed one, and its changes are audited as the key.
@@ -407,7 +446,10 @@ r3-auth-01, -04, -08, -09).
 - **What recovery leaves.** API keys and webhooks belong to the org, not to the credential that confirmed them, so
   removing a credential or signing out everywhere does not revoke them. Both answers (`confirmedByThisCredential`,
   `confirmedByYourCredentials`) and their audit rows (`apiKeysLeft`, `webhooksLeft`) list the ones still active whose
-  creation that credential confirmed, for an owner to revoke.
+  creation that credential confirmed, for an owner to revoke. Open invites are different (audit ACC-02): removing a
+  member, or demoting an owner, withdraws the open invites it made (`invitesRevoked`, and the code stops working);
+  removing a credential and signing out everywhere list the open invites the person made (`invites`, audit
+  `invitesLeft`).
 - **Audit and notice.** Each credential add or remove, API key create or revoke, member add, role change, member
   removal, policy change, webhook create, disable or rotate, and sign-out-everywhere writes an `auth_audit` row (actor,
   target, the proving credential; an API key actor is `api_key:<keyId>`). The row is written in the same database
@@ -424,6 +466,11 @@ r3-auth-01, -04, -08, -09).
   `kestrel-watch.sh` gives redis-cli the Redis password in `REDISCLI_AUTH` (read from a `kestrel-watch` 0600 file) and
   gives curl the webhook URL as a config on stdin (`curl -K -`). `provision.sh` matches and writes the Redis password
   through a pattern file and awk's environment, never a grep or sed argument (r2-ops-02).
+- **Token-CA bot trusts Telegram, not its spool** (`app/scripts/token-ca/token_ca.py`, repository review L-6). The
+  unprivileged listener writes each `/token` request to a spool, so the spooled sender, chat and address are claims.
+  Before it commits anything the pipeline reads the message again from Telegram (a reply to it, with
+  `allow_sending_without_reply` off) and requires the same chat, the same sender (not a bot), a message at most an
+  hour old and the same address; a forged spool entry is refused.
 - **Least environment.** The watch and alert units load only `/etc/kestrel/watch.env` (root:kestrel-watch 0640:
   health URL, Redis host, port and password file path, webhook URL), never `api.env` or `db.env`.
 - **One source for the alert webhook.** `ALERT_WEBHOOK_URL` is set in `/etc/kestrel/api.env` only. `watch.env` is a

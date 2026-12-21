@@ -5,6 +5,7 @@ import {
   callsFromWire,
   checkoutPayAbi,
   contractFromWire,
+  type DecodedBatch,
   DecodeRefused,
   decodeCheckoutBatch,
   decodeTopupBatch,
@@ -191,11 +192,66 @@ function depositIdFor(fromResponse: unknown, expectDepositId?: string): string {
 }
 
 /**
- * Check an order's calls before asking anyone to sign: only USDG, the Relay depository and the fee Safe, for this
- * buyer, every deposit paying the Relay order `order.depositId` (and `expectDepositId`, when given), and no more than
- * the amount shown. Values must be canonical decimal strings. Throws DecodeRefused otherwise. Returns the lines to show.
+ * The Kestrel fee rate the SDK holds the API to unless you pass `maxFeeBps`: 150 bps (1.5% of the card), the rate the
+ * catalog publishes (`Catalog.kestrelFeeBps`). Pinned here so a dishonest or compromised API cannot raise it.
  */
-export function verifyOrder(order: Order, buyer: string, feeSafe: string, expectDepositId?: string) {
+export const KESTREL_FEE_BPS = 150;
+
+/** What the caller already knows about an order, so the check does not take it from the response it is checking. */
+export type VerifyExpect = {
+  /** The deposit id from the quote you asked for (see verifyOrder). */
+  depositId?: string;
+  /** The highest Kestrel fee rate you accept, in bps (default KESTREL_FEE_BPS). Whole number, 0 to 1000. */
+  maxFeeBps?: number;
+  /** The card amount you asked for, in USD micros: the fee must be at most maxFeeBps of exactly this (USDG). */
+  cardMicros?: bigint | string;
+  /** The asset you asked to pay with: the order's unit must be this one. */
+  asset?: 'USDG' | 'ETH';
+};
+
+const expectOf = (e: string | VerifyExpect | undefined): VerifyExpect =>
+  typeof e === 'string' ? { depositId: e } : (e ?? {});
+
+/**
+ * SDK-05: the fee in the decoded calls must be at most the pinned rate. Without the card amount, the bound is taken
+ * from the deposit, which buys the card plus the Provider and Relay fees and so is worth at least the card (1% slack
+ * for the ETH price Relay and Kestrel each use, plus one unit of rounding). With `cardMicros` on a USDG order the
+ * fee must be at most exactly ceil(card x bps / 10000), as the server charges it, and the response's card amount must
+ * be the one asked for.
+ */
+function checkFee(
+  d: DecodedBatch,
+  order: Order,
+  asset: 'USDG' | 'ETH',
+  e: VerifyExpect,
+): DecodedBatch {
+  const bps = e.maxFeeBps ?? KESTREL_FEE_BPS;
+  if (!Number.isInteger(bps) || bps < 0 || bps > 1000) throw new DecodeRefused('fee rate to check against is not valid');
+  if (e.asset !== undefined && e.asset !== asset) throw new DecodeRefused('order is paid in another asset');
+  const sum = (k: 'deposit' | 'fee') => d.lines.filter((l) => l.kind === k).reduce((a, l) => a + l.amount, 0n);
+  const deposited = sum('deposit');
+  const fee = sum('fee');
+  const b = BigInt(bps);
+  if (fee * 1_000_000n > deposited * b * 101n + 1_000_000n) throw new DecodeRefused('fee above the Kestrel fee rate');
+  if (e.cardMicros !== undefined) {
+    const card = amountFromWire(e.cardMicros, 'the card amount');
+    if (amountFromWire(order.fees?.cardMicros, 'the card amount shown') !== card)
+      throw new DecodeRefused('card amount differs from the one asked for');
+    if (asset === 'USDG' && fee > (card * b + 9_999n) / 10_000n) throw new DecodeRefused('fee above the Kestrel fee rate');
+  }
+  return d;
+}
+
+/**
+ * Check an order's calls before asking anyone to sign: only USDG, the Relay depository and the fee Safe, for this
+ * buyer, every deposit paying the Relay order `order.depositId` (and the expected deposit id, when given), no more than
+ * the amount shown, and a fee no higher than KESTREL_FEE_BPS (or `maxFeeBps`) of the order (SDK-05). The fourth
+ * argument is the deposit id you hold, or a VerifyExpect; pass `cardMicros` (the amount you asked for) so the fee is
+ * checked against the card itself, and `asset` so the unit is yours too. Values must be canonical decimal strings.
+ * Throws DecodeRefused otherwise. Returns the lines to show.
+ */
+export function verifyOrder(order: Order, buyer: string, feeSafe: string, expect?: string | VerifyExpect) {
+  const e = expectOf(expect);
   const asset = order.pay?.asset;
   if (asset !== 'USDG' && asset !== 'ETH') throw new DecodeRefused('unknown payment asset');
   const allowed: Allowed = {
@@ -203,14 +259,15 @@ export function verifyOrder(order: Order, buyer: string, feeSafe: string, expect
     usdg: ROBINHOOD.usdg,
     depositories: [ROBINHOOD.relayDepository],
     feeSafe,
-    depositId: depositIdFor(order.depositId, expectDepositId),
+    depositId: depositIdFor(order.depositId, e.depositId),
   };
-  return decodeCheckoutBatch(
+  const d = decodeCheckoutBatch(
     callsFromWire(order.calls),
     allowed,
     amountFromWire(order.pay.amount, 'the total shown'),
     asset,
   );
+  return checkFee(d, order, asset, e);
 }
 
 /**
@@ -247,8 +304,10 @@ export function verifyContractOrder(
   feeSafe: string,
   checkout: string,
   call: WireCall | undefined = order.contract?.call,
-  expectDepositId?: string,
+  expect?: string | VerifyExpect,
 ) {
+  const e = expectOf(expect);
+  const expectDepositId = e.depositId;
   const c = order.contract;
   const allowed: Allowed = {
     buyer,
@@ -260,13 +319,14 @@ export function verifyContractOrder(
   };
   const mode = c ? contractFromWire({ order: c.order, permitTypedData: c.permitTypedData }) : undefined;
   if (!mode || !call) throw new DecodeRefused('this order has no contract payment');
-  return decodeCheckoutBatch(
+  const d = decodeCheckoutBatch(
     callsFromWire([call]),
     allowed,
     amountFromWire(order.pay.amount, 'the total shown'),
     'USDG',
     mode,
   );
+  return checkFee(d, order, 'USDG', e);
 }
 
 /** Puts the buyer's permit signature (65 bytes, hex) into the payWithPermit call template. */

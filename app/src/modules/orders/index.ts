@@ -27,7 +27,7 @@ export { closeOrdersQueue, enqueueAdvance, startOrderWorker } from './worker';
 export async function onSubmitted(
   orderId: string,
   txHashes: string | string[],
-  opts: { userOpHash?: string } = {},
+  opts: { userOpHash?: string; source?: string } = {},
 ): Promise<{ orderId: string; txHashes: string[]; duplicate: boolean; stored: boolean }> {
   const result = await submitTx(orderId, txHashes, opts);
   if (result.stored) await enqueueAdvance(orderId);

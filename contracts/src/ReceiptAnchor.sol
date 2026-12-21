@@ -40,6 +40,8 @@ contract ReceiptAnchor is Ownable2Step {
     error NoReason();
     error RenounceDisabled();
 
+    /// @param owner_ The owner (the owner Safe).
+    /// @param anchorer_ The anchoring account (zero = owner only).
     constructor(address owner_, address anchorer_) Ownable(owner_) {
         uint64 first = uint64(block.timestamp / 3600);
         FIRST_HOUR = first;
@@ -49,6 +51,8 @@ contract ReceiptAnchor is Ownable2Step {
 
     /// @notice Anchor the receipt root for the next finished hour (`hourIndex` must equal `nextHour`). Use the zero
     /// root for an hour with no receipts.
+    /// @param hourIndex The hour (unix time / 3600); must equal nextHour and be over.
+    /// @param root The Merkle root of the hour's receipts.
     function anchor(uint64 hourIndex, bytes32 root) external {
         address a = anchorer;
         if (msg.sender != owner() && (a == address(0) || msg.sender != a)) revert NotAnchorer(msg.sender);
@@ -63,6 +67,9 @@ contract ReceiptAnchor is Ownable2Step {
 
     /// @notice Owner only: replace the root of an already anchored hour. The old root is kept in `history(hourIndex)`
     /// and the change is logged with a reason. The anchorer cannot call this.
+    /// @param hourIndex An anchored hour.
+    /// @param newRoot The corrected root (must differ from the current one).
+    /// @param reason Why (non-empty; emitted in Superseded).
     function supersede(uint64 hourIndex, bytes32 newRoot, string calldata reason) external onlyOwner {
         if (!isAnchored(hourIndex)) revert NotAnchored(hourIndex);
         if (bytes(reason).length == 0) revert NoReason();
@@ -74,20 +81,26 @@ contract ReceiptAnchor is Ownable2Step {
     }
 
     /// @notice True once `hourIndex` has been anchored.
+    /// @param hourIndex The hour.
+    /// @return True if anchored.
     function isAnchored(uint64 hourIndex) public view returns (bool) {
         return hourIndex >= FIRST_HOUR && hourIndex < nextHour;
     }
 
     /// @notice Every root an hour had before its current one, oldest first (empty if never superseded).
+    /// @param hourIndex The hour.
+    /// @return The earlier roots.
     function history(uint64 hourIndex) external view returns (bytes32[] memory) {
         return _history[hourIndex];
     }
 
     /// @notice Name (or clear, with zero) the anchoring account. It can only append roots; it cannot edit them.
+    /// @param anchorer_ The new anchorer (zero = owner only).
     function setAnchorer(address anchorer_) external onlyOwner {
         _setAnchorer(anchorer_);
     }
 
+    /// @notice Always reverts: ownership cannot be renounced.
     /// @dev Renouncing would leave the anchorer unmanageable forever.
     function renounceOwnership() public view override onlyOwner {
         revert RenounceDisabled();

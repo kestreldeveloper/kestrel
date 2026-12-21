@@ -7,6 +7,7 @@ import {KestrelCheckout} from "../src/KestrelCheckout.sol";
 import {ReceiptAnchor} from "../src/ReceiptAnchor.sol";
 import {Permit2Signer} from "./utils/CheckoutBase.sol";
 import {MockUSDG, MockDepository} from "./utils/Mocks.sol";
+import {LogFedVerifyDeploy} from "./utils/LogFedVerifyDeploy.sol";
 
 /// @dev The deployment record Deploy writes on --broadcast: written with vm.writeJson to a temp file under
 /// cache/deployments (fs_permissions in foundry.toml), then read back by VerifyDeploy. Nothing is broadcast here; the
@@ -16,7 +17,7 @@ contract DeployRecordTest is Permit2Signer {
     string internal constant FIXTURE = "test/fixtures/deployment.example.json";
 
     Deploy internal script;
-    VerifyDeploy internal verifier;
+    LogFedVerifyDeploy internal verifier;
     Deploy.Config internal cfg;
     KestrelCheckout internal k;
     ReceiptAnchor internal a;
@@ -26,7 +27,7 @@ contract DeployRecordTest is Permit2Signer {
         vm.roll(100);
         _etchPermit2();
         script = new Deploy();
-        verifier = new VerifyDeploy();
+        verifier = new LogFedVerifyDeploy();
         cfg = Deploy.Config({
             ownerSafe: address(new MockDepository()),
             feeSafe: address(new MockDepository()),
@@ -35,7 +36,9 @@ contract DeployRecordTest is Permit2Signer {
             permit2: PERMIT2_ADDR,
             anchorer: makeAddr("anchorJob")
         });
+        vm.recordLogs();
         (k, a) = script.deploy(cfg);
+        verifier.feed(vm.getRecordedLogs());
         vm.createDir(DIR, true);
     }
 

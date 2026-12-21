@@ -284,7 +284,12 @@ export function checkBatchLanded(
   return { landed: true, blockNumber: receipt.blockNumber };
 }
 
-/** Receipt (required) and transaction (null when unreadable): the matcher needs the transaction only for an ETH fee. */
+/**
+ * Receipt (required) and transaction (null when unreadable). The matcher needs the transaction on the ETH path only:
+ * for the ETH fee (a plain transfer, judged by from/to/value) and for the ETH deposit's funding check (MON-01: the
+ * deposit transaction's sender must be the payer). A null transaction fails closed there: the ETH order does not land
+ * on this pass and the worker reads it again on the next one.
+ */
 export async function readLoose(
   reader: ReceiptReader,
   hash: Hex,

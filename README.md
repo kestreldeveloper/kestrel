@@ -51,8 +51,85 @@ cd app && bun run typecheck && bunx biome check . && bun test src
 cd contracts && forge build && forge test
 cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run test && bun run build
 cd sdk && bun test && cd ../sdk-python && python3 -I -m unittest discover -s tests -t .
-.github/scripts/ci-local.sh   # every CI job on this machine
+.github/scripts/ci-local.sh   # every CI job on this machine (logs and the commit sha in .ci-local/logs/<time>/)
 ```
+
+### Git hooks
+The hooks are committed in `.githooks/`; point each clone at them once:
+```bash
+git config core.hooksPath .githooks    # or: bash .github/scripts/setup-hooks.sh (also sets the executable bits)
+```
+- `pre-commit`: the public guard (`.githooks/public-guard.sh`).
+- `commit-msg`: refuses a message that names an AI tool or carries a co-author trailer.
+- `pre-push`: runs `.github/scripts/ci-local.sh --fail-fast` and refuses the push on the first failed job. It needs
+  everything the local CI needs (Bun, Foundry, Python, semgrep, gitleaks, slither, Postgres `kestrel_test` and Redis
+  on localhost). The private repository's GitHub jobs skip by design, so this hook is the CI on every push. The only
+  supported skip is explicit and printed: `KESTREL_SKIP_PREPUSH=1 git push`; a skipped commit still needs a green
+  `ci-local.sh` run before any release.
+
+## Deploy
+From a fresh clone, in this order. Nothing here holds a secret: keys stay in an encrypted keystore or a hardware
+wallet on the deployer's machine, and server secrets are typed into `/etc/kestrel/*.env` on the server only.
+Broadcast only with the owner's go.
+
+1. **Clone and toolchain.** Install the pinned versions (`.tool-versions`, `.github/.tool-versions`, `web/.nvmrc`:
+   Bun 1.4.5, Foundry 1.8.4, Python 3.12, Node 24 for `web/`), then:
+   ```bash
+   git clone <repo-url> kestrel && cd kestrel
+   bash .github/scripts/setup-hooks.sh
+   .github/scripts/ci-local.sh            # every job green on the commit you will deploy
+   ```
+2. **Contracts: build and test.** `contracts/lib` is vendored (no submodules).
+   ```bash
+   cd contracts && forge build && forge test --no-match-path 'test/fork/*'
+   ```
+3. **Deploy (`contracts/script/Deploy.s.sol`).** The owner is the owner Safe from the constructor (no transfer step);
+   the deployer key only pays gas. Environment (exported in the shell, not written to a file in the repo):
+   `ROBINHOOD_RPC_URL` (or `ROBINHOOD_TESTNET_RPC_URL` for 46630), `KESTREL_OWNER_SAFE`, `KESTREL_FEE_SAFE`,
+   `KESTREL_USDG`, `KESTREL_RELAY_DEPOSITORY`, optional `KESTREL_ANCHORER` (zero: owner-only anchoring) and
+   `KESTREL_PERMIT2` (default: canonical Permit2). The script refuses any chain but 4663, 46630 and 31337 and checks
+   the pinned USDG, depository and Safe facts before anything is sent.
+   ```bash
+   cd contracts
+   forge script script/Deploy.s.sol --rpc-url robinhood                        # dry run, sends nothing
+   forge script script/Deploy.s.sol --rpc-url robinhood --broadcast --account <keystore-name>
+   ```
+   With `--broadcast` it writes `app/deployments/<chainId>.json` (or `KESTREL_DEPLOYMENT_FILE`), the record the API,
+   VerifyDeploy and this README read.
+4. **Verify (`contracts/script/VerifyDeploy.s.sol`, read-only, never `--broadcast`).** Checks the live chain against
+   the record: code and codehash, every immutable, the owner and pending owner of both contracts (it fails on any
+   owner other than the recorded Safe), the depository allowlist (it fails on any depository beyond the recorded one),
+   unpaused, the anchorer and the anchor start hour.
+   ```bash
+   forge script script/VerifyDeploy.s.sol --rpc-url robinhood
+   ```
+5. **Record the addresses.** Regenerate the "Deployments" section from the record and commit both together:
+   ```bash
+   python3 .github/scripts/readme-deployments.py && python3 .github/scripts/readme-deployments.py --check
+   git add app/deployments README.md
+   ```
+6. **Provision the server** (fresh Ubuntu or Debian, as root, from a copy of `app/scripts/server`):
+   ```bash
+   ./provision.sh --preflight                          # what it would do
+   ./provision.sh --domain <domain> --repo-url <git url>
+   ./provision.sh --deploy-key                         # add the printed public key as a read-only deploy key
+   ```
+   It writes `/etc/kestrel/db.env` itself and `/etc/kestrel/api.env` and `worker.env` from
+   `app/scripts/server/env.example`. Fill every `#OWNER` line there on the server (`FEE_SAFE_ADDRESS`,
+   `ALERT_WEBHOOK_URL`), set `CHECKOUT_ADDRESS` from the deployment record, and keep `PROVIDER_MODE=mock` until go.
+   After DNS points at the box: `./provision.sh --enable-caddy`.
+7. **Deploy the app** (as root on the server, from the pinned copy). It refuses while an `#OWNER` line or `__DOMAIN__`
+   is left, runs the migrations first (`kestrel-migrate.service`), then starts `kestrel-api` and `kestrel-worker` and
+   checks `/health` by content (version = the sha, chain id); on any failure it goes back to the previous release.
+   ```bash
+   KESTREL_ALLOW_REAL_DEPLOY=1 /usr/local/lib/kestrel/deploy.sh --sha <40-hex commit on origin/main>
+   /usr/local/lib/kestrel/deploy.sh --check
+   ```
+8. **Site (`web/`).** Copy `web/.env.example` to `web/.env` and set `VITE_API_URL` (the API origin) and
+   `VITE_FEE_SAFE` (the fee Safe; empty refuses every checkout), then build and serve `web/dist` as static files:
+   ```bash
+   cd web && bun install --frozen-lockfile --ignore-scripts && bun run build
+   ```
 
 ## Deployments
 None yet.

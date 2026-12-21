@@ -22,6 +22,7 @@ import { batchHash, type CheckoutOrder } from '../checkout/service';
 import { mockProvider } from '../provider/mock';
 import { advanceOrder, orderDeps, orderSettings } from './advance';
 import { type ContractLandedExpect, checkContractLanded, type ReceiptView } from './landed';
+import * as owner from './owner';
 import { claimsForOrder } from './payments';
 import { recordBuiltOrder, submitTx } from './repository';
 
@@ -330,6 +331,33 @@ describe('advance: built, KestrelCheckout path', () => {
     const rows = await getDb().select().from(auditLog).where(eq(auditLog.orderId, o.orderId));
     expect((rows.find((r) => r.toStatus === 'landed')?.detail as { path?: string } | undefined)?.path).toBe(
       'batch',
+    );
+  });
+  test('MON-L1: the owner can attach a KestrelCheckout payment nobody reported', async () => {
+    const o0 = makeOrder();
+    const invoice = await mockProvider.createInvoice({
+      productId: 'visa-us-virtual',
+      amountMicros: 50_000_000n,
+      recipientEmail: 'someone@example.com',
+      idemKey: `inv-${o0.orderId}`,
+    });
+    const o = { ...o0, invoiceId: invoice.invoiceId };
+    await recordBuiltOrder(o);
+    const tx = hash32(`tx-${o.orderId}`);
+    chain.set(tx, ok(paidLogs(storedHash(o))));
+    // no hint: the worker never saw it; the owner attaches the buyer's transaction
+    expect(await advanceOrder(o.orderId)).toBe('built');
+    const landed = await owner.attachPayment(o.orderId, { txHashes: [tx], reason: 'buyer sent the hash' });
+    expect(landed.status).toBe('landed');
+    expect((await claimsForOrder(o.orderId)).map((c) => c.kind).sort()).toEqual(['deposit', 'fee']);
+    const rows = await getDb().select().from(auditLog).where(eq(auditLog.orderId, o.orderId));
+    expect(rows.find((r) => r.toStatus === 'landed')?.actor).toBe('owner');
+  });
+  test('MON-L1: a contract receipt for another order hash is still refused on attach', async () => {
+    const o = await submitted(paidLogs(hash32('someone else')));
+    const tx = hash32(`tx-${o.orderId}`);
+    await expect(owner.attachPayment(o.orderId, { txHashes: [tx], reason: 'x' })).rejects.toThrow(
+      'do not pay this order',
     );
   });
   test('orderIdBytes32 maps back to the order id', () => {

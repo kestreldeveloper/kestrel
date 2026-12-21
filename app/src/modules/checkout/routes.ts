@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
-import { catalogLimit, clientIpFrom } from '../../lib/ratelimit';
+import { catalogLimit, clientIpFrom, hashIp, ipBucket } from '../../lib/ratelimit';
 import { rawJsonBody } from '../auth/http';
 import { reserveTopup } from '../fraud';
 import { countryOf, peerOf } from '../fraud/geofence';
@@ -117,6 +117,10 @@ function cachedCatalog(): Promise<Product[]> {
 
 // Review r2: the checkout POSTs read JSON only (415 otherwise, as the auth and org routes), so a cross-site form post
 // cannot reach them.
+/**
+ * Mounts the public checkout routes: GET /v1/catalog, POST /v1/checkout/quote, GET /v1/checkout/:id,
+ * POST /v1/checkout/:id/submitted (payment hints, kept per client network, MON-L3), and the top-up quote and status.
+ */
 export function checkoutRoutes(app: Hono<Env>): void {
   app.get('/v1/catalog', async (c) => {
     await catalogLimit(c);
@@ -180,8 +184,13 @@ export function checkoutRoutes(app: Hono<Env>): void {
     c.header('cache-control', 'no-store');
     const parsed = SubmittedBody.safeParse(await rawJsonBody(c));
     if (!parsed.success) throw new AppError('VALIDATION', 'Send the transaction hash (or both, for ETH).');
+    // MON-L3: hints are kept per source (the poster's network, hashed as for rate limits)
+    const ip = clientIpFrom(c, peerOf(c));
     return c.json(
-      await onSubmitted(c.req.param('id'), parsed.data.txHashes, { userOpHash: parsed.data.userOpHash }),
+      await onSubmitted(c.req.param('id'), parsed.data.txHashes, {
+        userOpHash: parsed.data.userOpHash,
+        source: ip ? hashIp(ipBucket(ip)) : '',
+      }),
       202,
     );
   });

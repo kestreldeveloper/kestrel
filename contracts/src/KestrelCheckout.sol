@@ -45,10 +45,14 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
     string public constant WITNESS_TYPE_STRING =
         "Order witness)Order(bytes32 orderId,bytes32 relayRequestId,address payer,address depository,uint256 depositAmount,uint256 feeAmount,address feeSafe,uint256 deadline)TokenPermissions(address token,uint256 amount)";
 
+    /// @notice The canonical Permit2 contract that pay() pulls USDG through.
     ISignatureTransfer public immutable PERMIT2;
+    /// @notice The only token this checkout moves.
     IERC20 public immutable USDG;
+    /// @notice The fee Safe: the only destination of the fee and of rescue(). Fixed at deploy.
     address public immutable FEE_SAFE;
 
+    /// @notice Relay depositories a checkout may pay into (owner-managed allowlist; see setDepository).
     mapping(address depository => bool allowed) public isDepository;
     /// @dev Used ids are keyed by keccak256(abi.encode(payer, id)): an id is only ever used up by its own payer, so a
     /// stranger who learns a buyer's order id or Relay request id cannot spend it first.
@@ -79,6 +83,11 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
     error AllowanceLeft();
     error RenounceDisabled();
 
+    /// @param owner_ The owner (the owner Safe; Deploy.s.sol never uses an interim owner).
+    /// @param permit2_ The canonical Permit2 (must have code).
+    /// @param usdg_ USDG (must have code).
+    /// @param feeSafe_ The fee Safe (non-zero, immutable).
+    /// @param depository_ The first allowlisted Relay depository (zero for none).
     constructor(address owner_, ISignatureTransfer permit2_, IERC20 usdg_, address feeSafe_, address depository_)
         Ownable(owner_)
     {
@@ -126,6 +135,12 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
     /// The order is not inside the permit signature; it is authorised by the buyer sending this transaction
     /// (order.payer must equal msg.sender, the only account whose funds can move). If the permit was already used (for
     /// example a third party submitted it first), an existing allowance of at least deposit + fee is used instead.
+    /// @param order The order; order.payer must be msg.sender.
+    /// @param permitDeadline Deadline of the USDG EIP-2612 permit.
+    /// @param v Permit signature v.
+    /// @param r Permit signature r.
+    /// @param s Permit signature s.
+    /// @return orderHash The EIP-712 struct hash of `order`.
     function payWithPermit(Order calldata order, uint256 permitDeadline, uint8 v, bytes32 r, bytes32 s)
         external
         nonReentrant
@@ -143,11 +158,17 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
 
     /// @notice Emit a CheckoutReceipt for a payment made outside this contract (the passkey smart-account batch).
     /// Permissionless: it stores nothing and moves nothing; `payer` is always msg.sender.
+    /// @param orderHash The order's EIP-712 struct hash.
+    /// @param relayRequestId The Relay request id the payment used.
+    /// @param amountIn The deposit amount.
+    /// @param fee The fee amount.
     function recordReceipt(bytes32 orderHash, bytes32 relayRequestId, uint256 amountIn, uint256 fee) external {
         emit CheckoutReceipt(orderHash, relayRequestId, msg.sender, amountIn, fee);
     }
 
     /// @notice EIP-712 struct hash of an order; this is the Permit2 witness the buyer signs.
+    /// @param order The order.
+    /// @return The struct hash.
     function hashOrder(Order calldata order) public pure returns (bytes32) {
         return keccak256(
             abi.encode(
@@ -165,37 +186,51 @@ contract KestrelCheckout is Ownable2Step, Pausable, ReentrancyGuard {
     }
 
     /// @notice True once `payer` has paid an order with this id (through either pay path).
+    /// @param payer The buyer.
+    /// @param orderId The order id.
+    /// @return True if used.
     function orderPaid(address payer, bytes32 orderId) external view returns (bool) {
         return _orderPaid[_usedKey(payer, orderId)];
     }
 
     /// @notice True once `payer` has used this Relay request id (through either pay path).
+    /// @param payer The buyer.
+    /// @param relayRequestId The Relay request id.
+    /// @return True if used.
     function relayIdUsed(address payer, bytes32 relayRequestId) external view returns (bool) {
         return _relayIdUsed[_usedKey(payer, relayRequestId)];
     }
 
     // ---------------------------------------------------------------- owner
 
+    /// @notice Owner only: stop both pay paths (recordReceipt and the views stay open). Holds no funds, so nothing is
+    /// locked by a pause.
     function pause() external onlyOwner {
         _pause();
     }
 
+    /// @notice Owner only: reopen both pay paths after a pause.
     function unpause() external onlyOwner {
         _unpause();
     }
 
     /// @notice Add or remove a Relay depository from the allowlist. Only affects future checkouts.
+    /// @param depository The depository (non-zero; must have code when allowed).
+    /// @param allowed True to allow, false to remove.
     function setDepository(address depository, bool allowed) external onlyOwner {
         _setDepository(depository, allowed);
     }
 
     /// @notice Send tokens that reached this contract by mistake (never buyer funds: pay() leaves no balance)
     /// to the immutable fee Safe. The destination cannot be chosen.
+    /// @param token The token to send.
+    /// @param amount The amount to send.
     function rescue(IERC20 token, uint256 amount) external nonReentrant onlyOwner {
         token.safeTransfer(FEE_SAFE, amount);
         emit Rescued(address(token), amount);
     }
 
+    /// @notice Always reverts: ownership cannot be renounced.
     /// @dev Renouncing would freeze the pause switch and the allowlist forever.
     function renounceOwnership() public view override onlyOwner {
         revert RenounceDisabled();

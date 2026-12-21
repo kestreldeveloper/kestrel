@@ -15,6 +15,21 @@ import { getRedis } from './redis';
 export type Lane = 'fulfil' | 'public' | 'topups' | 'expiry';
 
 const lanes = new AsyncLocalStorage<Lane>();
+const clients = new AsyncLocalStorage<string>();
+
+/**
+ * Runs `fn` on behalf of one client (audit LIM-03): the hashed network of an HTTP request (app.ts). A `public` call
+ * inside it also takes a permit from that client's own share of the public lane, so one client cannot spend the whole
+ * public budget and lock every other client out of quotes.
+ */
+export function runAsClient<T>(client: string, fn: () => T): T {
+  return clients.run(client, fn);
+}
+
+/** The client of the request running now, or null outside a request (jobs). */
+export function currentClient(): string | null {
+  return clients.getStore() ?? null;
+}
 
 /** Runs `fn` with every upstream call inside it counted against `lane`. */
 export function runInLane<T>(lane: Lane, fn: () => T): T {
@@ -67,7 +82,10 @@ export function laneWindows(
     fulfilReserve: number;
     laneCaps?: Partial<Record<Lane, number>>;
     laneFloors?: Partial<Record<Lane, number>>;
+    /** LIM-03: percent of the `public` lane's ceiling one client (currentClient) may use per minute (at least 1). */
+    publicClientPct?: number;
   },
+  client: string | null = currentClient(),
 ): { key: string; cap: number }[] {
   const global = `${service}:budget`;
   if (lane === 'fulfil') return [{ key: global, cap: b.perMin }];
@@ -76,5 +94,12 @@ export function laneWindows(
   const out = [{ key: global, cap: b.perMin - Math.max(0, b.fulfilReserve) - floors }];
   const own = b.laneCaps?.[lane];
   if (own !== undefined) out.push({ key: `${service}:budget:${lane}`, cap: own });
+  if (lane === 'public' && client && b.publicClientPct !== undefined) {
+    const ceiling = Math.max(0, out[0]?.cap ?? 0);
+    out.push({
+      key: `${service}:budget:public:client:${client}`,
+      cap: Math.max(1, Math.floor((ceiling * b.publicClientPct) / 100)),
+    });
+  }
   return out;
 }

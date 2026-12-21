@@ -265,10 +265,52 @@ def _deposit_id_for(from_response: Any, expect_deposit_id: str | None) -> str:
     return from_response
 
 
-def verify_order(order: Order, buyer: str, fee_safe: str, expect_deposit_id: str | None = None) -> DecodedBatch:
+KESTREL_FEE_BPS = 150
+"""The Kestrel fee rate the SDK holds the API to unless ``max_fee_bps`` is passed: 150 bps (1.5% of the card), the rate
+the catalog publishes. Pinned here so a dishonest or compromised API cannot raise it (SDK-05)."""
+
+
+def _check_fee(
+    d: DecodedBatch, order: Order, asset: str, max_fee_bps: int | None, card_micros: Any, want_asset: str | None
+) -> DecodedBatch:
+    """SDK-05, as the TS SDK's checkFee: the fee is at most the pinned rate of the deposit (which is worth at least the
+    card; 1% slack for the ETH price, plus one unit of rounding), and with ``card_micros`` on a USDG order at most
+    ceil(card x bps / 10000) exactly, with the response's card amount equal to the one asked for."""
+    bps = KESTREL_FEE_BPS if max_fee_bps is None else max_fee_bps
+    if type(bps) is not int or not 0 <= bps <= 1000:
+        raise DecodeRefused("fee rate to check against is not valid")
+    if want_asset is not None and want_asset != asset:
+        raise DecodeRefused("order is paid in another asset")
+    deposited = sum(l.amount for l in d.lines if l.kind == "deposit")
+    fee = sum(l.amount for l in d.lines if l.kind == "fee")
+    if fee * 1_000_000 > deposited * bps * 101 + 1_000_000:
+        raise DecodeRefused("fee above the Kestrel fee rate")
+    if card_micros is not None:
+        card = amount_from_wire(str(card_micros) if type(card_micros) is int else card_micros, "the card amount")
+        fees = order.get("fees") if isinstance(order, dict) else None
+        if amount_from_wire(fees.get("cardMicros") if isinstance(fees, dict) else None, "the card amount shown") != card:
+            raise DecodeRefused("card amount differs from the one asked for")
+        if asset == "USDG" and fee > (card * bps + 9_999) // 10_000:
+            raise DecodeRefused("fee above the Kestrel fee rate")
+    return d
+
+
+def verify_order(
+    order: Order,
+    buyer: str,
+    fee_safe: str,
+    expect_deposit_id: str | None = None,
+    *,
+    max_fee_bps: int | None = None,
+    card_micros: int | str | None = None,
+    asset: Literal["USDG", "ETH"] | None = None,
+) -> DecodedBatch:
     """Check an order's calls before asking anyone to sign: only USDG, the Relay depository and the fee Safe, for this
-    buyer, every deposit paying the Relay order ``order["depositId"]`` (and ``expect_deposit_id`` when given), and no
-    more than the amount shown. Values must be canonical decimal strings. Raises DecodeRefused otherwise."""
+    buyer, every deposit paying the Relay order ``order["depositId"]`` (and ``expect_deposit_id`` when given), no more
+    than the amount shown, and a fee no higher than KESTREL_FEE_BPS (or ``max_fee_bps``) of the order (SDK-05). Pass
+    ``card_micros`` (the amount you asked for) so the fee is checked against the card itself, and ``asset`` so the unit
+    is yours too. Values must be canonical decimal strings. Raises DecodeRefused otherwise."""
+    want_asset = asset
     pay = order.get("pay") if isinstance(order, dict) else None
     asset = pay.get("asset") if isinstance(pay, dict) else None
     if asset not in ("USDG", "ETH"):
@@ -280,9 +322,10 @@ def verify_order(order: Order, buyer: str, fee_safe: str, expect_deposit_id: str
         fee_safe=fee_safe,
         deposit_id=_deposit_id_for(order.get("depositId"), expect_deposit_id),
     )
-    return decode_checkout_batch(
+    d = decode_checkout_batch(
         calls_from_wire(order.get("calls")), allowed, amount_from_wire(pay.get("amount"), "the total shown"), asset
     )
+    return _check_fee(d, order, asset, max_fee_bps, card_micros, want_asset)
 
 
 def verify_topup(t: Topup, buyer: str, wallet_chain_id: int, expect_deposit_id: str | None = None) -> DecodedTopup:

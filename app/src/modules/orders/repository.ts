@@ -403,7 +403,7 @@ export async function transition(
 export async function submitTx(
   orderId: string,
   txHashes: string | string[],
-  opts: { userOpHash?: string } = {},
+  opts: { userOpHash?: string; source?: string } = {},
   db: DbOrTx = getDb(),
 ): Promise<{ orderId: string; txHashes: string[]; duplicate: boolean; stored: boolean }> {
   const hashes = (Array.isArray(txHashes) ? txHashes : [txHashes]).map((h) => {
@@ -424,7 +424,10 @@ export async function submitTx(
       'CONFLICT',
       'This card is one row of a bulk batch. Report the payment on the batch, not on the card.',
     );
-  const before = new Set((await liveHints({ orderId }, db)).map((h) => h.txHash));
+  // MON-L3: a duplicate is a hash this same source already reported (another source's copy can be pushed out)
+  const before = new Set(
+    (await liveHints({ orderId }, db)).filter((h) => h.source === (opts.source ?? '')).map((h) => h.txHash),
+  );
   const duplicate = hashes.every((h) => before.has(h));
   if (duplicate || order.status !== 'built' || !(await hintBudget(`order:${orderId}`)))
     return { orderId, txHashes: hashes, duplicate, stored: false };

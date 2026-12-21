@@ -37,6 +37,10 @@ const Query = z.object({
   part: z.enum(['entries', 'totals']).default('entries'),
 });
 
+/**
+ * Mounts GET /v1/ledger (entries or totals, JSON or CSV) on `app`. `authorize` decides who may read it (refused for
+ * everyone when not given); `now` is injectable for tests.
+ */
 export function mountLedgerRoutes(
   app: Hono<Env>,
   opts: { authorize?: LedgerAuthorize; now?: () => Date } = {},

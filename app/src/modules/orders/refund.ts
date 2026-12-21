@@ -71,6 +71,11 @@ export type RefundEvidence = {
   /** null when the Provider could not be read. */
   invoiceState: string | null;
   refunded: boolean;
+  /**
+   * Audit MON-L2: the Relay route's state ('success', 'failure', 'refund', 'pending', 'waiting', 'unknown'). An owner
+   * refund needs a final route that will not pay the buyer back by itself: 'success' or 'failure'.
+   */
+  relayState: string;
 };
 
 export class RefundRefused extends Error {
@@ -92,6 +97,15 @@ export function provenRefund(
     throw new RefundRefused('the Provider invoice could not be read; it may already be paid');
   if (ev.invoiceState === 'paid')
     throw new RefundRefused('the Provider invoice is paid: deliver the card (markDelivered), do not refund');
+  // MON-L2: while the Relay route is open it may still deliver or refund on its own (the buyer would be paid twice)
+  if (ev.relayState === 'refund')
+    throw new RefundRefused(
+      'Relay refunded this deposit to the buyer on chain: the worker records it (relay refund), do not refund again',
+    );
+  if (ev.relayState !== 'success' && ev.relayState !== 'failure')
+    throw new RefundRefused(
+      `the Relay route is not final (${ev.relayState || 'unknown'}); it may still deliver or refund. Try again later`,
+    );
   const deposit = order.totalMicros - order.kestrelFeeMicros;
   return { deposit, max: ev.feeTx ? order.totalMicros : deposit };
 }

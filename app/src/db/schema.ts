@@ -668,7 +668,11 @@ export const paymentClaims = pgTable(
     chainId: integer('chain_id').notNull(),
     txHash: text('tx_hash').notNull(),
     logIndex: integer('log_index').notNull(),
-    kind: text('kind', { enum: ['deposit', 'fee'] }).notNull(),
+    /**
+     * deposit: the Relay deposit event; fee: the Kestrel fee transfer; funding (audit MON-04): the payer's USDG
+     * Transfer that funded a deposit, so one Transfer funds one deposit across all orders, not only within one match.
+     */
+    kind: text('kind', { enum: ['deposit', 'fee', 'funding'] }).notNull(),
     /** The order the log pays (a deposit always has one; a bulk batch's one fee transfer has none). */
     orderId: text('order_id').references(() => orders.id),
     batchId: text('batch_id'),
@@ -681,7 +685,7 @@ export const paymentClaims = pgTable(
     createdAt: ts('created_at').notNull().defaultNow(),
   },
   (t) => [
-    check('payment_claims_kind_ck', sql`${t.kind} in ('deposit', 'fee')`),
+    check('payment_claims_kind_ck', sql`${t.kind} in ('deposit', 'fee', 'funding')`),
     check('payment_claims_owner_ck', sql`${t.orderId} is not null or ${t.batchId} is not null`),
     uniqueIndex('payment_claims_log_uq').on(t.chainId, t.txHash, t.logIndex),
     index('payment_claims_order_idx').on(t.orderId),
@@ -703,6 +707,11 @@ export const paymentHints = pgTable(
     batchId: text('batch_id'),
     txHash: text('tx_hash').notNull(),
     userOpHash: text('user_op_hash'),
+    /**
+     * Who reported it (audit MON-L3): a hash of the poster's network for the public checkout, the member for a batch,
+     * '' when unknown. The hint window is per source, so junk from one source never pushes out another's hint.
+     */
+    source: text('source').notNull().default(''),
     state: text('state', { enum: ['new', 'ours', 'dead'] })
       .notNull()
       .default('new'),
@@ -711,8 +720,8 @@ export const paymentHints = pgTable(
   },
   (t) => [
     check('payment_hints_owner_ck', sql`${t.orderId} is not null or ${t.batchId} is not null`),
-    uniqueIndex('payment_hints_order_tx_uq').on(t.orderId, t.txHash),
-    uniqueIndex('payment_hints_batch_tx_uq').on(t.batchId, t.txHash),
+    uniqueIndex('payment_hints_order_tx_uq').on(t.orderId, t.source, t.txHash),
+    uniqueIndex('payment_hints_batch_tx_uq').on(t.batchId, t.source, t.txHash),
     index('payment_hints_tx_idx').on(t.txHash),
   ],
 );

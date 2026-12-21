@@ -1,6 +1,6 @@
-import { and, desc, eq, inArray, isNull, lt, or } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNotNull, isNull, lt, or } from 'drizzle-orm';
 import { type DbOrTx, getDb } from '../../db/client';
-import { type AuthAuditAction, apiKeys, authAudit, webhookEndpoints } from '../../db/schema';
+import { type AuthAuditAction, apiKeys, authAudit, orgMembers, webhookEndpoints } from '../../db/schema';
 import { sendAlert } from '../../lib/alerts';
 import { logger } from '../../lib/logger';
 import type { Principal } from './service';
@@ -132,19 +132,23 @@ export async function listAudit(
 export type MadeWith = {
   apiKeys: { orgId: string; keyId: string; name: string }[];
   webhooks: { orgId: string; webhookId: string; url: string }[];
+  /** ACC-02: invites (still open) whose creation these credentials confirmed. */
+  invites: { orgId: string; memberId: string; role: string; label: string }[];
 };
 
 /**
  * r3-auth-09: the API keys and webhooks, still active, whose creation was confirmed (step-up proof) by one of these
  * credentials, in these orgs. They belong to the org, not to the credential, so removing the credential or signing
- * out everywhere leaves them: the answer and the audit row list them so an owner can revoke them.
+ * out everywhere leaves them: the answer and the audit row list them so an owner can revoke them. ACC-02: the same
+ * for invites still open (not accepted, not removed, not expired), so an owner invite minted with a stolen
+ * credential shows up in the recovery answer.
  */
 export async function madeWith(
   orgIds: string[],
   credentials: Principal[],
   db: DbOrTx = getDb(),
 ): Promise<MadeWith> {
-  const out: MadeWith = { apiKeys: [], webhooks: [] };
+  const out: MadeWith = { apiKeys: [], webhooks: [], invites: [] };
   if (orgIds.length === 0 || credentials.length === 0) return out;
   const tags = new Set(credentials.map((p) => principalTag(p)));
   const rows = await db
@@ -154,12 +158,13 @@ export async function madeWith(
       kind: authAudit.proofKind,
       id: authAudit.proofId,
       detail: authAudit.detail,
+      target: authAudit.targetMemberId,
     })
     .from(authAudit)
     .where(
       and(
         inArray(authAudit.orgId, orgIds),
-        inArray(authAudit.action, ['api_key.create', 'webhook.create']),
+        inArray(authAudit.action, ['api_key.create', 'webhook.create', 'member.add']),
         inArray(
           authAudit.proofId,
           credentials.map((p) => (p.kind === 'wallet' ? p.id.toLowerCase() : p.id)),
@@ -168,11 +173,13 @@ export async function madeWith(
     );
   const keyIds: string[] = [];
   const hookIds: string[] = [];
+  const inviteIds: string[] = [];
   for (const r of rows) {
     if (!r.kind || !r.id || !tags.has(principalTag({ kind: r.kind, id: r.id }))) continue;
     const d = (r.detail ?? {}) as { keyId?: unknown; webhookId?: unknown };
     if (r.action === 'api_key.create' && typeof d.keyId === 'string') keyIds.push(d.keyId);
     if (r.action === 'webhook.create' && typeof d.webhookId === 'string') hookIds.push(d.webhookId);
+    if (r.action === 'member.add' && r.target) inviteIds.push(r.target);
   }
   if (keyIds.length)
     out.apiKeys = await db
@@ -188,6 +195,24 @@ export async function madeWith(
           inArray(webhookEndpoints.id, hookIds),
           inArray(webhookEndpoints.orgId, orgIds),
           eq(webhookEndpoints.active, true),
+        ),
+      );
+  if (inviteIds.length)
+    out.invites = await db
+      .select({
+        orgId: orgMembers.orgId,
+        memberId: orgMembers.id,
+        role: orgMembers.role,
+        label: orgMembers.label,
+      })
+      .from(orgMembers)
+      .where(
+        and(
+          inArray(orgMembers.id, inviteIds),
+          inArray(orgMembers.orgId, orgIds),
+          isNotNull(orgMembers.inviteHash),
+          isNull(orgMembers.removedAt),
+          gt(orgMembers.inviteExpiresAt, new Date()),
         ),
       );
   return out;

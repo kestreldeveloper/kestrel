@@ -102,6 +102,11 @@ function auditOf(
   };
 }
 
+/**
+ * Mounts the webhook endpoint routes under /v1/orgs/:id/webhooks: create, list, rotate the signing secret and
+ * disable. An owner session (each change with a step-up) or an API key with `webhooks:write`; the secret is shown
+ * only in the answer to create and rotate.
+ */
 export function webhookRoutes(app: Hono<Env>): void {
   const r = new Hono<AuthEnv>();
   r.use('/v1/orgs/:id/webhooks', readSession);
