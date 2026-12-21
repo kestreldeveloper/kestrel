@@ -46,7 +46,7 @@ job_app() {
 }
 job_web() {
   need bun "curl -fsSL https://bun.sh/install | bash -s bun-v1.4.5" || return 1
-  (cd web && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run test && bun run build)
+  (cd web && rm -f tsconfig.tsbuildinfo && bun install --frozen-lockfile --ignore-scripts && bun run lint && bun run test && bun run build)
 }
 job_guard() { .githooks/public-guard.sh && bash .github/scripts/guard.test.sh && bash app/scripts/server/deploy-local.test.sh; }
 job_semgrep() { need semgrep "pipx install semgrep==1.181.0" || return 1; bash .github/scripts/semgrep.sh; }
