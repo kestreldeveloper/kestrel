@@ -80,12 +80,18 @@ export function feeRows(f: Fees, cardLater = false): FeeRow[] {
   ];
 }
 
-/** True when the lines this payment covers add up to the total the API sent. */
+/**
+ * True when the lines this payment covers add up to the total the API sent. The bridge fee line cannot go below zero, so
+ * when the route costs slightly less than the invoice (ETH priced a little differently by Relay) the lines come to a
+ * little more than the total: the buyer pays less than shown, by at most 1%. A total above the lines never passes.
+ */
 export function feesAddUp(f: Fees, cardLater = false): boolean {
   const sum = feeRows(f, cardLater)
     .filter((r) => !r.total && !r.later)
     .reduce((a, r) => a + r.micros, 0n);
-  return sum === toMicros(f.totalMicros);
+  const total = toMicros(f.totalMicros);
+  if (sum === total) return true;
+  return toMicros(f.relayFeeMicros) === 0n && total < sum && (sum - total) * 100n <= sum;
 }
 
 /** The wallet holds less than the payment takes. False while either figure is unknown: the wallet then decides. */

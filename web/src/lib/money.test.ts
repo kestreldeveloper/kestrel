@@ -71,6 +71,18 @@ describe('fee display', () => {
     expect(feesAddUp(issue)).toBe(false);
   });
 
+  it('accepts a route that costs slightly less than the invoice, and nothing above the lines', () => {
+    const cheap = { ...issue, relayFeeMicros: '0' };
+    const lines = feeRows(cheap, true)
+      .filter((r) => !r.total && !r.later)
+      .reduce((a, r) => a + r.micros, 0n);
+    expect(feesAddUp({ ...cheap, totalMicros: (lines - lines / 200n).toString() }, true)).toBe(true);
+    expect(feesAddUp({ ...cheap, totalMicros: (lines - lines / 50n).toString() }, true)).toBe(false);
+    expect(feesAddUp({ ...cheap, totalMicros: (lines + 1n).toString() }, true)).toBe(false);
+    const withFee = { ...cheap, relayFeeMicros: '40000' };
+    expect(feesAddUp({ ...withFee, totalMicros: lines.toString() }, true)).toBe(false);
+  });
+
   it('shows the card amount of a two-step card after the total, as part of the second payment', () => {
     expect(feeRows(issue, true).map((r) => [r.label, r.total === true, r.later === true])).toEqual([
       ['Provider fee', false, false],
