@@ -4,6 +4,7 @@ import { type Allowed, amountFromWire, type DecodedBatch, DecodeRefused, decodeB
 import { payRefusal, supportsAtomic, toCalls } from './pay';
 import { readEntry } from './payJournal';
 import { knownHashes, PayStopped, seedFor, sendBatch, sendOneByOne, startedPayment } from './paySend';
+import type { OrderSeen } from './unfinished';
 
 // Bulk order (org console): CSV upload, per-row report, approval, ONE payment for the whole batch, live status and
 // the report download. The org id and the bearer token (an org API key kst_... or a session token) stay in memory.
@@ -43,6 +44,8 @@ export type RowView = {
   ok: boolean;
   reason: string | null;
   status: string;
+  /** The status of the row's order; null before the payment is built. */
+  orderStatus?: string | null;
   last4: string | null;
   supportId: string | null;
 };
@@ -132,6 +135,20 @@ export const bulkApi = {
   report: (org: Org, id: string) => orgRequest<string>(org, `/batches/${encodeURIComponent(id)}/report.csv`),
 };
 
+const PAID_BATCH: ReadonlySet<BatchStatus> = new Set(['paid', 'delivering', 'completed', 'partial']);
+const UNPAID_ORDER: ReadonlySet<string> = new Set(['quoted', 'built', 'expired']);
+
+/**
+ * What the server knows of a batch's payment, from the batch and its orders. A failed batch is one whose orders all
+ * closed unpaid, or one that was paid and refunded: the orders tell them apart.
+ */
+export function batchSeen(batch: BatchView, rows: RowView[]): OrderSeen {
+  const orders = rows.map((r) => r.orderStatus).filter((s): s is string => !!s);
+  if (PAID_BATCH.has(batch.status) || orders.some((s) => !UNPAID_ORDER.has(s))) return 'seen';
+  if (batch.status === 'failed' || (orders.length > 0 && orders.every((s) => s === 'expired'))) return 'closed';
+  return 'open';
+}
+
 /** The decode check this site runs on a bulk payment: every deposit against its row, the fee against the sum. */
 export function verifyBulk(p: BatchPayment, allowed: Allowed): DecodedBatch {
   const refused = payRefusal({ feeSafe: allowed.feeSafe });
@@ -155,6 +172,9 @@ export function bulkLineLabels(d: DecodedBatch, p: BatchPayment): string[] {
     return `Kestrel fee for all ${p.rows.length} cards to the fee Safe`;
   });
 }
+
+export const BATCH_TAKEN =
+  'This batch already has a payment or has closed, so your wallet was not asked. Do not pay for it again.';
 
 type BulkSent = { txHash: `0x${string}`; feeTxHash?: `0x${string}` };
 
@@ -185,6 +205,7 @@ export async function sendBulk(opts: {
   const calls = toCalls(opts.payment.calls);
   const id = opts.payment.batchId;
   const ref = { id, kind: 'bulk' as const };
+  if (readEntry(id)?.settled) throw new PayStopped(BATCH_TAKEN, 'unknown');
   const started = startedPayment(id);
   if (!started && Date.now() > opts.payment.lockedUntil)
     throw new Error('The price lock ended before signing. Nothing was sent.');

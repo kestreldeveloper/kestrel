@@ -13,7 +13,7 @@ import {
 } from "../../lib/decode";
 import { formatUnitsTrim, parseUsd, usdg } from "../../lib/money";
 import { decodeAndSend, toCalls, walletError } from "../../lib/pay";
-import { allConfirmed, removeEntry, setAside } from "../../lib/payJournal";
+import { allConfirmed, setAside, settleEntry } from "../../lib/payJournal";
 import { refreshPayment } from "../../lib/paySend";
 import { blocking, useStartedPayments } from "../../lib/unfinished";
 import { explorerFor, wagmiConfig } from "../../lib/wagmi";
@@ -42,7 +42,7 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
   const [quotedAt, setQuotedAt] = useState(0);
   const [checking, setChecking] = useState("");
   // a top-up that was started and not finished is looked up again, never offered again as a new one
-  const started = useStartedPayments("topup").filter((e) => !e.aside);
+  const started = useStartedPayments("topup").filter((e) => !e.aside && !e.settled);
   const unfinished = busy || hashes.length > 0 ? undefined : (blocking(started) ?? started[0]);
   const blocked = !!unfinished && !allConfirmed(unfinished);
   const check = async (id: string) => {
@@ -105,8 +105,8 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
     setErr(null);
     setBusy("Getting a bridge quote");
     setHashes([]);
-    // a top-up that is on chain needs no record any more once a new one is asked for
-    for (const e of started) if (allConfirmed(e)) removeEntry(e.id);
+    // a top-up that is on chain needs no box any more once a new one is asked for
+    for (const e of started) if (allConfirmed(e)) settleEntry(e.id);
     setQuotedAt(Date.now());
     try {
       setTopup(
@@ -219,7 +219,7 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
               : {
                   label: "Hide this",
                   warning: "Seen it arrive?",
-                  onClick: () => removeEntry(unfinished.id),
+                  onClick: () => settleEntry(unfinished.id),
                 }
           }
         />

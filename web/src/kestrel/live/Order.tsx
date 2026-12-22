@@ -7,7 +7,7 @@ import { Address, ErrorBox, Loading, Notice } from "./ui";
 import { UnfinishedOrder } from "./Unfinished";
 import { ApiError, api } from "../../lib/api";
 import { ethWithUsd, usdg } from "../../lib/money";
-import { allConfirmed, removeEntry } from "../../lib/payJournal";
+import { allConfirmed, settleEntry } from "../../lib/payJournal";
 import { orderSeen, useStartedPayments } from "../../lib/unfinished";
 import { useApi, useNow } from "../../lib/useApi";
 
@@ -68,12 +68,12 @@ export function Order() {
   const note = params.get("note");
   const order = useApi(() => api.checkout(id), [id], 10_000);
   const now = useNow(5000);
-  const started = useStartedPayments("order").find((e) => e.id === id);
-  const startedLoad = useStartedPayments("load").find((e) => e.id === id);
+  const started = useStartedPayments("order").find((e) => e.id === id && !e.settled);
+  const startedLoad = useStartedPayments("load").find((e) => e.id === id && !e.settled);
   // the server has the payment: nothing is left to continue
   const seen = order.state === "ready" && orderSeen(order.data) === "seen";
   useEffect(() => {
-    if (seen) removeEntry(id);
+    if (seen) settleEntry(id);
   }, [seen, id]);
 
   return (

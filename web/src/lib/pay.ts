@@ -22,6 +22,7 @@ import {
   knownHashes,
   type PayRef,
   PayStopped,
+  refuseSettled,
   seedFor,
   sendBatch,
   sendOneByOne,
@@ -97,7 +98,8 @@ export function checkPayment(
  * `stillValid` is checked before each prompt (price lock); returning false stops before the next prompt. Once the
  * deposit is out it is no longer asked: what is left (the fee) must still be paid, or the order goes to review.
  * Called again for the same payment, it goes on where the journal says it stopped and never asks twice for a call that
- * was sent or may have been (paySend.ts). Throws PayStopped, which says whether anything may have been sent.
+ * was sent or may have been, nor for an order that has its payment (`ask`, paySend.ts). Throws PayStopped, which says
+ * whether anything may have been sent.
  */
 export async function decodeAndSend(opts: {
   /** The order or top-up being paid: what the journal keeps the steps under. */
@@ -130,6 +132,7 @@ export async function decodeAndSend(opts: {
     return decodeTopupBatch(calls, opts.allowed, opts.shownTotal, topupFrom);
   };
   const decoded = check();
+  refuseSettled(opts.pay.id);
   const started = startedPayment(opts.pay.id);
   if (!started && !opts.stillValid()) throw new Error('The price lock ended before signing. Get a new quote.');
   const onSent = () => {
@@ -234,6 +237,7 @@ export async function signAndSendContract(opts: {
     const known = knownHashes(readEntry(opts.pay.id));
     if (known.length > 0) opts.onHashes?.(known);
   };
+  refuseSettled(opts.pay.id);
   // already sent once: only wait for it, never sign again
   const started = startedPayment(opts.pay.id);
   if (started) {
@@ -242,43 +246,50 @@ export async function signAndSendContract(opts: {
     opts.onStep('Waiting for Robinhood Chain to include the payment');
     return { hashes: [await waitForStep(seed, 1, sent, onSent)], batched: false, contract: true };
   }
-  if (!opts.stillValid()) throw new Error('The price lock ended before signing. Get a new quote.');
-  opts.onStep('Sign the USDG permit in your wallet (a signature, not a transaction)');
+  const locked = (why: string) => () => {
+    if (!opts.stillValid()) throw new Error(why);
+  };
   const p = mode.permit;
-  const signature = await ask(seed, 0, () =>
-    signTypedData(wagmiConfig, {
-      account: opts.account,
-      domain: {
-        name: p.domain.name,
-        version: p.domain.version,
-        chainId: p.domain.chainId,
-        verifyingContract: p.domain.verifyingContract as `0x${string}`,
-      },
-      types: PERMIT_TYPES,
-      primaryType: 'Permit',
-      message: {
-        owner: p.message.owner as `0x${string}`,
-        spender: p.message.spender as `0x${string}`,
-        value: p.message.value,
-        nonce: p.message.nonce,
-        deadline: p.message.deadline,
-      },
-    }),
-  );
+  const signature = await ask(seed, 0, {
+    step: 'Sign the USDG permit in your wallet (a signature, not a transaction)',
+    onStep: opts.onStep,
+    check: locked('The price lock ended before signing. Get a new quote.'),
+    prompt: () =>
+      signTypedData(wagmiConfig, {
+        account: opts.account,
+        domain: {
+          name: p.domain.name,
+          version: p.domain.version,
+          chainId: p.domain.chainId,
+          verifyingContract: p.domain.verifyingContract as `0x${string}`,
+        },
+        types: PERMIT_TYPES,
+        primaryType: 'Permit',
+        message: {
+          owner: p.message.owner as `0x${string}`,
+          spender: p.message.spender as `0x${string}`,
+          value: p.message.value,
+          nonce: p.message.nonce,
+          deadline: p.message.deadline,
+        },
+      }),
+  });
   const call = fillPermitSignature(opts.contract.call, signature);
   decodeContract(opts.contract, opts.allowed, opts.shownTotal, call);
-  if (!opts.stillValid())
-    throw new Error('The price lock ended after the permit signature. Nothing was sent; get a new quote.');
-  opts.onStep('Confirm the payment in your wallet');
-  const hash = await ask(seed, 1, () =>
-    sendTransaction(wagmiConfig, {
-      account: opts.account,
-      chainId: opts.chainId as never,
-      to: call.to,
-      data: call.data,
-      value: 0n,
-    }),
-  );
+  const lateLock = locked('The price lock ended after the permit signature. Nothing was sent; get a new quote.');
+  const hash = await ask(seed, 1, {
+    step: 'Confirm the payment in your wallet',
+    onStep: opts.onStep,
+    check: lateLock,
+    prompt: () =>
+      sendTransaction(wagmiConfig, {
+        account: opts.account,
+        chainId: opts.chainId as never,
+        to: call.to,
+        data: call.data,
+        value: 0n,
+      }),
+  });
   setStep(seed, { i: 1, state: 'sent', hash });
   onSent();
   opts.onStep('Waiting for Robinhood Chain to include the payment');

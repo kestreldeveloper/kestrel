@@ -10,7 +10,7 @@ import {
   decodeCheckoutBatch,
 } from "../../lib/decode";
 import { checkPayment, decodeAndSend, toCalls, walletError } from "../../lib/pay";
-import { type PayEntry, removeEntry, setAside } from "../../lib/payJournal";
+import { type PayEntry, setAside, settleEntry } from "../../lib/payJournal";
 import { knownHashes, refreshPayment } from "../../lib/paySend";
 import { describeUnfinished, orderSeen, type OrderSeen } from "../../lib/unfinished";
 import { explorerFor } from "../../lib/wagmi";
@@ -20,6 +20,14 @@ import { Notice } from "./ui";
 import { WalletButton } from "./WalletButton";
 
 const CHECK_MS = 20_000;
+
+/** Instead of the pay button, for an order on screen that was paid meanwhile (here, in another tab) or closed. */
+export const takenNotice = (id: string) => (
+  <Notice tone="warn">
+    This order already has a payment or has closed. Do not pay for it again.{" "}
+    <Link to={`/order/${encodeURIComponent(id)}`}>See the order</Link>.
+  </Notice>
+);
 
 /** The box every page shows for a payment that was started and not finished. It never offers the payment afresh. */
 export function UnfinishedBox({
@@ -147,7 +155,7 @@ export function UnfinishedOrder({
         await api.submitted(id, hashes).catch(() => undefined);
       if (orderSeen(o) === "seen") {
         // the server has the payment: from here on the order page tells the rest
-        removeEntry(id);
+        settleEntry(id);
         if (!onOrderPage) navigate(`/order/${encodeURIComponent(id)}`);
       }
     } catch (x) {
@@ -263,7 +271,7 @@ export function UnfinishedOrder({
                   ? "This order can no longer be paid."
                   : "A new order is a separate payment. If this one was sent as well, you pay for both, so check your wallet first.",
               onClick: () => {
-                if (seen === "closed") removeEntry(id);
+                if (seen === "closed") settleEntry(id);
                 else setAside(id);
                 if (onAside) onAside();
                 else if (!load) navigate("/checkout");

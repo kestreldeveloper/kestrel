@@ -5,6 +5,8 @@ import type { ApiCall } from "./api";
 // The wallet and the chain, as wagmi shows them to the site. `prompts` is every time the wallet was asked for money or
 // an approval: paying twice is two prompts for the same call after the first one was sent.
 const w = vi.hoisted(() => ({
+  address: "0x1111111111111111111111111111111111111111",
+  connector: "wallet.one",
   atomic: false,
   prompts: [] as string[],
   send: (async () => {
@@ -21,8 +23,10 @@ const w = vi.hoisted(() => ({
   /** Runs while the prompt is open. */
   during: (() => undefined) as () => void,
 }));
+/** Tells a wait that is already running that its transaction was replaced, one per wait. */
+const lateReplace = vi.hoisted(() => [] as ((r: unknown) => void)[]);
 vi.mock("wagmi/actions", () => ({
-  getAccount: () => ({ chainId: 8453 }),
+  getAccount: () => ({ chainId: 8453, address: w.address, connector: { id: w.connector } }),
   getCapabilities: async () => ({ atomic: { status: w.atomic ? "supported" : "unsupported" } }),
   sendTransaction: async (_: unknown, c: { to: string }) => {
     w.prompts.push(c.to.toLowerCase());
@@ -40,6 +44,7 @@ vi.mock("wagmi/actions", () => ({
     o: { hash: string; onReplaced?: (r: unknown) => void },
   ) => {
     if (w.replaced) o.onReplaced?.(w.replaced);
+    if (o.onReplaced) lateReplace.push(o.onReplaced);
     return w.receipt(o.hash);
   },
   getTransactionReceipt: async (_: unknown, o: { hash: string }) => w.onChain(o.hash),
@@ -47,6 +52,12 @@ vi.mock("wagmi/actions", () => ({
   getCallsStatus: async (_: unknown, o: { id: string }) => w.batch(o.id),
 }));
 vi.mock("./wagmi", () => ({ wagmiConfig: {} }));
+/** What the API says of the order when it is read again before the wallet is asked. */
+const server = vi.hoisted(() => ({ checkout: (async () => ({})) as () => Promise<unknown> }));
+vi.mock("./api", async (real) => ({
+  ...(await real<typeof import("./api")>()),
+  api: { checkout: () => server.checkout() },
+}));
 
 const BUYER = "0x1111111111111111111111111111111111111111";
 const USDG = "0x5fc5360d0400a0fd4f2af552add042d716f1d168";
@@ -157,6 +168,8 @@ const timeout = (name: string) => Object.assign(new Error("Timed out while waiti
 const sends = async (n: number) => (w.atomic ? { id: `batch-${n}` } : h(n));
 
 beforeEach(() => {
+  w.address = BUYER;
+  w.connector = "wallet.one";
   w.atomic = false;
   w.prompts = [];
   w.send = sends;
@@ -171,6 +184,7 @@ beforeEach(() => {
   });
   w.replaced = undefined;
   w.during = () => undefined;
+  server.checkout = async () => ({ status: "built" });
   openTab(storage());
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -227,6 +241,47 @@ describe("a batch", () => {
     w.atomic = false;
     await t.fails(t.order());
     expect(w.prompts).toEqual(["batch"]);
+  });
+});
+
+describe("asking a wallet about a batch it did not send", () => {
+  const unknownBatch = async () => ({ status: "failure", statusCode: 400, receipts: [] });
+  /** A batch that left the wallet and is not on chain yet, on a page loaded again. */
+  async function sentBatch() {
+    w.atomic = true;
+    w.batch = async () => {
+      throw timeout("WaitForCallsStatusTimeoutError");
+    };
+    const t = await load();
+    await t.fails(t.order());
+    w.batch = unknownBatch;
+    return load();
+  }
+  const sent = { steps: [{ i: 0, state: "sent", batchId: "batch-1" }] };
+
+  test("another account or another wallet cannot erase the payment", async () => {
+    const t = await sentBatch();
+    w.address = SAFE;
+    expect(await t.send.refreshPayment(ORDER)).toMatchObject(sent);
+    w.address = BUYER;
+    w.connector = "wallet.two";
+    expect(await t.send.refreshPayment(ORDER)).toMatchObject(sent);
+    expect(await t.fails(t.order())).toContain("Still waiting");
+    expect(t.journal.readEntry(ORDER)).toMatchObject(sent);
+    expect(w.prompts).toEqual(["batch"]);
+  });
+
+  test("the wallet that sent it is believed", async () => {
+    const t = await sentBatch();
+    expect(await t.send.refreshPayment(ORDER)).toBeNull();
+  });
+
+  test("a record from before the wallet was kept still loads, and is kept", async () => {
+    const t = await sentBatch();
+    const { connector: _, ...old } = t.journal.readEntry(ORDER) ?? {};
+    window.localStorage.setItem(`kestrel.pay.${ORDER}`, JSON.stringify(old));
+    const after = await load();
+    expect(await after.send.refreshPayment(ORDER)).toMatchObject({ mode: "batch", ...sent });
   });
 });
 
@@ -426,6 +481,191 @@ describe("a refresh", () => {
   });
 });
 
+describe("two tabs on one order: what the other tab sent is never forgotten", () => {
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+  /** A promise and what ends it. */
+  const later = () => {
+    let yes!: (x: unknown) => void;
+    let no!: (x: unknown) => void;
+    const p = new Promise((a, b) => ((yes = a), (no = b)));
+    return { p, yes, no };
+  };
+  const stillOpen = async () => {
+    throw timeout("WaitForCallsStatusTimeoutError");
+  };
+
+  /** Tab 1 pays one by one and its approve prompt is open; tab 2 sends the whole payment as a batch. */
+  async function approveOpenWhileBatchSent() {
+    const approve = later();
+    w.send = (n) => (n === 1 ? approve.p : sends(n));
+    const one = await load();
+    const first = one.fails(one.order());
+    await settled();
+    w.atomic = true;
+    w.batch = stillOpen;
+    const two = await load();
+    expect(await two.fails(two.order())).toContain("Still waiting");
+    expect(w.prompts).toEqual([USDG, "batch"]);
+    return { approve, first, two };
+  }
+  const batch = { mode: "batch", steps: [{ i: 0, state: "sent", batchId: "batch-2" }] };
+
+  test("an approve prompt answered after the other tab sent a batch: no deposit is asked for", async () => {
+    const { approve, first, two } = await approveOpenWhileBatchSent();
+    approve.yes(h(1));
+    expect(await first).toContain("Check your wallet");
+    expect(two.journal.readEntry(ORDER)).toMatchObject(batch);
+    expect(w.prompts).toEqual([USDG, "batch"]);
+  });
+
+  test("the same prompt declined: the batch is still there", async () => {
+    const { approve, first, two } = await approveOpenWhileBatchSent();
+    approve.no(declined);
+    await first;
+    expect(two.journal.readEntry(ORDER)).toMatchObject(batch);
+    await two.fails(two.order());
+    expect(w.prompts).toEqual([USDG, "batch"]);
+  });
+
+  test("the same prompt declined while the batch prompt is still open", async () => {
+    const approve = later();
+    w.send = (n) => (n === 1 ? approve.p : new Promise(() => undefined));
+    const one = await load();
+    const first = one.fails(one.order());
+    await settled();
+    w.atomic = true;
+    const two = await load();
+    void two.order();
+    await settled();
+    expect(w.prompts).toEqual([USDG, "batch"]);
+    approve.no(declined);
+    await first;
+    const three = await load();
+    await three.fails(three.order());
+    expect(w.prompts).toEqual([USDG, "batch"]);
+  });
+
+  test("the order closed on a payment sent while it was read again: its box stays", async () => {
+    w.atomic = true;
+    w.batch = stillOpen;
+    const read = later();
+    server.checkout = () => read.p as never;
+    const one = await load();
+    const first = one.fails(one.order());
+    await settled();
+    server.checkout = async () => ({ status: "built" });
+    const two = await load();
+    await two.fails(two.order());
+    read.yes({ status: "expired" });
+    expect(await first).toContain("already has a payment or has closed");
+    expect(two.journal.readEntry(ORDER)?.settled).toBeUndefined();
+    expect(w.prompts).toEqual(["batch"]);
+  });
+
+  /** Deposit h(2) fails; one tab pays again with h(3), then the other tab hears of h(2). */
+  test.each([
+    ["its wait", "reverted"],
+    ["its wait", "cancelled"],
+    ["its wait", "replaced"],
+    ["its wait", "repriced"],
+    ["its status check", "reverted"],
+    ["its status check", "success"],
+  ])("%s ends late on the first deposit (%s): the second one stays", async (how, end) => {
+    w.receipt = async (hash) => {
+      if (hash === h(2)) throw new Error("slow");
+      return { status: "success", transactionHash: hash };
+    };
+    const one = await load();
+    await one.fails(one.order());
+    expect(w.prompts).toEqual([USDG, DEP]);
+
+    const answer = later();
+    const two = await load();
+    if (how === "its wait") w.receipt = () => answer.p;
+    else w.onChain = () => answer.p;
+    const late = how === "its wait" ? two.fails(two.order()) : two.send.refreshPayment(ORDER);
+    await settled();
+    const tellReplaced = lateReplace.at(-1);
+
+    const reverted = async (hash: string) => ({ status: "reverted", transactionHash: hash });
+    w.onChain = reverted;
+    expect(await one.send.refreshPayment(ORDER)).toMatchObject({ steps: [{ i: 0 }] });
+    w.receipt = async (hash) => {
+      if (hash === h(3)) throw new Error("slow");
+      return { status: "success", transactionHash: hash };
+    };
+    w.onChain = async () => {
+      throw new Error("not found");
+    };
+    expect(await one.fails(one.order())).toContain("Still waiting");
+    expect(w.prompts).toEqual([USDG, DEP, DEP]);
+
+    if (how === "its wait" && end !== "reverted")
+      tellReplaced?.({ reason: end, transaction: { hash: h(8) } });
+    answer.yes({ status: end === "success" ? end : "reverted", transactionHash: h(2) });
+    await late;
+    expect(one.journal.readEntry(ORDER)?.steps).toContainEqual({ i: 1, state: "sent", hash: h(3) });
+    await two.fails(two.order());
+    await one.fails(one.order());
+    expect(w.prompts).toEqual([USDG, DEP, DEP]);
+  });
+
+  test("a batch called failed late does not erase the batch sent after it", async () => {
+    w.atomic = true;
+    w.batch = stillOpen;
+    const one = await load();
+    await one.fails(one.order());
+    const answer = later();
+    w.batch = () => answer.p;
+    const two = await load();
+    const late = two.send.refreshPayment(ORDER);
+    await settled();
+    const failed = { status: "failure", statusCode: 500, receipts: [] };
+    w.batch = async () => failed;
+    expect(await one.send.refreshPayment(ORDER)).toBeNull();
+    w.batch = stillOpen;
+    await one.fails(one.order());
+    answer.yes(failed);
+    await late;
+    expect(one.journal.readEntry(ORDER)).toMatchObject(batch);
+    await two.fails(two.order());
+    expect(w.prompts).toEqual(["batch", "batch"]);
+  });
+
+  test.each([true, false])(
+    "the record was wiped and both tabs sent (batch: %s): both payments are kept, nothing more is asked",
+    async (atomic) => {
+      const deposit = later();
+      w.send = (n) => (n === 2 ? deposit.p : sends(n));
+      const one = await load();
+      const first = one.fails(one.order());
+      await settled();
+      expect(w.prompts).toEqual([USDG, DEP]);
+      window.localStorage.clear();
+      w.atomic = atomic;
+      w.batch = stillOpen;
+      w.receipt = async (hash) => {
+        if (hash === h(4)) throw new Error("slow");
+        return { status: "success", transactionHash: hash };
+      };
+      const two = await load();
+      expect(await two.fails(two.order())).toContain("Still waiting");
+      const asked = w.prompts.length;
+      deposit.yes(h(2));
+      await first;
+      const e = two.journal.readEntry(ORDER)!;
+      expect(e.mode).toBe("unknown");
+      expect(e.steps).toContainEqual(expect.objectContaining({ state: "sent", hash: h(2) }));
+      expect(e.steps).toContainEqual(
+        expect.objectContaining(atomic ? { batchId: "batch-3" } : { hash: h(4) }),
+      );
+      await two.fails(two.order());
+      await one.fails(one.order());
+      expect(w.prompts).toHaveLength(asked);
+    },
+  );
+});
+
 describe("storage", () => {
   test("blocked: the payment works, and a refresh still knows one was started", async () => {
     openTab("blocked");
@@ -480,7 +720,18 @@ describe("storage", () => {
     await t.order();
     const e = JSON.parse(s.getItem(`kestrel.pay.${ORDER}`) ?? "{}") as Record<string, unknown>;
     expect(Object.keys(e).sort()).toEqual(
-      ["account", "at", "chainId", "digest", "id", "kind", "kinds", "mode", "steps"].sort(),
+      [
+        "account",
+        "at",
+        "chainId",
+        "connector",
+        "digest",
+        "id",
+        "kind",
+        "kinds",
+        "mode",
+        "steps",
+      ].sort(),
     );
     expect(s.length).toBe(1);
   });

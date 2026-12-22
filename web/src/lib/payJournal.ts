@@ -6,8 +6,12 @@
 // the entry lives in memory for this tab and the payment's id goes into the address (`?paying=`), so a refresh still
 // knows that a payment was started. Storage failing never stops a payment.
 //
-// An entry holds ids, the chain, the paying address, transaction hashes and the amount of a card load. Never an email,
-// a name, card data, a link token or a signature.
+// Known limits. With storage blocked or full, another tab knows nothing of the payment until the server has matched it:
+// only then does the order, read again before every first prompt, stop that tab. And storage has no lock between browser
+// processes, so two tabs pressed within a few milliseconds of each other could both pass claimStep.
+//
+// An entry holds ids, the chain, the paying address, the kind of wallet, transaction hashes and the amount of a card
+// load. Never an email, a name, card data, a link token or a signature.
 
 export type PayKind = "order" | "load" | "bulk" | "topup";
 /** unknown: only the id in the address is left, so nothing is known but that a payment was started. */
@@ -33,6 +37,8 @@ export type PayEntry = {
   amount?: string;
   chainId: number;
   account: string;
+  /** The wallet connection that was asked. Missing in entries written before it was kept. */
+  connector?: string;
   mode: PayMode;
   /** Fingerprint of the exact calls, so a payment is only continued with the calls it was started with. */
   digest: string;
@@ -42,8 +48,10 @@ export type PayEntry = {
   at: number;
   /** The buyer chose to go on with a separate payment: the entry stays, but no longer blocks the checkout. */
   aside?: true;
+  /** Nothing is left to pay or to check. The entry stays for a while, so that no tab that is behind can offer it again. */
+  settled?: true;
 };
-export type PaySeed = Omit<PayEntry, "steps" | "at" | "aside">;
+export type PaySeed = Omit<PayEntry, "steps" | "at" | "aside" | "settled">;
 
 const PREFIX = "kestrel.pay.";
 const MARKER = "paying";
@@ -82,6 +90,7 @@ const isEntry = (e: unknown, id: string): e is PayEntry => {
     ["order", "load", "bulk", "topup"].includes(x.kind) &&
     ["batch", "single", "contract", "unknown"].includes(x.mode) &&
     typeof x.account === "string" &&
+    (x.connector === undefined || typeof x.connector === "string") &&
     typeof x.digest === "string" &&
     typeof x.chainId === "number" &&
     typeof x.at === "number" &&
@@ -134,27 +143,36 @@ function mark(id: string | null): void {
 }
 
 export function readEntry(id: string): PayEntry | null {
-  // the address names a payment whose last step could not be stored: what storage still holds is older than the truth
-  if (marked() === id) return memory.get(id) ?? unknownEntry(id);
+  const mine = memory.get(id);
   let raw: string | null = null;
+  let stored: PayEntry | null = null;
   try {
     raw = store()?.getItem(PREFIX + id) ?? null;
+    const e: unknown = raw === null ? null : JSON.parse(raw);
+    if (isEntry(e, id)) stored = e;
   } catch {
-    raw = null;
+    // unreadable: something was started, so it is not treated as nothing
   }
-  if (raw !== null) {
-    try {
-      const e: unknown = JSON.parse(raw);
-      if (isEntry(e, id)) return e;
-    } catch {
-      // unreadable: something was started, so it is not treated as nothing
-    }
-    return memory.get(id) ?? unknownEntry(id);
-  }
-  return memory.get(id) ?? null;
+  // settled is the last word, whichever copy says it
+  if (mine?.settled) return mine;
+  if (stored?.settled) return stored;
+  // the address names a payment whose last step could not be stored: what storage still holds is older than the truth
+  if (marked() === id) return mine ?? unknownEntry(id);
+  if (raw !== null) return stored ?? mine ?? unknownEntry(id);
+  return mine ?? null;
 }
 
-/** Every payment that has not been settled, newest first. Entries older than 30 days are left out. */
+/** This browser wrote the payment down itself. False when only the address (`?paying=`) names it: anyone can link that. */
+export function inJournal(id: string): boolean {
+  if (memory.has(id)) return true;
+  try {
+    return (store()?.getItem(PREFIX + id) ?? null) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Every payment written down, settled ones included, newest first. Entries older than 30 days are left out. */
 export function listEntries(): PayEntry[] {
   const ids = new Set(memory.keys());
   const s = store();
@@ -176,7 +194,33 @@ export function listEntries(): PayEntry[] {
   return out.sort((a, b) => b.at - a.at);
 }
 
+/**
+ * Forgets old payments after 30 days, so storage does not grow for ever: settled ones, those set aside, those that are
+ * on chain, and those that never got to a payment. Their orders closed long before: a price is locked for minutes, and
+ * the order is read again before the wallet is asked. One that may have been sent, with no known end, is kept.
+ */
+function dropOld(): void {
+  const s = store();
+  const ids = new Set(memory.keys());
+  for (let n = 0; s && n < s.length; n++) {
+    const k = s.key(n);
+    if (k?.startsWith(PREFIX)) ids.add(k.slice(PREFIX.length));
+  }
+  for (const id of ids) {
+    const e = readEntry(id);
+    if (!e || Date.now() - e.at < KEEP_MS) continue;
+    if (!e.settled && !e.aside && !allConfirmed(e) && moneyMayHaveMoved(e)) continue;
+    memory.delete(id);
+    s?.removeItem(PREFIX + id);
+  }
+}
+
 export function writeEntry(e: PayEntry): void {
+  try {
+    dropOld();
+  } catch {
+    // storage cannot be read or written: nothing to clean
+  }
   memory.set(e.id, e);
   let kept = false;
   try {
@@ -187,12 +231,13 @@ export function writeEntry(e: PayEntry): void {
   } catch {
     kept = false;
   }
-  if (!kept) mark(e.id);
+  // an address that only says "a payment was started" is not needed for one that is settled or was set aside
+  if (!kept && !e.settled && !(e.aside && e.mode === "unknown")) mark(e.id);
   else if (marked() === e.id) mark(null);
   changed();
 }
 
-/** The payment is settled, or it is certain that nothing was sent. */
+/** Only when it is certain that nothing was sent: the payment can then be asked for again. Otherwise: settleEntry. */
 export function removeEntry(id: string): void {
   const had = memory.delete(id);
   let stored = false;
@@ -208,11 +253,22 @@ export function removeEntry(id: string): void {
   if (had || stored || inAddress) changed();
 }
 
+/**
+ * Nothing is left to do for this payment: the server has seen it, its order closed, or the buyer put it away. An order
+ * takes one payment ever, so its entry is kept as the reason never to ask any wallet for it again, in any tab. With a
+ * `seed` that also goes for an order this browser never paid itself.
+ */
+export function settleEntry(id: string, seed?: PaySeed): void {
+  const e = readEntry(id) ?? (seed ? { ...seed, steps: [], at: 0 } : null);
+  if (e && !e.settled) writeEntry({ ...e, at: Date.now(), settled: true });
+}
+
 export function subscribe(f: () => void): () => void {
   // another tab settled or changed an entry: its word replaces this tab's copy
   const onStorage = (ev: StorageEvent) => {
     if (!ev.key?.startsWith(PREFIX)) return;
-    if (ev.newValue === null) memory.delete(ev.key.slice(PREFIX.length));
+    const id = ev.key.slice(PREFIX.length);
+    if (ev.newValue === null && !memory.get(id)?.settled) memory.delete(id);
     f();
   };
   listeners.add(f);
@@ -261,11 +317,12 @@ export function nextCall(e: PayEntry): number | null {
 
 /**
  * Records that the wallet is about to be asked for call `i`. False when that call was already asked for (here or in
- * another tab): the caller must not prompt. Synchronous, and called right before the prompt with nothing awaited in
- * between, so two tabs cannot both pass.
+ * another tab), or the payment is settled: the caller must not prompt. Synchronous, and called right before the prompt
+ * with nothing awaited in between.
  */
 export function claimStep(seed: PaySeed, i: number): boolean {
   const e = readEntry(seed.id);
+  if (e?.settled) return false;
   if (e && !sameCalls(e, seed)) {
     // other calls, or another way to send them: fine while no payment has left the wallet
     if (moneyMayHaveMoved(e)) return false;
@@ -277,27 +334,65 @@ export function claimStep(seed: PaySeed, i: number): boolean {
   return true;
 }
 
-/** Writes a step, whatever became of the stored entry meanwhile. */
-export function setStep(seed: PaySeed, step: PayStep): void {
+/** What a step must still hold for a late answer to count: the hash or batch id that was looked up, or an open prompt. */
+export type Held = "prompted" | (string & {});
+const holds = (s: PayStep, was: Held): boolean =>
+  was === "prompted" ? s.state === "prompted" : s.hash === was || s.batchId === was;
+
+/**
+ * Writes a step. Another tab may have changed the entry since this one last looked, and what it wrote of a payment that
+ * may have been sent is never lost:
+ * a looked-up result (`was`: the hash or batch id it is about) only counts for the step that still holds it;
+ * an approval or permit answered late leaves the other tab's payment alone;
+ * a second payment that did leave the wallet is written next to the first, as an entry nothing more is asked for.
+ */
+export function setStep(seed: PaySeed, step: PayStep, was?: Held): void {
   const old = readEntry(seed.id);
-  const e = old && sameCalls(old, seed) ? old : { ...seed, steps: [] as PayStep[], at: Date.now() };
+  const moves = movesMoney(seed.kinds[step.i]);
+  const same = !!old && sameCalls(old, seed);
+  const now = same ? stepOf(old, step.i) : undefined;
+  if (old && !same && (old.settled || moneyMayHaveMoved(old))) {
+    if (moves && was === undefined) writeEntry(both(old, seed, step));
+    return;
+  }
+  if (now && was !== undefined && !holds(now, was)) return;
+  if (now && was === undefined && now.state !== "prompted") {
+    if (moves) return writeEntry(both(old as PayEntry, seed, step));
+    if (now.state === "confirmed") return;
+  }
+  const e: PayEntry = same ? old : { ...seed, steps: [], at: Date.now() };
   writeEntry({ ...e, steps: [...e.steps.filter((s) => s.i !== step.i), step] });
 }
 
-/** The call was certainly not sent (declined, or failed on chain). An entry with no transaction left is removed. */
-export function dropStep(id: string, i: number): void {
-  const e = readEntry(id);
-  if (!e) return;
+/** Two payments of one id: every step and hash of both is kept, and neither is continued or offered again. */
+function both(old: PayEntry, seed: PaySeed, step: PayStep): PayEntry {
+  const { aside: _, ...rest } = old;
+  return {
+    ...rest,
+    at: Date.now(),
+    mode: "unknown",
+    kinds: [...old.kinds, seed.kinds[step.i]],
+    steps: [...old.steps, { ...step, i: old.kinds.length }],
+  };
+}
+
+/**
+ * Call `i` was certainly not sent (declined, or failed on chain). `was` is what failed: a step that holds anything else
+ * by now, or belongs to other calls, is another payment and stays. An entry with no transaction left is removed.
+ */
+export function dropStep(seed: PaySeed, i: number, was: Held): void {
+  const e = readEntry(seed.id);
+  if (!e || e.settled || !sameCalls(e, seed)) return;
+  const now = stepOf(e, i);
+  if (!now || now.state === "confirmed" || !holds(now, was)) return;
   const steps = e.steps.filter((s) => s.i !== i);
   if (steps.some((s) => e.kinds[s.i] !== "permit")) writeEntry({ ...e, steps });
-  else removeEntry(id);
+  else removeEntry(seed.id);
 }
 
 /** The payment no longer blocks a separate one. It is still never offered again itself. */
 export function setAside(id: string): void {
   const e = readEntry(id);
-  if (!e) return;
-  // with only the id in the address there is no account or hash to keep
-  if (e.mode === "unknown") removeEntry(id);
-  else writeEntry({ ...e, aside: true });
+  if (!e || e.settled) return;
+  writeEntry({ ...e, at: e.at || Date.now(), aside: true });
 }

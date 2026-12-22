@@ -8,7 +8,7 @@ import { FeeTable } from "./FeeTable";
 import { useCatalog } from "./ProductList";
 import { TopupPanel } from "./TopupPanel";
 import { ErrorBox, Loading, Notice } from "./ui";
-import { UnfinishedOrder } from "./Unfinished";
+import { takenNotice, UnfinishedOrder } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 import { CHAIN_ID, config } from "../../config";
 import { chosenOrg, orgApi, sessionToken } from "../../lib/account";
@@ -32,6 +32,7 @@ import {
   toCalls,
   walletError,
 } from "../../lib/pay";
+import { atLockEnd } from "../../lib/requote";
 import { blocking, useStartedPayments } from "../../lib/unfinished";
 
 const EMAIL_RE = /^[^\s@,]{1,64}@[^\s@,]+\.[^\s@,]{2,}$/;
@@ -92,14 +93,19 @@ export function Checkout() {
   const [quoteError, setQuoteError] = useState<Error | null>(null);
   const [step, setStep] = useState("");
   const [payError, setPayError] = useState<string | null>(null);
+  // the quote on screen is one this page asked for on its own, not the buyer
   const [requoted, setRequoted] = useState(false);
-  const requoteFor = useRef<string | null>(null);
+  // the order whose price lock ended on screen: it is not put to the wallet any more
+  const [endedId, setEndedId] = useState<string | null>(null);
 
   // A payment this browser started and did not finish comes first: after a refresh, a timeout or a declined later
   // transaction the same order is checked and continued, never offered again as a new payment.
   const started = useStartedPayments("order");
   const thisStarted = started.find((e) => e.id === quote?.orderId);
-  const unfinished = phase === "signing" ? undefined : (thisStarted ?? blocking(started));
+  // the quote on screen was paid in another tab, or its order closed
+  const taken = phase !== "signing" && !!thisStarted?.settled;
+  const unfinished =
+    phase === "signing" ? undefined : ((taken ? undefined : thisStarted) ?? blocking(started));
 
   const products = catalog.state === "ready" ? catalog.data.products : [];
   const payOptions: PayAsset[] =
@@ -196,6 +202,12 @@ export function Checkout() {
     approvalRequestId,
   ]);
 
+  // the buyer asked for this one, so the page may renew it once
+  const askQuote = () => {
+    setRequoted(false);
+    void getQuote();
+  };
+
   // Wallets that batch atomically sign the 3-call batch; others use the KestrelCheckout path when the quote offers it
   // (one permit signature, one transaction). Unknown until the wallet answers: the batch decode is shown meanwhile.
   const [atomic, setAtomic] = useState<boolean | null>(null);
@@ -228,18 +240,18 @@ export function Checkout() {
     });
   }, [quote, address, contractPath]);
 
-  // re-quote once when the 15-minute lock ends while the buyer is still reviewing
+  // when the 15-minute lock ends while the buyer is still reviewing: one new quote, then the buyer has to ask
   useEffect(() => {
     if (!quote || phase !== "review" || thisStarted) return;
     const left = msLeft(quote.lockedUntil, Date.now());
     const t = setTimeout(() => {
-      if (requoteFor.current === quote.orderId) return;
-      requoteFor.current = quote.orderId;
+      setEndedId(quote.orderId);
+      if (atLockEnd(requoted) === "expired") return;
       setRequoted(true);
       void getQuote();
     }, left + 250);
     return () => clearTimeout(t);
-  }, [quote, phase, getQuote, thisStarted]);
+  }, [quote, phase, getQuote, thisStarted, requoted]);
 
   // a quote belongs to one wallet; a different wallet must quote again
   const quotedFor = useRef(address);
@@ -315,6 +327,12 @@ export function Checkout() {
     phase === "form" &&
     !!config.feeSafe &&
     !unfinished;
+  const expired =
+    !!quote &&
+    phase === "review" &&
+    !unfinished &&
+    endedId === quote.orderId &&
+    atLockEnd(requoted) === "expired";
   const show = (k: string) => touched && formErrors[k];
 
   const unfinishedBox = unfinished && (
@@ -390,7 +408,7 @@ export function Checkout() {
           onSubmit={(e) => {
             e.preventDefault();
             setTouched(true);
-            if (canQuote) void getQuote();
+            if (canQuote) askQuote();
           }}
         >
           <fieldset disabled={locked}>
@@ -577,7 +595,7 @@ export function Checkout() {
           {quote && (
             <>
               <h2>Your quote</h2>
-              {requoted && phase === "review" && (
+              {requoted && phase === "review" && !expired && (
                 <Notice>
                   The previous price lock ended, so this is a new quote. Check the figures again.
                 </Notice>
@@ -585,8 +603,27 @@ export function Checkout() {
               <LockCountdown
                 until={quote.lockedUntil}
                 asset={unit}
-                ended={phase === "review" && !unfinished ? "Getting a new quote." : undefined}
+                ended={
+                  phase === "review" && !unfinished && !taken && atLockEnd(requoted) === "requote"
+                    ? "Getting a new quote."
+                    : undefined
+                }
               />
+              {expired && (
+                <>
+                  <Notice tone="warn">
+                    This price has expired and can no longer be paid. Get a fresh price to go on.
+                  </Notice>
+                  <button
+                    type="button"
+                    className="k-button live-block"
+                    disabled={wrongChain}
+                    onClick={askQuote}
+                  >
+                    Get a fresh price
+                  </button>
+                </>
+              )}
               <FeeTable
                 fees={quote.fees}
                 caption="Fees in USD"
@@ -654,14 +691,20 @@ export function Checkout() {
                   (below) or pay with the other asset.
                 </Notice>
               )}
-              {payError && <Notice tone="error">{payError}</Notice>}
+              {payError && !taken && <Notice tone="error">{payError}</Notice>}
               {step && <p className="step">{step}…</p>}
-              {!unfinished && (
+              {taken && takenNotice(quote.orderId)}
+              {!unfinished && !taken && (
                 <button
                   type="button"
                   className="k-button live-block"
                   disabled={
-                    !decode || !("ok" in decode) || phase !== "review" || wrongChain || short
+                    !decode ||
+                    !("ok" in decode) ||
+                    phase !== "review" ||
+                    endedId === quote.orderId ||
+                    wrongChain ||
+                    short
                   }
                   onClick={() => void pay()}
                 >

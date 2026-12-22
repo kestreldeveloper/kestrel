@@ -1,5 +1,6 @@
 import { type Hex, keccak256, toHex } from "viem";
 import {
+  getAccount,
   getCallsStatus,
   getTransactionReceipt,
   sendCalls,
@@ -7,10 +8,13 @@ import {
   waitForCallsStatus,
   waitForTransactionReceipt,
 } from "wagmi/actions";
+import { ApiError, api, type Checkout } from "./api";
 import type { Call } from "./decode";
+import { orderSeen } from "./orderSeen";
 import {
   claimStep,
   dropStep,
+  type Held,
   moneyMayHaveMoved,
   movesMoney,
   type PayEntry,
@@ -19,6 +23,7 @@ import {
   type PaySeed,
   readEntry,
   setStep,
+  settleEntry,
   type StepKind,
   stepOf,
 } from "./payJournal";
@@ -54,6 +59,34 @@ export const STILL_WAITING =
   "Still waiting: this payment was sent from your wallet and is not on chain yet. A wallet with several signers sends it once all of them have signed. Do not pay again; check the status instead.";
 export const UNKNOWN_ANSWER =
   "Your wallet did not say whether the payment was sent. Check your wallet and the order before paying again.";
+
+export const TAKEN =
+  "This order already has a payment or has closed, so your wallet was not asked. Do not pay for it again.";
+
+/** How long the order may take to be read again before the wallet is asked. */
+export const READ_MS = 10_000;
+/** The answer, or the usual error when it does not come in time: a server can take the request and never answer. */
+export async function inTime<T>(answer: Promise<T>): Promise<T> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, no) => {
+    t = setTimeout(
+      () =>
+        no(
+          new ApiError(
+            "The Kestrel API cannot be reached in time, so your wallet was not asked. Try again in a moment.",
+            0,
+            "OFFLINE",
+          ),
+        ),
+      READ_MS,
+    );
+  });
+  try {
+    return await Promise.race([answer, late]);
+  } finally {
+    clearTimeout(t);
+  }
+}
 
 type WalletErr = { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
 
@@ -118,6 +151,7 @@ export function seedFor(
     ...ref,
     chainId: o.chainId,
     account: o.account,
+    connector: getAccount(wagmiConfig).connector?.id,
     mode: o.mode,
     digest: callsDigest(o.chainId, o.account, o.calls),
     kinds: o.kinds,
@@ -149,9 +183,9 @@ const NEXT = {
   nothing: " No payment was sent. You can try again.",
 };
 /** The call certainly did not go through: forget it, and say what that leaves. */
-function notSent(id: string, i: number, why: string): PayStopped {
-  dropStep(id, i);
-  const outcome = left(id);
+function notSent(seed: PaySeed, i: number, was: Held, why: string): PayStopped {
+  dropStep(seed, i, was);
+  const outcome = left(seed.id);
   return new PayStopped(why + NEXT[outcome], outcome);
 }
 
@@ -161,14 +195,62 @@ const messageOf = (e: unknown): string => {
 };
 const sentence = (s: string) => (/[.!?]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
 
-/** Opens one wallet prompt: written down before it opens, and what became of it right after. */
-export async function ask<T>(seed: PaySeed, i: number, prompt: () => Promise<T>): Promise<T> {
+/** Refuses a payment this browser has settled, whichever tab did it. */
+export function refuseSettled(id: string): void {
+  if (readEntry(id)?.settled) throw new PayStopped(TAKEN, "unknown");
+}
+
+/**
+ * Reads the order again: what is on screen can be old, and another tab, browser or person may have paid it since. An
+ * order that cannot be read is not put to the wallet. A batch is read again by its page, which holds the sign-in; a
+ * top-up from another chain is made for the one page that asked for it, so the journal alone speaks for it.
+ */
+async function mustBeOpen(seed: PaySeed): Promise<void> {
+  const { id, kind } = seed;
+  if (kind !== "order" && kind !== "load") return;
+  let o: Checkout | "gone";
+  try {
+    o = await inTime(api.checkout(id));
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 404)) throw e;
+    o = "gone";
+  }
+  const seen = orderSeen(o);
+  if (seen === "open") return;
+  if (seen === null) throw new Error("The order could not be read, so your wallet was not asked.");
+  // written down also when this browser never paid it, so that no page here goes on offering it. An order that closed
+  // on a payment another tab sent meanwhile keeps its box, which says what to do about the money.
+  if (seen === "seen" || (o !== "gone" && !startedPayment(id))) settleEntry(id, seed);
+  throw new PayStopped(TAKEN, "unknown");
+}
+
+/**
+ * Opens one wallet prompt. Every payment of this site goes through here, so this is where a second payment of the same
+ * order is stopped: not when it is settled, not when the server says it is no longer open, not when this call was asked
+ * for before. `check` (the decode and the price lock) runs after the order was read, with nothing awaited between it,
+ * the record in the journal and the prompt. `step` is what the page says while the prompt is open, and only then.
+ */
+export async function ask<T>(
+  seed: PaySeed,
+  i: number,
+  o: { step: string; onStep: (s: string) => void; check: () => void; prompt: () => Promise<T> },
+): Promise<T> {
+  refuseSettled(seed.id);
+  // once a payment has left the wallet only the journal decides: the rest of it (the fee) is still owed
+  if (!startedPayment(seed.id)) {
+    o.onStep("Checking the order");
+    await mustBeOpen(seed);
+  }
+  refuseSettled(seed.id);
+  o.check();
+  o.onStep(o.step);
   if (!claimStep(seed, i)) throw new PayStopped(UNKNOWN_ANSWER, "unknown");
   try {
-    return await prompt();
+    return await o.prompt();
   } catch (e) {
-    if (isDeclined(e)) throw notSent(seed.id, i, "You declined the request in your wallet.");
-    if (wasNotSent(e)) throw notSent(seed.id, i, sentence(messageOf(e)));
+    if (isDeclined(e))
+      throw notSent(seed, i, "prompted", "You declined the request in your wallet.");
+    if (wasNotSent(e)) throw notSent(seed, i, "prompted", sentence(messageOf(e)));
     if (!movesMoney(seed.kinds[i]))
       throw new PayStopped(sentence(messageOf(e)) + NEXT[left(seed.id)], left(seed.id));
     throw new PayStopped(UNKNOWN_ANSWER, "unknown");
@@ -205,21 +287,21 @@ export async function waitForStep(
   }
   const r = replaced as Replaced | undefined;
   if (r?.reason === "cancelled")
-    throw notSent(seed.id, i, "You cancelled the transaction in your wallet.");
+    throw notSent(seed, i, hash, "You cancelled the transaction in your wallet.");
   if (r?.reason === "replaced") {
     // another transaction took its place, and what that one did is not known here
-    setStep(seed, { i, state: "prompted" });
+    setStep(seed, { i, state: "prompted" }, hash);
     throw new PayStopped(UNKNOWN_ANSWER, "unknown");
   }
   const now = r?.transaction.hash ?? hash;
   if (now !== hash) {
-    setStep(seed, { i, state: "sent", hash: now });
+    setStep(seed, { i, state: "sent", hash: now }, hash);
     onSent();
   }
   if (!receipt) throw new PayStopped(STILL_WAITING, "waiting");
   if (receipt.status === "reverted")
-    throw notSent(seed.id, i, "The transaction failed on chain, so it moved no money.");
-  setStep(seed, { i, state: "confirmed", hash: now });
+    throw notSent(seed, i, now, "The transaction failed on chain, so it moved no money.");
+  setStep(seed, { i, state: "confirmed", hash: now }, now);
   return now;
 }
 
@@ -253,17 +335,19 @@ export async function sendOneByOne(o: {
       continue;
     }
     if (!hash) {
-      o.check(i, startedPayment(seed.id) !== null);
-      o.onStep(`Confirm transaction ${i + 1} of ${calls.length} in your wallet`);
-      hash = await ask(seed, i, () =>
-        sendTransaction(wagmiConfig, {
-          account: seed.account as Hex,
-          chainId: seed.chainId as never,
-          to: c.to,
-          data: c.data === "0x" ? undefined : c.data,
-          value: c.value,
-        }),
-      );
+      hash = await ask(seed, i, {
+        step: `Confirm transaction ${i + 1} of ${calls.length} in your wallet`,
+        onStep: o.onStep,
+        check: () => o.check(i, startedPayment(seed.id) !== null),
+        prompt: () =>
+          sendTransaction(wagmiConfig, {
+            account: seed.account as Hex,
+            chainId: seed.chainId as never,
+            to: c.to,
+            data: c.data === "0x" ? undefined : c.data,
+            value: c.value,
+          }),
+      });
       setStep(seed, { i, state: "sent", hash });
       o.onSent();
     }
@@ -280,6 +364,27 @@ type CallsStatus = {
   statusCode?: number;
   receipts?: { status?: string; transactionHash: Hex }[];
 };
+
+/**
+ * The connected wallet, when it is the one that was asked for this payment. Only that wallet knows its batch ids: what
+ * another one says of them ("failed", "never seen") must not erase a payment that was sent.
+ */
+function walletOf(e: PaySeed) {
+  const { address, connector } = getAccount(wagmiConfig);
+  return connector &&
+    connector.id === e.connector &&
+    address?.toLowerCase() === e.account.toLowerCase()
+    ? connector
+    : null;
+}
+
+/** A batch of this payment is still open and the connected wallet is not the one that can be asked about it. */
+export function sentByOther(e: PayEntry): boolean {
+  if (!e.steps.some((s) => s.state === "sent" && s.batchId) || walletOf(e)) return false;
+  // an entry from before the connector was kept: with its account connected there is nothing better to connect
+  const { address } = getAccount(wagmiConfig);
+  return e.connector !== undefined || address?.toLowerCase() !== e.account.toLowerCase();
+}
 
 /** What the wallet says of a batch: on chain, certainly not, or not known (yet). */
 export function batchResult(s: CallsStatus): "confirmed" | "failed" | "waiting" | "unknown" {
@@ -316,24 +421,28 @@ export async function sendBatch(o: {
   if (had?.state === "confirmed") return had.hash ? [had.hash] : [];
   let id = had?.batchId;
   if (!id) {
-    o.check();
-    o.onStep("Confirm the batch in your wallet");
     id = (
-      await ask(seed, 0, () =>
-        sendCalls(wagmiConfig, {
-          account: seed.account as Hex,
-          chainId: seed.chainId as never,
-          calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value })),
-          forceAtomic: true,
-        }),
-      )
+      await ask(seed, 0, {
+        step: "Confirm the batch in your wallet",
+        onStep: o.onStep,
+        check: o.check,
+        prompt: () =>
+          sendCalls(wagmiConfig, {
+            account: seed.account as Hex,
+            chainId: seed.chainId as never,
+            calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value })),
+            forceAtomic: true,
+          }),
+      })
     ).id;
     setStep(seed, { i: 0, state: "sent", batchId: id });
   }
+  const connector = walletOf(startedPayment(seed.id) ?? seed);
+  if (!connector) throw new PayStopped(STILL_WAITING, "waiting");
   o.onStep("Waiting for the chain to include the batch");
   let status: CallsStatus;
   try {
-    status = await waitForCallsStatus(wagmiConfig, { id, timeout: WAIT_MS });
+    status = await waitForCallsStatus(wagmiConfig, { id, connector, timeout: WAIT_MS });
   } catch {
     throw new PayStopped(STILL_WAITING, "waiting");
   }
@@ -343,11 +452,11 @@ export async function sendBatch(o: {
 function settleBatch(seed: PaySeed, batchId: string, s: CallsStatus, onSent: () => void): Hex[] {
   const result = batchResult(s);
   if (result === "failed")
-    throw notSent(seed.id, 0, "The wallet reports that the batch did not go through.");
+    throw notSent(seed, 0, batchId, "The wallet reports that the batch did not go through.");
   if (result === "waiting") throw new PayStopped(STILL_WAITING, "waiting");
   if (result === "unknown") throw new PayStopped(UNKNOWN_ANSWER, "unknown");
   const hashes = batchHashes(s);
-  setStep(seed, { i: 0, state: "confirmed", batchId, hash: hashes.at(-1) });
+  setStep(seed, { i: 0, state: "confirmed", batchId, hash: hashes.at(-1) }, batchId);
   onSent();
   return hashes;
 }
@@ -356,7 +465,8 @@ function settleBatch(seed: PaySeed, batchId: string, s: CallsStatus, onSent: () 
 
 /**
  * Looks up every call that was sent and is not settled yet, once, without waiting and without opening the wallet.
- * Returns the entry as it then stands; null when it turned out that nothing was sent.
+ * A batch is only asked about while the wallet that sent it is connected. Returns the entry as it then stands; null
+ * when it turned out that nothing was sent.
  */
 export async function refreshPayment(id: string): Promise<PayEntry | null> {
   const e = readEntry(id);
@@ -364,11 +474,13 @@ export async function refreshPayment(id: string): Promise<PayEntry | null> {
   for (const s of e.steps) {
     if (s.state !== "sent") continue;
     if (s.batchId) {
+      const connector = walletOf(e);
+      if (!connector) continue;
       try {
         settleBatch(
           e,
           s.batchId,
-          await getCallsStatus(wagmiConfig, { id: s.batchId }),
+          await getCallsStatus(wagmiConfig, { id: s.batchId, connector }),
           () => undefined,
         );
       } catch {
@@ -376,8 +488,8 @@ export async function refreshPayment(id: string): Promise<PayEntry | null> {
       }
     } else if (s.hash) {
       const r = await readReceipt(s.hash, e.chainId);
-      if (r?.status === "reverted") dropStep(id, s.i);
-      else if (r) setStep(e, { i: s.i, state: "confirmed", hash: s.hash });
+      if (r?.status === "reverted") dropStep(e, s.i, s.hash);
+      else if (r) setStep(e, { i: s.i, state: "confirmed", hash: s.hash }, s.hash);
     }
   }
   return readEntry(id);

@@ -15,13 +15,15 @@ import {
   supportsAtomic,
   walletError,
 } from "../../lib/pay";
+import { linkedLoad } from "../../lib/linkedLoad";
+import { inJournal } from "../../lib/payJournal";
 import { blocking, useStartedPayments } from "../../lib/unfinished";
-import { useNow } from "../../lib/useApi";
+import { useApi, useNow } from "../../lib/useApi";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
 import { FeeTable } from "./FeeTable";
-import { ErrorBox, Notice } from "./ui";
-import { UnfinishedOrder } from "./Unfinished";
+import { ErrorBox, Loading, Notice } from "./ui";
+import { takenNotice, UnfinishedOrder } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 
 /**
@@ -59,12 +61,22 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
   const now = useNow(1000);
   const lockEnded = !!leg && msLeft(leg.lockedUntil, now) <= 0;
   // a load of this card that was started and not finished is checked and continued, never offered again as a new one
-  const started = useStartedPayments("load").filter(
-    (e) => e.card === card.orderId || e.mode === "unknown",
+  const loads = useStartedPayments("load");
+  // only the address names this one: it counts once the order is known to be a load of this card from this wallet
+  const linkedId = loads.find((e) => e.mode === "unknown" && !inJournal(e.id))?.id ?? null;
+  const found = useApi(
+    () => (linkedId ? api.checkout(linkedId) : Promise.resolve(null)),
+    [linkedId],
   );
-  const unfinished = busy
-    ? undefined
-    : (started.find((e) => e.id === leg?.orderId) ?? blocking(started));
+  const linked = linkedId ? linkedLoad(linkedId, found, card.orderId, address) : null;
+  const started = loads.filter(
+    (e) =>
+      e.card === card.orderId || (e.mode === "unknown" && (e.id !== linkedId || linked === "ours")),
+  );
+  const thisStarted = started.find((e) => e.id === leg?.orderId);
+  // the load payment on screen was paid in another tab, or it closed
+  const taken = !busy && !!thisStarted?.settled;
+  const unfinished = busy ? undefined : ((taken ? undefined : thisStarted) ?? blocking(started));
 
   useEffect(() => {
     setLeg(null);
@@ -211,6 +223,17 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
         }}
       />
     );
+  if (!busy && (linked === "looking" || linked === "failed"))
+    return (
+      <section className="k-glass live-panel topup-leg" aria-live="polite">
+        <h2>Load the card</h2>
+        {linked === "failed" && found.error ? (
+          <ErrorBox error={found.error} retry={() => void found.reload()} />
+        ) : (
+          <Loading label="Checking a load payment that was started" />
+        )}
+      </section>
+    );
 
   return (
     <section className="k-glass live-panel topup-leg" aria-live="polite">
@@ -269,7 +292,7 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
             asset={leg.pay?.asset ?? "USDG"}
             ended={LOAD_LOCK_ENDED}
           />
-          {lockEnded && !busy && (
+          {(lockEnded || taken) && !busy && (
             <button type="button" className="k-button subtle" onClick={() => setLeg(null)}>
               Start a new load payment
             </button>
@@ -300,18 +323,22 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
               first; this page then lets you pay.
             </Notice>
           )}
-          {payError && <Notice tone="error">{payError}</Notice>}
+          {payError && !taken && <Notice tone="error">{payError}</Notice>}
           {step && <p className="step">{step}…</p>}
-          <button
-            type="button"
-            className="k-button"
-            disabled={
-              busy || !decode || !("ok" in decode) || chainId !== CHAIN_ID || short || lockEnded
-            }
-            onClick={() => void pay()}
-          >
-            {busy ? "Waiting for your wallet…" : "Load the card and sign"}
-          </button>
+          {taken ? (
+            takenNotice(leg.orderId)
+          ) : (
+            <button
+              type="button"
+              className="k-button"
+              disabled={
+                busy || !decode || !("ok" in decode) || chainId !== CHAIN_ID || short || lockEnded
+              }
+              onClick={() => void pay()}
+            >
+              {busy ? "Waiting for your wallet…" : "Load the card and sign"}
+            </button>
+          )}
         </>
       )}
     </section>

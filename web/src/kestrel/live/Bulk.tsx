@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAccount } from "wagmi";
 import { ErrorBox, Notice } from "./ui";
 import { UnfinishedBox } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 import { CHAIN_ID, config } from "../../config";
 import {
+  BATCH_TAKEN,
+  batchSeen,
   type BatchPayment,
   type BatchView,
   bulkApi,
@@ -23,11 +25,13 @@ import {
 import type { DecodedBatch } from "../../lib/decode";
 import { usdg } from "../../lib/money";
 import { NO_FEE_SAFE, walletError } from "../../lib/pay";
-import { allConfirmed, removeEntry } from "../../lib/payJournal";
-import { refreshPayment } from "../../lib/paySend";
+import { allConfirmed, settleEntry } from "../../lib/payJournal";
+import { inTime, refreshPayment } from "../../lib/paySend";
 import { useStartedPayments } from "../../lib/unfinished";
 
 const FINAL = new Set(["completed", "partial", "failed"]);
+const CLOSED_BATCH =
+  "This batch closed and no complete payment was seen for it. If your wallet still holds the payment, reject it there: do not sign it any more. If money left your wallet for it, contact support with this batch id.";
 
 function ReportTable({ report }: { report: RowReport[] }) {
   const bad = report.filter((r) => !r.ok);
@@ -135,7 +139,11 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
   const [report, setReport] = useState<RowReport[] | null>(null);
   const [batch, setBatch] = useState<BatchView | null>(null);
   const [rows, setRows] = useState<RowView[]>([]);
-  const [payment, setPayment] = useState<BatchPayment | null>(null);
+  const [built, setBuilt] = useState<BatchPayment | null>(null);
+  // a payment is only shown and paid on the page of its own batch
+  const payment = built && built.batchId === batch?.batchId ? built : null;
+  // the batch the page is for: an answer about another one that comes in late is dropped
+  const wanted = useRef<string | null>(null);
   const [recent, setRecent] = useState<BatchView[]>([]);
   const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -168,7 +176,10 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
   // again: the journal says so, because the server only knows after it has matched the payment on chain.
   const started = useStartedPayments("bulk");
   const unfinished = busy === "pay" ? undefined : started.find((e) => e.id === batch?.batchId);
-  const elsewhere = started.filter((e) => e.id !== batch?.batchId && !allConfirmed(e));
+  const seen = batch && batchSeen(batch, rows);
+  const elsewhere = started.filter(
+    (e) => e.id !== batch?.batchId && !e.settled && !allConfirmed(e),
+  );
 
   const run = async (label: string, f: () => Promise<void>) => {
     setBusy(label);
@@ -189,13 +200,30 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
     async (id: string) => {
       if (!org) return;
       const r = await bulkApi.get(org, id);
-      setBatch(r.batch);
-      setRows(r.rows);
-      if (r.payment) setPayment(r.payment);
-      if (r.batch.payTxHash) removeEntry(id);
+      const now = batchSeen(r.batch, r.rows);
+      if (now === "seen") settleEntry(id);
+      if (wanted.current === id) {
+        setBatch(r.batch);
+        setRows(r.rows);
+        if (r.payment) setBuilt(r.payment);
+      }
+      return now;
     },
     [org],
   );
+  const open = (id: string) =>
+    run("open", async () => {
+      wanted.current = id;
+      setReport(null);
+      setBuilt(null);
+      try {
+        await refresh(id);
+      } catch (e) {
+        // the page still shows the batch it had
+        if (wanted.current === id) wanted.current = batch?.batchId ?? null;
+        throw e;
+      }
+    });
 
   useEffect(() => {
     if (!org) return;
@@ -207,10 +235,10 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
 
   // live status while the cards are on their way
   useEffect(() => {
-    if (!org || !batch || (!batch.payTxHash && !unfinished) || FINAL.has(batch.status)) return;
+    if (!org || !batch || (seen !== "seen" && !unfinished) || FINAL.has(batch.status)) return;
     const t = setInterval(() => void refresh(batch.batchId).catch(() => undefined), 5000);
     return () => clearInterval(t);
-  }, [org, batch, refresh, unfinished]);
+  }, [org, batch, refresh, unfinished, seen]);
 
   const canPay =
     batch && (batch.status === "awaiting_payment" || batch.status === "awaiting_approval");
@@ -220,6 +248,9 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
     run("pay", async () => {
       if (!allowed) throw new Error(NO_FEE_SAFE);
       const atomic = await supportsAtomic(from, CHAIN_ID);
+      // what is on screen can be old: another tab or another person may have paid this batch since
+      setStep("Checking the batch");
+      if ((await inTime(refresh(batchId))) !== "open") throw new Error(BATCH_TAKEN);
       const sent = await sendBulk({
         account: from,
         chainId: CHAIN_ID,
@@ -263,13 +294,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
             type="button"
             className="link"
             disabled={busy !== null}
-            onClick={() =>
-              void run("open", async () => {
-                setReport(null);
-                setPayment(null);
-                await refresh(e.id);
-              })
-            }
+            onClick={() => void open(e.id)}
           >
             Open it
           </button>
@@ -283,9 +308,11 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
             e.preventDefault();
             void run("upload", async () => {
               const r = await bulkApi.upload(org, csv);
+              wanted.current = r.batch.batchId;
               setReport(r.report);
               setBatch(r.batch);
-              setPayment(null);
+              setRows([]);
+              setBuilt(null);
               await refresh(r.batch.batchId);
               setRecent((await bulkApi.list(org)).batches);
             });
@@ -361,7 +388,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                   onClick={() =>
                     void run("approval", async () => {
                       const a = await bulkApi.approval(org, batch.batchId);
-                      setBatch(a.batch);
+                      if (wanted.current === batch.batchId) setBatch(a.batch);
                       setRecent((await bulkApi.list(org)).batches);
                       setNote(
                         a.decision === "allow"
@@ -390,7 +417,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                     void run("build", async () => {
                       if (!address) return;
                       const atomic = await supportsAtomic(address, CHAIN_ID);
-                      setPayment(await bulkApi.pay(org, batch.batchId, address, atomic));
+                      setBuilt(await bulkApi.pay(org, batch.batchId, address, atomic));
                     })
                   }
                 >
@@ -406,7 +433,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
               {payment && decoded && !(decoded instanceof Error) && (
                 <>
                   <PaymentLines decoded={decoded} payment={payment} />
-                  {canPay && !batch.payTxHash && !unfinished && address && (
+                  {canPay && seen === "open" && !unfinished && address && (
                     <button
                       type="button"
                       className="k-button live-block"
@@ -418,12 +445,23 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                   )}
                 </>
               )}
-              {unfinished && !batch.payTxHash && (
+              {unfinished && seen !== "seen" && !(seen === "closed" && unfinished.settled) && (
                 <UnfinishedBox
                   entry={unfinished}
+                  seen={seen}
+                  text={seen === "closed" ? CLOSED_BATCH : undefined}
                   title="The payment of this batch"
                   busy={busy ? "Working" : ""}
                   onCheck={() => void check(batch.batchId)}
+                  aside={
+                    seen === "closed"
+                      ? {
+                          label: "Hide this",
+                          warning: "This batch can no longer be paid.",
+                          onClick: () => settleEntry(unfinished.id),
+                        }
+                      : undefined
+                  }
                   onContinue={() => {
                     if (payment && address) void pay(batch.batchId, payment, address);
                   }}
@@ -494,13 +532,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                       <button
                         type="button"
                         className="k-button subtle"
-                        onClick={() =>
-                          void run("open", async () => {
-                            setReport(null);
-                            setPayment(null);
-                            await refresh(b.batchId);
-                          })
-                        }
+                        onClick={() => void open(b.batchId)}
                       >
                         Open
                       </button>

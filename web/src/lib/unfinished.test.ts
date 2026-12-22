@@ -4,7 +4,8 @@ import { describe, expect, test, vi } from "vitest";
 import type { Checkout } from "./api";
 import type { PayEntry, PayStep } from "./payJournal";
 
-vi.mock("wagmi/actions", () => ({}));
+const wallet = vi.hoisted(() => ({ address: "", connector: { id: "" } }));
+vi.mock("wagmi/actions", () => ({ getAccount: () => wallet }));
 vi.mock("./wagmi", () => ({ wagmiConfig: {}, explorerFor: () => "https://explorer.test" }));
 
 const { blocking, describeUnfinished, orderSeen } = await import("./unfinished");
@@ -43,6 +44,22 @@ describe("what is offered for a payment that was started", () => {
     const asked = describeUnfinished(entry([done(0), { i: 1, state: "prompted" }]), "open");
     expect(asked.canContinue).toBe(false);
     expect(asked.text).toContain("Check your wallet and the order before paying again");
+  });
+  test("a batch only its own wallet can be asked about: says to connect that wallet", () => {
+    const steps: PayStep[] = [{ i: 0, state: "sent", batchId: "b" }];
+    const e = entry(steps, { mode: "batch", kinds: ["batch"], connector: "one" });
+    const { connector: _, ...old } = e;
+    const says = (x: PayEntry, address: string, id: string) => {
+      Object.assign(wallet, { address, connector: { id } });
+      return describeUnfinished(x, "open").text.includes("Connect the wallet that sent");
+    };
+    const other = "0x2222222222222222222222222222222222222222";
+    expect(says(e, e.account, "one")).toBe(false);
+    expect(says(e, e.account, "two")).toBe(true);
+    expect(says(e, other, "one")).toBe(true);
+    expect(says(old, other, "one")).toBe(true);
+    expect(says(old, old.account, "one")).toBe(false);
+    expect(says(entry([{ i: 1, state: "sent", hash: h }]), other, "one")).toBe(false);
   });
   test("an order that closed or was already seen is never continued", () => {
     const e = entry([done(0), done(1)]);

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { Checkout } from "./api";
+import { orderSeen, type OrderSeen } from "./orderSeen";
 import {
   allConfirmed,
   listEntries,
@@ -9,25 +9,16 @@ import {
   type PayKind,
   subscribe,
 } from "./payJournal";
-import { STILL_WAITING } from "./paySend";
+import { sentByOther, STILL_WAITING } from "./paySend";
 
-/** open: no payment seen yet. seen: the server has it. closed: it ended with no payment seen, or is no longer kept. */
-export type OrderSeen = "open" | "seen" | "closed";
-
-export function orderSeen(o: Checkout | "gone" | null): OrderSeen | null {
-  if (o === null) return null;
-  if (o === "gone") return "closed";
-  const status = o.progress?.status ?? o.status;
-  if (status === "quoted" || status === "built") return "open";
-  return status === "expired" ? "closed" : "seen";
-}
+export { orderSeen, type OrderSeen };
 
 /** What is known of a payment that was started and not finished, and what may be done about it. */
 export function describeUnfinished(
   e: PayEntry,
   seen: OrderSeen | null,
 ): { text: string; canContinue: boolean } {
-  if (seen === "seen")
+  if (seen === "seen" || e.settled)
     return { text: "The payment was seen on chain. Do not pay again.", canContinue: false };
   if (seen === "closed")
     return {
@@ -44,16 +35,26 @@ export function describeUnfinished(
       text: "Part of this payment was sent and the rest was not. Continue it to send only what is left. Do not start over.",
       canContinue: true,
     };
-  if (e.steps.some((s) => s.state === "sent")) return { text: STILL_WAITING, canContinue: false };
+  if (e.steps.some((s) => s.state === "sent"))
+    return {
+      text: sentByOther(e)
+        ? `${STILL_WAITING} Connect the wallet that sent this payment to check it.`
+        : STILL_WAITING,
+      canContinue: false,
+    };
   return {
     text: "Your wallet was asked for this payment and did not say whether it was sent. Check your wallet and the order before paying again.",
     canContinue: false,
   };
 }
 
-/** The payments of this browser that may have been sent, newest first; follows the journal, other tabs included. */
+/**
+ * The payments of this browser that may have been sent, newest first; follows the journal, other tabs included. Settled
+ * ones are in it: they block nothing and show no box, and a page that still holds one must not offer it.
+ */
 export function useStartedPayments(kind: PayKind): PayEntry[] {
-  const read = () => listEntries().filter((e) => e.kind === kind && moneyMayHaveMoved(e));
+  const read = () =>
+    listEntries().filter((e) => e.kind === kind && (e.settled || moneyMayHaveMoved(e)));
   const [entries, setEntries] = useState(read);
   useEffect(() => {
     const update = () => setEntries(read());
@@ -66,4 +67,4 @@ export function useStartedPayments(kind: PayKind): PayEntry[] {
 
 /** A started payment that must be dealt with before another one of its kind is offered. */
 export const blocking = (entries: PayEntry[]): PayEntry | undefined =>
-  entries.find((e) => !e.aside && !allConfirmed(e));
+  entries.find((e) => !e.aside && !e.settled && !allConfirmed(e));
