@@ -136,9 +136,9 @@ export default function KestrelApp() {
                               : route === "case-study"
                               ? "Agency payout case study"
                               : route === "privacy"
-                                ? "Privacy preview"
+                                ? "Privacy Policy"
                                 : route === "terms"
-                                  ? "Service preview"
+                                  ? "Terms of Service"
                                   : "Page";
     document.title = `Kestrel | ${title}`;
   }, [route]);

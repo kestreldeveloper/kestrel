@@ -23,6 +23,7 @@ import {
   download,
 } from "./components.jsx";
 import { money, toCSV } from "./workspace.js";
+import { LEGAL_CONTACT, LEGAL_UPDATED, privacy as privacyPolicy, terms } from "./legal";
 import { Docs } from "./Docs.jsx";
 import { Developers } from "./Developers.jsx";
 const guides = {
@@ -333,110 +334,42 @@ function CaseDetail() {
   );
 }
 function Policy({ privacy }) {
+  const doc = privacy ? privacyPolicy : terms;
   return (
     <>
-      <ContentHero
-        label="Preview notice"
-        title={privacy ? "Your data in this preview." : "A clear boundary for this preview."}
-      >
-        {privacy
-          ? "Understand what the local workspace stores and where it stays."
-          : "Explore the product before a live service and its final terms are available."}
+      <ContentHero label={LEGAL_UPDATED} title={doc.title}>
+        {doc.intro}
       </ContentHero>
       <article className="editorial">
-        {privacy ? (
-          <>
-            <section>
-              <h2>Browser-local sample records</h2>
-              <p>
-                Use sample names and emails only. This browser stores the workspace’s sample orders,
-                team, policies, inventory pools, integration settings and activity. The early-access
-                form saves the email and timestamp locally. Neither the form nor the support lookup
-                sends a message.
-              </p>
-            </section>
-            <section>
-              <h2>What is not collected here</h2>
-              <p>
-                This preview has no production authentication, payment processing, connected issuer,
-                analytics tracking, or external email submission. Demo API tokens grant no access,
-                and only their prefixes are saved. Full card numbers, CVV, and expiry are never
-                requested.
-              </p>
-            </section>
-            <section>
-              <h2>Managing local data</h2>
-              <p>
-                Use Settings → Reset sample data to restore the workspace. Clearing this site’s
-                browser storage removes all local preview records, including any saved interest.
-                Exported files remain wherever you downloaded them.
-              </p>
-            </section>
-            <section>
-              <h2>Before production launch</h2>
-              <p>
-                The production plan calls for encrypting recipient emails and names at rest and
-                removing emails after the retention period unless the organization keeps a roster.
-                Kestrel receives only the card ID, last four digits and status as card data. A final
-                notice must identify the responsible entity, processors, purposes, retention
-                periods, rights and contact channel.
-              </p>
-            </section>
-          </>
-        ) : (
-          <>
-            <section>
-              <h2>Interactive demonstration</h2>
-              <p>
-                This website and workspace demonstrate Kestrel’s proposed product using sample data.
-                There are no real payments, card issuance, delivered emails, account invitations, or
-                active API credentials.
-              </p>
-            </section>
-            <section>
-              <h2>Product-specific availability</h2>
-              <p>
-                The provider’s sponsoring bank issues the cards under Visa or Mastercard rules. The
-                program sets regions, limits, expiry, permitted uses, fees, identity requirements
-                and wallet support. Virtual cards are planned for launch. Card pools, agent
-                checkout, white-label emails and executive metal are excluded from the launch
-                profile.
-              </p>
-            </section>
-            <section>
-              <h2>Commercial terms</h2>
-              <p>
-                Sample quotes are illustrative. Live quotes would separate the card value, provider
-                fee, applicable Relay fees and Kestrel fee in USDG. Final commercial terms are
-                pending.
-              </p>
-            </section>
-            <section>
-              <h2>Payments and refunds</h2>
-              <p>
-                In the planned checkout, the buyer’s wallet pays the provider invoice directly
-                through Relay. Kestrel holds no balances. Payments settle on Robinhood Chain and are
-                final. Refunds for paid orders apply only to unfulfilled orders and return to the
-                paying wallet in USDG on Robinhood Chain. Relay returns funds to the payer if a
-                bridge fails.
-              </p>
-            </section>
-            <section>
-              <h2>Current purpose</h2>
-              <p>
-                This notice covers the preview only. The sandbox creates no account or purchase
-                agreement.
-              </p>
-            </section>
-          </>
-        )}
-        <Button href="/docs" subtle>
-          Read the product documentation <ArrowUpRight size={15} />
+        {doc.sections.map((s) => (
+          <section key={s.heading}>
+            <h2>{s.heading}</h2>
+            {s.body.map((p) => (
+              <p key={p}>{withContact(p)}</p>
+            ))}
+          </section>
+        ))}
+        <Button href={privacy ? "/terms" : "/privacy"} subtle>
+          {privacy ? "Read the Terms of Service" : "Read the Privacy Policy"}{" "}
+          <ArrowUpRight size={15} />
         </Button>
       </article>
     </>
   );
 }
+/** The contact address as a mail link. */
+function withContact(text) {
+  const [before, after] = text.split(LEGAL_CONTACT);
+  if (after === undefined) return text;
+  return (
+    <>
+      {before}
+      <a href={`mailto:${LEGAL_CONTACT}`}>{LEGAL_CONTACT}</a>
+      {after}
+    </>
+  );
+}
+
 function NotFound() {
   return (
     <>
