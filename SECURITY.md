@@ -333,8 +333,16 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   reads the refund transaction on chain before recording it: a successful transaction whose logs hold exactly one USDG
   Transfer from the fee Safe (`FEE_SAFE_ADDRESS`) to the order's payer for exactly the recorded amount, mined after the
   order's claimed deposit, and not a transaction any order claimed as a payment; a hash cannot be recorded twice
-  (unique index). Refunds are USDG only, so an ETH transfer is not accepted as a refund. Marking a late delivery or a
-  Relay refund also needs a claimed deposit.
+  (unique index). An owner refund is USDG only, so an ETH transfer is not accepted as one. Marking a late delivery or a
+  Relay refund also needs a claimed deposit. A top-up in review leaves it only when izipay shows it credited (by the
+  owner, or by the worker for `topup_not_credited`), and a two-step card shown delivered goes to `issued`, never
+  straight to `fulfilled`: its face value is still unpaid.
+- **Relay's own ETH refund** is closed by the owner with
+  `bun scripts/refund-review.ts --match-relay <id> --reason "<text>" [--amount <wei>]`. Relay's status must be `refund`
+  and name the order's claimed deposit, and exactly one transaction it names must be a successful plain ETH transfer
+  from a Relay address to the payer, mined after the deposit and not a payment on record. The amount is the whole
+  deposit; when Relay kept its gas (at most 1%) the owner names the exact wei. A refund paid inside a contract call
+  shows no such transfer and stays in review.
 - **Owner attach.** A payment the worker could not tie to an order (an ETH fee nobody reported: the order goes to
   review as `deposit_without_fee`) is attached with
   `bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <hash>] --reason "<text>"`, which runs the same
@@ -436,6 +444,16 @@ How the API caps what one client, wallet, recipient or organization can order (`
   (20%), so orgs with a paid history always have the other 80%. A client past its share gets 429; a full cap gets
   503 `NO_CAPACITY`; a request larger than a share gets 400 saying how many cards fit. `Retry-After` on every refusal
   is the time the counted entries really leave (a quote hold at its invoice expiry, a paid card after 24 h).
+- **The Provider's cards per day are rationed** (`app/src/modules/provider/izipay-daily.ts`). izipay caps the cards an
+  account issues per UTC day (`IZIPAY_DAILY_CARD_LIMIT`, 50) and every quote opens one; whether unpaid ones count is
+  not documented, so a slot comes back only when the request never left this server. One Redis script counts the day
+  and each share, all or none: one network (IPv4 address or IPv6 /64) at most `IZIPAY_DAILY_SHARE_NET_PCT` (10%), one
+  IPv6 /48 at most `IZIPAY_DAILY_SHARE_NET48_PCT` (10%), an org with a landed payment at most
+  `IZIPAY_DAILY_SHARE_PAID_ORG_PCT` (50%) instead of its network's share, and `IZIPAY_DAILY_PAID_RESERVE_PCT` (20%) is
+  kept for wallets and orgs that have paid before. A batch takes all its cards or none. Past the day: 503 "sold out for
+  today"; past a share: 429. Alerts once a day at 70%, when only the kept part is left, and when full. Known limits:
+  about eight networks can still use up the open part with unpaid quotes, and a public quote can name a wallet that has
+  paid before, so the kept part is bounded for the public by the network shares, not by proof of the wallet.
 - **Quote holds on a wallet are bounded** (review r3-money-04). A wallet counts as held while any unpaid quote holds
   it. Quotes from anyone, together, hold one wallet at most `VELOCITY_WALLET_HOLD_BUDGET_MIN` (60) minutes in any
   24 h; after that, new quotes for it are still limited by every other window but hold the wallet no longer.
@@ -615,7 +633,8 @@ r3-auth-01, -04, -08, -09).
 
 - **In memory only.** A card's number, expiry and CVV (`izipayCardDetails`, izipay `GET /cards/{id}?live=1`) and
   card codes (izipay `card.otp`) are never stored, cached or logged: no row, Redis key, event payload or log line holds
-  them, and nothing in Kestrel routes them yet. Provider events are reduced to ids before they are stored; the logger
+  them. The details pass through memory to one place, the recipient's private link, after a code sent to their address
+  (`app/src/modules/delivery`). Provider events are reduced to ids before they are stored; the logger
   redacts `number`, `cvv`, `expMonth`, `expYear`, `codes` and `otp` at the first three depths. A test issues a card on
   the izipay mock, reads its details, sends a webhook that carries a number and a code, logs the details on purpose,
   then scans every Redis key, the `provider_events` table and the captured log for a card-number shape and the code.

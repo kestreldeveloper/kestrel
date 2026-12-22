@@ -106,7 +106,8 @@ card order plus one top-up order per payment onto it, all on the normal order ma
 6. Expiry and refunds follow the first payment: an unpaid top-up expires with its price lock or invoice; a top-up whose
    Relay order fails or refunds is refunded in USDG on Robinhood Chain to the paying wallet, and its Kestrel fee stays
    as credit on the card for the next top-up; a top-up izipay has been paid for but has not credited 30 minutes after
-   bridging goes to review (`topup_not_credited`) with a critical alert for the team. The card order waits in `issued`
+   bridging goes to review (`topup_not_credited`) with a critical alert for the team; the worker looks again every
+   5 minutes and closes it once izipay shows it credited. The card order waits in `issued`
    while its first top-up is open.
 
 The site's order page offers the second signature when the order is `issued`, decodes the top-up before the wallet
@@ -132,8 +133,13 @@ writes are off.
   invoice izipay opens only after the card is issued (`409 CARD_NOT_READY` before). So a card order is paid in two
   signatures, both from the same wallet; Kestrel never holds the money between them (D4). See Order flow below.
 - **Cardholder email.** izipay requires one and sends its payment verification codes there, so it gets the recipient's
-  own address. New cards stop at izipay's account limit `IZIPAY_DAILY_CARD_LIMIT` (50 a day on the live plan, shared
-  with any other user of the same izipay account).
+  own address.
+- **Cards per day.** New cards stop at izipay's account limit `IZIPAY_DAILY_CARD_LIMIT` (50 a day on the live plan,
+  shared with any other user of the same izipay account), per UTC day, with "sold out for today" (503). A quote counts
+  when it is made, paid or not: izipay does not document whether unpaid issue requests count. One network takes at most
+  10% of the day, an organization that has paid before 50%, and 20% is kept for buyers who have paid before
+  (`IZIPAY_DAILY_SHARE_*_PCT`, `IZIPAY_DAILY_PAID_RESERVE_PCT`). The team is alerted once at 70% and once when it is
+  full.
 - **Card delivery.** izipay never emails the card number. Once a card is loaded, Kestrel emails the recipient a private
   link; they confirm a code sent to the same address and see the card (`app/src/modules/delivery`). Live mode needs
   `BATCH_EMAIL_KEY`, `MAIL_API_KEY` and `MAIL_FROM`.
