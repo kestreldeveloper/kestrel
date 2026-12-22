@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
+import { RPC_HOSTS } from "../../site-headers";
 import { LEGAL_CONTACT, privacy, terms } from "../kestrel/legal";
+import { wagmiConfig } from "./wagmi";
 
 const text = (d: typeof terms) => [d.intro, ...d.sections.flatMap((s) => s.body)].join("\n");
 const app = (p: string) => readFileSync(new URL(`../../../app/src/${p}`, import.meta.url), "utf8");
@@ -28,6 +30,20 @@ describe("terms and privacy", () => {
   test("the policy and the server agree on when the emails of an unpaid bulk order are deleted", () => {
     const days = /UNPAID_EMAIL_DAYS = (\d+)/.exec(app("modules/batches/service.ts"))?.[1];
     expect(text(privacy)).toContain(`within ${days} days of its upload, its emails are deleted`);
+  });
+  test("the policy names every blockchain server the browser contacts, and what it can see", () => {
+    const urls = wagmiConfig.chains.map((c) => c.rpcUrls.default.http[0]);
+    expect(urls.map((u) => new URL(u).origin).sort()).toEqual([...RPC_HOSTS].sort());
+    for (const u of urls) expect(text(privacy)).toContain(new URL(u).host);
+    expect(text(privacy)).toContain("can see your IP address and the wallet address");
+  });
+  test("the policy covers the cardholder name, which checkout asks for and nothing stores or forwards", () => {
+    const checkout = readFileSync(new URL("../kestrel/live/Checkout.tsx", import.meta.url), "utf8");
+    expect(checkout).toContain("cardholderName: name.trim()");
+    expect(text(privacy)).toContain("At checkout we also ask for the cardholder’s name");
+    expect(text(privacy)).toContain("We do not save it with the order");
+    expect(app("db/schema.ts")).not.toMatch(/cardholder/i);
+    expect(app("modules/provider/izipay.ts")).not.toMatch(/cardholderName|cardholder_name/);
   });
   test("the database has no column for a full card number, security code or expiry", () => {
     expect(app("db/schema.ts")).not.toMatch(/text\('(pan|cvv|cvc|card_number|expiry)/);

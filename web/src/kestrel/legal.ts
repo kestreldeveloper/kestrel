@@ -95,6 +95,7 @@ export const privacy = {
       heading: "What we collect when you order",
       body: [
         "The recipient’s email address, the paying wallet address, the card product and amount, the transaction hashes and the order’s status.",
+        "At checkout we also ask for the cardholder’s name, because the card network requires one. Our server receives it with the order request. We do not save it with the order, and we do not send it to the card Provider.",
         "From the card Provider we store the card’s id, last four digits when available, and status. We do not store full card numbers, security codes or expiry dates. When a recipient opens a card, its details pass through our server to that person’s browser and are not saved.",
       ],
     },
@@ -123,6 +124,7 @@ export const privacy = {
       body: [
         "The card Provider receives the recipient’s email address and the order details, because it issues the card. It handles them under its own privacy policy.",
         "Relay receives the payment details and wallet address. Our email service receives the recipient’s address to deliver the card link and codes. Our hosting companies run the website and servers. Your wallet app follows its own policy.",
+        "Your browser also contacts public blockchain servers directly, to read balances and follow payments: rpc.mainnet.chain.robinhood.com for Robinhood Chain and, when you bring funds from another chain, that chain’s server: mainnet.base.org (Base), arb1.arbitrum.io (Arbitrum), ethereum.reth.rs (Ethereum) or 56.rpc.thirdweb.com (BNB Chain). Whoever runs a server can see your IP address and the wallet address or transaction your browser asks about. They follow their own policies.",
         "We may also share data when the law requires it. These companies may be in other countries.",
       ],
     },
