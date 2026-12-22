@@ -107,6 +107,15 @@ class Verify(unittest.TestCase):
         self.assertEqual([c[1][1] for c in calls], ["safe", "safe"])
         self.assertEqual(calls[0][1][0]["to"], ANCHOR)
 
+    def test_on_chain_check_of_a_named_order(self):
+        p = proof_of(3)
+        calls: list = []
+        rpc = stand_in(p["root"], calls)
+        with self.assertRaises(ReceiptInvalid):
+            verify_receipt_on_chain(p, "x", ANCHOR, rpc=rpc, order_id=V["leaves"][2]["fields"]["orderId"])
+        self.assertEqual(calls, [])
+        self.assertTrue(verify_receipt_on_chain(p, "x", ANCHOR, rpc=rpc, order_id=p["orderId"]))
+
     def test_chain_without_the_root(self):
         p = proof_of(2)
         self.assertFalse(verify_receipt_on_chain(p, "x", ANCHOR, rpc=stand_in(V["trees"][3]["root"], [])))

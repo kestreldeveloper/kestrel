@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - A payment that was sent, or may have been, is never offered again as a new one. The site writes every wallet prompt, batch id and transaction hash to the browser's storage as it happens (ids, addresses and hashes only), so a slow wallet, a wallet with several signers, a declined later transaction, a failed read or a refresh leads to "check status" or to continuing with the first call that was not sent. A confirmed failure or a clean rejection can be tried again, and the text says which it was. Covers checkout, card loads, bulk payments and top-ups from another chain.
 - The site, the TypeScript SDK and the Python SDK count the fee paid with a card toward its first load only, as the API does, so later loads of cards bought in bulk are no longer refused. `verifyCardTopup` takes `creditedTopups` and `verify_card_topup` takes `credited_topups`; left out, the stricter rule of a first load applies.
+- `verifyReceiptOnChain` takes `orderId` and `verify_receipt_on_chain` takes `order_id`, as the proof checks do: a valid receipt of another order is refused.
 - A page that refreshes on its own keeps the last good data when one refresh fails, and says so.
 
 ### Added

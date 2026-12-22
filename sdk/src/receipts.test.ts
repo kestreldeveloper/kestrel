@@ -89,6 +89,15 @@ describe('verify', () => {
     expect(c.tags).toEqual(['safe', 'safe']);
   });
 
+  test('on chain check of a named order: a valid receipt of another order throws before the chain is asked', async () => {
+    const p = proofOf(3);
+    const c = chain(p.hour === null ? null : p.root);
+    const other = V.leaves[2]?.fields.orderId as string;
+    await expect(verifyReceiptOnChain(p, c, ANCHOR, { orderId: other })).rejects.toThrow('another order');
+    expect(c.tags).toEqual([]);
+    expect(await verifyReceiptOnChain(p, c, ANCHOR, { orderId: p.orderId })).toBe(true);
+  });
+
   test('false when the chain does not hold the root, or the hour is not anchored', async () => {
     const p = proofOf(2);
     expect(await verifyReceiptOnChain(p, chain(V.trees[3]?.root as Hex), ANCHOR)).toBe(false);

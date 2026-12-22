@@ -215,11 +215,13 @@ def verify_receipt_on_chain(
     chain_id: int | None = None,
     block_tag: str = "safe",
     rpc: RpcCall | None = None,
+    order_id: str | None = None,
 ) -> bool:
     """True when the receipt is in the root ReceiptAnchor (at `anchor`, the address you hold) has for its hour,
     read at `block_tag` (default "safe": the server counts an hour anchored only once the safe block holds it).
-    Raises ReceiptInvalid on a malformed response; False when the chain does not (yet) hold this root."""
-    verify_receipt_proof(p, chain_id=chain_id)
+    Pass `order_id`, the order you asked about: without it a valid receipt of another order also passes.
+    Raises ReceiptInvalid on a malformed response or a receipt of another order; False when the chain does not (yet) hold this root."""
+    verify_receipt_proof(p, order_id=order_id, chain_id=chain_id)
     if not _ADDRESS.match(anchor.lower()):
         raise ReceiptInvalid("bad ReceiptAnchor address")
     call = rpc or _urllib_rpc

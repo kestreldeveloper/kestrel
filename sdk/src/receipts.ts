@@ -166,15 +166,16 @@ export type ReceiptChainReader = {
 /**
  * True when the receipt is in the root ReceiptAnchor holds for its hour, read at `blockTag` (default 'safe': the
  * server also counts an hour anchored only once the safe block holds it). `anchor` is the ReceiptAnchor address you
- * hold. Throws when the response is malformed; false when the chain does not (yet) hold this root.
+ * hold. Pass `orderId`, the order you asked about: without it a valid receipt of another order also passes. Throws when
+ * the response is malformed or for another order; false when the chain does not (yet) hold this root.
  */
 export async function verifyReceiptOnChain(
   p: ReceiptProof,
   client: ReceiptChainReader,
   anchor: Address,
-  opts: { chainId?: number; blockTag?: 'latest' | 'safe' | 'finalized' } = {},
+  opts: { orderId?: string; chainId?: number; blockTag?: 'latest' | 'safe' | 'finalized' } = {},
 ): Promise<boolean> {
-  verifyReceiptProof(p, { chainId: opts.chainId });
+  verifyReceiptProof(p, { orderId: opts.orderId, chainId: opts.chainId });
   if (p.hour === null) return false;
   const blockTag = opts.blockTag ?? 'safe';
   const hour = BigInt(p.hour);
