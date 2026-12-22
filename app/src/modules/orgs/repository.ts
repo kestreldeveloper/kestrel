@@ -327,12 +327,43 @@ export async function getPolicy(orgId: string, db: DbOrTx = getDb()): Promise<Po
   return row ?? null;
 }
 
+/**
+ * Replaces the policy. `expectedVersion` is the version the caller edited (null: it saw no policy): the write happens
+ * only while that is still the stored one, checked by the database in the same statement, so of two saves made from
+ * the same version one wins and the other is refused. Left out, the policy is replaced whatever its version.
+ */
 export async function setPolicy(
   orgId: string,
   policy: Policy,
   by: string,
   db: DbOrTx = getDb(),
+  expectedVersion?: number | null,
 ): Promise<PolicyRow> {
+  if (expectedVersion !== undefined) {
+    const written =
+      expectedVersion === null
+        ? await db
+            .insert(orgPolicies)
+            .values({ orgId, ...policy, updatedBy: by })
+            .onConflictDoNothing({ target: orgPolicies.orgId })
+            .returning()
+        : await db
+            .update(orgPolicies)
+            .set({
+              ...policy,
+              updatedBy: by,
+              updatedAt: new Date(),
+              version: sql`${orgPolicies.version} + 1`,
+            })
+            .where(and(eq(orgPolicies.orgId, orgId), eq(orgPolicies.version, expectedVersion)))
+            .returning();
+    if (!written[0])
+      throw new AppError(
+        'CONFLICT',
+        'The policy was changed since you opened it. Nothing was saved. Load the current policy and make your change again.',
+      );
+    return written[0];
+  }
   const [row] = await db
     .insert(orgPolicies)
     .values({ orgId, ...policy, updatedBy: by })

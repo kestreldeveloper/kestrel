@@ -8,7 +8,7 @@ import { createApp } from '../../app';
 import { config } from '../../config';
 import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
-import { apiKeys, orders } from '../../db/schema';
+import { apiKeys, orders, orgPolicies } from '../../db/schema';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { softAuthenticator } from '../accounts/testkit';
 import { authSettings, SIWE_STATEMENT, SIWE_STATEMENTS, type SiwePurpose } from '../auth/service';
@@ -17,6 +17,8 @@ import { depositoryAbi } from '../checkout/guard';
 import { checkoutSettings } from '../checkout/service';
 import { type RelayQuote, RelayQuoteResponse, relayDeps } from '../relay/client';
 import { orderSubjectHash } from './approvals';
+import { DEFAULT_POLICY } from './policy';
+import { getPolicy, setPolicy } from './repository';
 
 const ORIGIN = 'http://localhost:3000';
 const USDG = config.USDG_ADDRESS.toLowerCase();
@@ -412,6 +414,69 @@ describe('policy, approvals and the org checkout path', () => {
       memoRequired: true,
       version: 1,
     });
+  });
+
+  test('a save made from an older version is refused with 409 and changes nothing', async () => {
+    const o = await newOrg();
+    const path = `/v1/orgs/${o.orgId}/policy`;
+    const seen = (await get(path, o.token)).body.version;
+    const first = await post(
+      path,
+      { maxPerCardUsd: '100', allowedRegions: ['US'], expectedVersion: seen },
+      o.token,
+    );
+    expect(first.status).toBe(200);
+    expect(first.body.version).toBe(seen + 1);
+    for (const expectedVersion of [seen, seen + 7, null]) {
+      const stale = await post(path, { maxPerCardUsd: '900', expectedVersion }, o.token);
+      expect(stale.status).toBe(409);
+      expect(stale.body.error.code).toBe('CONFLICT');
+    }
+    expect((await get(path, o.token)).body).toEqual(first.body);
+    const audit = (await get(`/v1/orgs/${o.orgId}/audit`, o.token)).body.events as Body[];
+    expect(audit.filter((e) => e.action === 'policy.set')).toHaveLength(1);
+    // callers that send no version keep working
+    const old = await post(path, { maxPerCardUsd: '200' }, o.token);
+    expect(old.body).toMatchObject({ maxPerCardUsd: '200.00', version: seen + 2 });
+  });
+
+  test('of two owners saving from one version at once exactly one wins', async () => {
+    const o = await newOrg();
+    const second = await passkeyMember(o.orgId, o.token, 'owner');
+    const path = `/v1/orgs/${o.orgId}/policy`;
+    const race = async (expectedVersion: number | null) => {
+      const saves = await Promise.all([
+        post(path, { maxPerCardUsd: '100', expectedVersion }, o.token),
+        post(path, { maxPerCardUsd: '200', expectedVersion }, second.token),
+      ]);
+      expect(saves.map((s) => s.status).sort()).toEqual([200, 409]);
+      const won = saves.find((s) => s.status === 200)?.body as Body;
+      expect((await get(path, o.token)).body).toEqual(won);
+      return won.version as number;
+    };
+    expect(await race(0)).toBe(1);
+    expect(await race(1)).toBe(2);
+    // the same from an organization with no policy (null), and a version is refused when there is none
+    await getDb().delete(orgPolicies).where(eq(orgPolicies.orgId, o.orgId));
+    expect((await get(path, o.token)).status).toBe(404);
+    expect((await post(path, { maxPerCardUsd: '1', expectedVersion: 2 }, o.token)).status).toBe(409);
+    expect(await race(null)).toBe(0);
+  });
+
+  test('a save that waits on another open save of the same version is refused once that one commits', async () => {
+    const o = await newOrg();
+    const cap = (usd: bigint) => ({ ...DEFAULT_POLICY, maxPerCardMicros: usd * 1_000_000n });
+    let late: Promise<unknown> = Promise.resolve();
+    await getDb().transaction(async (tx) => {
+      await setPolicy(o.orgId, cap(100n), o.ownerId, tx, 0);
+      late = setPolicy(o.orgId, cap(900n), o.ownerId, getDb(), 0).then(
+        () => 'saved',
+        (e) => e.code,
+      );
+      await Bun.sleep(100); // the second statement now holds on the first one's row lock
+    });
+    expect(await late).toBe('CONFLICT');
+    expect((await getPolicy(o.orgId))?.maxPerCardMicros).toBe(100_000_000n);
   });
 
   test('allowed order is built and listed; over the per-card max or without a memo it is refused', async () => {

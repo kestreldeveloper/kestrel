@@ -262,12 +262,13 @@ function orgPaths() {
     },
     '/v1/orgs/{id}/policy': {
       get: {
-        summary: 'The spending policy',
+        summary: 'The spending policy and its version; 404 when the organization has none',
         parameters: [orgId],
-        responses: { '200': ok('Policy'), ...orgAuth },
+        responses: { '200': ok('Policy'), '404': error, ...orgAuth },
       },
       post: {
-        summary: 'Replace the spending policy (owners). Amounts are USD strings; null means no limit',
+        summary:
+          'Replace the whole spending policy (owners). Amounts are USD strings; null means no limit, and a field left out is reset. Send expectedVersion (the version you read, null for none) to get 409 instead of overwriting a newer policy',
         parameters: [orgId],
         requestBody: body([], {
           maxPerCardUsd: str,
@@ -279,8 +280,9 @@ function orgPaths() {
           allowedRegions: { type: ['array', 'null'], items: str },
           memoRequired: { type: 'boolean' },
           costCenterRequired: { type: 'boolean' },
+          expectedVersion: { type: ['integer', 'null'], minimum: 0 },
         }),
-        responses: { '200': ok('Policy'), '400': error, ...orgAuth },
+        responses: { '200': ok('Policy'), '400': error, '409': error, ...orgAuth },
       },
     },
     '/v1/orgs/{id}/orders': {

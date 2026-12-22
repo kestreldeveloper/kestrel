@@ -106,6 +106,8 @@ const PolicyBody = z
       .default(null),
     memoRequired: z.boolean().default(false),
     costCenterRequired: z.boolean().default(false),
+    /** The version this change was made from (null: there was no policy). Another stored version answers 409. */
+    expectedVersion: z.number().int().min(0).nullable().optional(),
   })
   .strict()
   .refine(
@@ -544,7 +546,7 @@ export function orgRoutes(app: Hono<Env>): void {
 
   r.post('/v1/orgs/:id/policy', async (c) => {
     const a = allow(c, ['owner']);
-    const b = await jsonBody(
+    const { expectedVersion, ...b } = await jsonBody(
       c,
       PolicyBody,
       'The policy is not valid. Check the amounts, the budget period and the lists.',
@@ -567,6 +569,7 @@ export function orgRoutes(app: Hono<Env>): void {
         },
         a.memberId,
         tx,
+        expectedVersion,
       );
       await writeAudit(
         [
