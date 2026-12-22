@@ -24,8 +24,10 @@ export function shownTotal(o: Checkout): { unit: 'USDG' | 'ETH'; total: bigint }
 
 /**
  * Decode-before-sign for the second payment of a two-step card: it must be a top-up of exactly this card order, for the
- * card amount the card order shows, paying the Relay order it names, with a Kestrel fee (plus the fee the card payment
- * already carried) no higher than 1.5% of the card. Throws DecodeRefused otherwise; returns the lines to show.
+ * card amount the card order shows, paying the Relay order it names, with a Kestrel fee no higher than 1.5% of that
+ * amount. The fee the card payment already carried counts toward the first load only; the API says how many loads the
+ * card was credited with, and without that number this one is held to the stricter rule of a first load. Throws
+ * DecodeRefused otherwise; returns the lines to show.
  */
 export function decodeCardTopup(
   leg: Checkout,
@@ -45,8 +47,10 @@ export function decodeCardTopup(
   const d = decodeCheckoutBatch(toCalls(leg.calls), { ...allowed, depositId: leg.depositId }, total, unit);
   if (unit === 'USDG') {
     const fee = d.lines.filter((l) => l.kind === 'fee').reduce((a, l) => a + l.amount, 0n);
-    const paid = amountFromWire(card.fees.kestrelFeeMicros, 'the fee already paid');
-    if (fee + paid > (cardMicros * CARD_TOPUP_MAX_FEE_BPS + 9_999n) / 10_000n)
+    const cardFee = amountFromWire(card.fees.kestrelFeeMicros, 'the fee already paid');
+    const first = !((card.progress?.topup?.credited ?? 0) > 0);
+    const paid = first ? cardFee : 0n;
+    if (fee > 0n && fee + paid > (cardMicros * CARD_TOPUP_MAX_FEE_BPS + 9_999n) / 10_000n)
       throw new DecodeRefused('fee above the Kestrel fee rate');
   }
   return d;

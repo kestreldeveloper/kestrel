@@ -34,6 +34,7 @@ def _run(v):
             parent_order_id=c["parentOrderId"],
             card_micros=c["cardMicros"],
             card_payment_fee_micros=c.get("cardPaymentFeeMicros", 0),
+            credited_topups=c.get("creditedTopups", 0),
             expect_deposit_id=c.get("depositId"),
             max_fee_bps=c.get("maxFeeBps"),
             asset=c.get("asset"),

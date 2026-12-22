@@ -410,15 +410,23 @@ export type CardTopupExpect = VerifyExpect & {
   cardMicros: bigint | string;
   /**
    * The Kestrel fee the card's first payment already charged (USD micros; 0 for a two-step card payment, which
-   * carries none). The two payments together must stay within maxFeeBps of the card. Default 0.
+   * carries none). It counts toward the first top-up only: the two together must stay within maxFeeBps of the card.
+   * Default 0.
    */
   cardPaymentFeeMicros?: bigint | string;
+  /**
+   * How many top-ups the card was credited with before this one (`progress.topup.credited` of the card order). From
+   * the second top-up on, the fee paid with the card is used up and the top-up may carry maxFeeBps of its own amount.
+   * Default 0, the stricter reading: a first top-up.
+   */
+  creditedTopups?: number;
 };
 
 /**
  * The check for a two-step card's second payment (from Kestrel.cardTopup): everything verifyOrder checks, plus that it
- * is a top-up of `parentOrderId` for the card amount you asked for, and that its fee and the first payment's fee
- * together are at most maxFeeBps (default KESTREL_FEE_BPS) of the card (USDG; an ETH fee is bounded by its deposit).
+ * is a top-up of `parentOrderId` for the card amount you asked for, and that its fee, on the first top-up together with
+ * the first payment's fee, is at most maxFeeBps (default KESTREL_FEE_BPS) of that amount (USDG; an ETH fee is bounded by
+ * its deposit). A top-up with no fee line passes whatever was paid before.
  * Throws DecodeRefused otherwise. Returns the lines to show.
  */
 export function verifyCardTopup(order: Order, buyer: string, feeSafe: string, expect: CardTopupExpect) {
@@ -427,11 +435,14 @@ export function verifyCardTopup(order: Order, buyer: string, feeSafe: string, ex
     throw new DecodeRefused('top-up of another card');
   if (expect.cardMicros === undefined) throw new DecodeRefused('the card amount to check against is missing');
   const d = verifyOrder(order, buyer, feeSafe, expect);
-  const paid = pinnedAmount(expect.cardPaymentFeeMicros ?? 0n, 'the fee already paid');
+  const before = expect.creditedTopups ?? 0;
+  if (!Number.isSafeInteger(before) || before < 0) throw new DecodeRefused('bad number of earlier top-ups');
+  const cardFee = pinnedAmount(expect.cardPaymentFeeMicros ?? 0n, 'the fee already paid');
+  const paid = before === 0 ? cardFee : 0n;
   const card = pinnedAmount(expect.cardMicros, 'the card amount');
   const fee = d.lines.filter((l) => l.kind === 'fee').reduce((a, l) => a + l.amount, 0n);
   const b = BigInt(expect.maxFeeBps ?? KESTREL_FEE_BPS);
-  if (order.pay.asset === 'USDG' && fee + paid > (card * b + 9_999n) / 10_000n)
+  if (order.pay.asset === 'USDG' && fee > 0n && fee + paid > (card * b + 9_999n) / 10_000n)
     throw new DecodeRefused('fee above the Kestrel fee rate');
   return d;
 }

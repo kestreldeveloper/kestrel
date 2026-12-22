@@ -28,7 +28,8 @@ const leg = await k.cardTopup(order.orderId, { buyer });
 verifyCardTopup(leg, buyer, feeSafe, { parentOrderId: order.orderId, cardMicros: 50_000_000n, asset: 'USDG' });
 // the same card can be topped up again later (progress.topup.available), any number of times within the daily caps
 const more = await k.cardTopup(order.orderId, { buyer, amountUsd: '25' });
-verifyCardTopup(more, buyer, feeSafe, { parentOrderId: order.orderId, cardMicros: 25_000_000n, asset: 'USDG' });
+// creditedTopups: how many it already had (progress.topup.credited). A fee paid with the card counts toward the first only
+verifyCardTopup(more, buyer, feeSafe, { parentOrderId: order.orderId, cardMicros: 25_000_000n, asset: 'USDG', creditedTopups: 1 });
 ```
 
 What the check refuses:

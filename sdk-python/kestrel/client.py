@@ -382,14 +382,18 @@ def verify_card_topup(
     parent_order_id: str,
     card_micros: int | str,
     card_payment_fee_micros: int | str = 0,
+    credited_topups: int = 0,
     expect_deposit_id: str | None = None,
     max_fee_bps: int | None = None,
     asset: Literal["USDG", "ETH"] | None = None,
 ) -> DecodedBatch:
     """The check for a two-step card's second payment (from ``card_topup``), as the TS verifyCardTopup: everything
     verify_order checks, plus that it is a top-up of ``parent_order_id`` for the card amount you asked for, and that its
-    fee and the first payment's fee (``card_payment_fee_micros``) together are at most ``max_fee_bps`` (default
-    KESTREL_FEE_BPS) of the card (USDG; an ETH fee is bounded by its deposit). Raises DecodeRefused otherwise."""
+    fee is at most ``max_fee_bps`` (default KESTREL_FEE_BPS) of that amount (USDG; an ETH fee is bounded by its
+    deposit). On the first top-up the first payment's fee (``card_payment_fee_micros``) counts toward the same limit;
+    ``credited_topups`` is how many top-ups the card was credited with before this one
+    (``progress["topup"]["credited"]`` of the card order), 0 (the stricter reading) when left out. A top-up with no
+    fee line passes whatever was paid before. Raises DecodeRefused otherwise."""
     if not isinstance(order, dict) or order.get("leg") != "topup":
         raise DecodeRefused("not a top-up payment")
     parent = order.get("parentOrderId")
@@ -404,11 +408,14 @@ def verify_card_topup(
         card_micros=card_micros,
         asset=asset,
     )
-    paid = _pinned(card_payment_fee_micros, "the fee already paid")
+    if type(credited_topups) is not int or credited_topups < 0:
+        raise DecodeRefused("bad number of earlier top-ups")
+    card_fee = _pinned(card_payment_fee_micros, "the fee already paid")
+    paid = card_fee if credited_topups == 0 else 0
     card = _pinned(card_micros, "the card amount")
     fee = sum(l.amount for l in d.lines if l.kind == "fee")
     bps = KESTREL_FEE_BPS if max_fee_bps is None else max_fee_bps
-    if order["pay"]["asset"] == "USDG" and fee + paid > (card * bps + 9_999) // 10_000:
+    if order["pay"]["asset"] == "USDG" and fee > 0 and fee + paid > (card * bps + 9_999) // 10_000:
         raise DecodeRefused("fee above the Kestrel fee rate")
     return d
 

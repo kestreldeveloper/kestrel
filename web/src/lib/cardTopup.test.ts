@@ -111,6 +111,29 @@ describe('decodeCardTopup (the second signature)', () => {
       decodeCardTopup(leg({ cardMicros: 20_000_000n, fee: 300_001n }), card, allowed, 20_000_000n),
     ).toThrow('fee above the Kestrel fee rate');
   });
+  test('the fee a bulk card paid up front counts toward its first load only', () => {
+    const bulk = (credited?: number): Checkout => ({
+      ...card,
+      fees: { ...card.fees, kestrelFeeMicros: '750000' },
+      progress: {
+        status: 'fulfilled',
+        leg: 'card',
+        supportId: null,
+        topup: { due: false, available: true, latest: null, ...(credited === undefined ? {} : { credited }) },
+      },
+    });
+    const again = leg({ cardMicros: 20_000_000n, fee: 300_000n });
+    expect(decodeCardTopup(again, bulk(1), allowed, 20_000_000n).lines).toHaveLength(3);
+    // still 1.5% of the amount of this load, no more
+    const over = leg({ cardMicros: 20_000_000n, fee: 300_001n });
+    expect(() => decodeCardTopup(over, bulk(1), allowed, 20_000_000n)).toThrow('fee above');
+    // the first load, or one the API does not count: the fee was already paid with the card
+    expect(() => decodeCardTopup(again, bulk(0), allowed, 20_000_000n)).toThrow('fee above');
+    expect(() => decodeCardTopup(again, bulk(), allowed, 20_000_000n)).toThrow('fee above');
+    // a first load of less than the face value carries no fee at all
+    const free = leg({ cardMicros: 20_000_000n, fee: 0n });
+    expect(decodeCardTopup(free, bulk(0), allowed, 20_000_000n).lines).toHaveLength(2);
+  });
   test('a load for another amount than the one asked is refused', () => {
     expect(() => decodeCardTopup(leg({ cardMicros: 50_000_000n }), card, allowed, 20_000_000n)).toThrow(
       'load amount differs from the amount asked',

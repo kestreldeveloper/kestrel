@@ -213,8 +213,9 @@ and the app tests replay it through both ports).
 - **A card's top-up payments** (two-step Provider). `verifyCardTopup` / `verify_card_topup` and the site's
   `decodeCardTopup` refuse a top-up that is not marked as one, names another card order, or shows another amount than
   the one pinned (`cardMicros`: the face value for the first top-up, the amount asked for on a later one), and hold
-  the top-up's fee plus the fee the card payment already carried to 1.5% of that amount. The card payment itself
-  carries no fee and passes the normal check (`sdk-python/tests/vectors.json` has the fee-less cases).
+  the top-up's fee to 1.5% of that amount, on the first top-up together with the fee the card payment already carried
+  (a later one is told apart by `creditedTopups` / `credited_topups`; without it the check assumes a first top-up). How
+  many top-ups a card had is the API's word on the site. The card payment of a two-step card itself carries no fee and passes the normal check (`sdk-python/tests/vectors.json` has the fee-less cases).
 
 ### What the check still takes on the API's word
 

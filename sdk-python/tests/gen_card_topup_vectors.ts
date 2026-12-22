@@ -85,6 +85,11 @@ const cases: Case[] = [
   { name: 'eth top-up with a fee', order: order({ asset: 'ETH' }), buyer: BUYER, expect: base },
   { name: 'top-up deposit id is another order', order: order(), buyer: BUYER, expect: { ...base, depositId: `0x${'cd'.repeat(32)}` } },
   { name: 'top-up with a negative fee already paid', order: order(), buyer: BUYER, expect: { ...base, cardPaymentFeeMicros: '-1' } },
+  { name: 'repeat top-up with the whole fee, the card fee used up by the first', order: order(), buyer: BUYER, expect: { ...base, cardPaymentFeeMicros: FEE.toString(), creditedTopups: 1 } },
+  { name: 'repeat top-up fee one above the rate', order: order({ fee: FEE + 1n }), buyer: BUYER, expect: { ...base, cardPaymentFeeMicros: FEE.toString(), creditedTopups: 1 } },
+  { name: 'first top-up with the whole fee, though the card payment carried it', order: order(), buyer: BUYER, expect: { ...base, cardPaymentFeeMicros: FEE.toString(), creditedTopups: 0 } },
+  { name: 'first top-up of less than the face value, with no fee', order: order({ fee: 0n, card: 25_000_000n }), buyer: BUYER, expect: { ...base, cardMicros: '25000000', cardPaymentFeeMicros: FEE.toString() } },
+  { name: 'top-up with a negative number of earlier top-ups', order: order(), buyer: BUYER, expect: { ...base, creditedTopups: -1 } },
 ];
 
 const splitData = (data: string): string[] => {
