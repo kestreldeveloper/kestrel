@@ -290,7 +290,7 @@ describe('r3-money-02: every global unpaid-order cap is rationed per client', ()
     expect(built).toBeLessThanOrEqual(pool); // 5f6b967: the whole org cap
     expect(q.status).toBe(201); // 5f6b967: 503
     expect(pay.status).toBe(200); // 5f6b967: 503
-  });
+  }, 30_000); // hundreds of real quotes: close to the default 5 s on a busy server
 
   test('PoC: an unpaid order leaves the cap when its invoice expires, not one hour after it was built', async () => {
     const cap = 3;
