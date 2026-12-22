@@ -174,7 +174,7 @@ export function Footer() {
             <br />
             Built for businesses that pay people.
           </p>
-          <LocalInterest />
+          <BuyCard />
         </div>
         <div>
           <p className="footer-column-title">Pages</p>
@@ -202,42 +202,12 @@ export function Footer() {
 export function Credit() {
   return <p className="k-credit">Kestrel · Built for businesses that pay people.</p>;
 }
-export function LocalInterest({ sourceProps, children }) {
-  const [status, setStatus] = useState("");
-  function submit(e) {
-    e.preventDefault();
-    const email = new FormData(e.currentTarget).get("Email");
-    if (!email || !/^\S+@\S+\.\S+$/.test(email)) {
-      setStatus("Enter a valid company email.");
-      return;
-    }
-    try {
-      localStorage.setItem(
-        "kestrel-interest",
-        JSON.stringify({ email, at: new Date().toISOString() }),
-      );
-      setStatus("Interest saved on this device. No email was sent.");
-    } catch {
-      setStatus("This browser cannot save your interest. Try allowing local storage.");
-    }
-  }
+/** Stands where the design has an email form: the site keeps no mailing list, so it leads to the checkout. */
+export function BuyCard({ sourceProps }) {
   return (
-    <>
-      <form {...sourceProps} onSubmit={submit}>
-        {children || (
-          <>
-            <label>
-              Email
-              <input name="Email" type="email" required placeholder="you@company.com" />
-            </label>
-            <Button type="submit">Save interest</Button>
-          </>
-        )}
-      </form>
-      <p className="interest-note" role="status">
-        {status || "Preview form · saved only on this device"}
-      </p>
-    </>
+    <div {...sourceProps}>
+      <Button href="/checkout">Buy a card</Button>
+    </div>
   );
 }
 export const cardTextures = [

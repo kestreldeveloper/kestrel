@@ -5,7 +5,7 @@ copy and animations are the design team's; the pages that move money run on the 
 
 | Route | Uses |
 | --- | --- |
-| `/`, `/pricing`, `/blog`, `/blog/<guide>`, `/waitlist`, `/docs`, `/case-study`, `/privacy`, `/terms` | static content; the interest form stores only in the visitor's browser |
+| `/`, `/pricing`, `/blog`, `/blog/<guide>`, `/waitlist`, `/docs`, `/case-study`, `/privacy`, `/terms` | static content |
 | `/checkout` | `GET /v1/catalog`, `POST /v1/checkout/quote` (or `POST /v1/orgs/:id/checkout/quote` and `POST /v1/orgs/:id/approvals` from the workspace), decode-before-sign, `POST /v1/checkout/:id/submitted`, cross-chain top-up via `POST /v1/topup/quote` |
 | `/order`, `/order/:id` | `GET /v1/checkout/:id`; loading the card: `POST /v1/checkout/:id/topup`, decoded before signing |
 | `/status` | `GET /health`, `GET /v1/catalog`, the chain's RPC |

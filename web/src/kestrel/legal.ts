@@ -145,7 +145,7 @@ export const privacy = {
     {
       heading: "What stays in your browser",
       body: [
-        "We use browser storage for things the site needs, such as your workspace sign-in for the current tab, your menu setting and any interest form you save on your device. Clearing this site’s data in your browser removes them.",
+        "We use browser storage for things the site needs, such as your workspace sign-in for the current tab and your menu setting. Clearing this site’s data in your browser removes them.",
       ],
     },
     {

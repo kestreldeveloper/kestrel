@@ -1,7 +1,8 @@
 import { KestrelLoading } from "../components/KestrelLoading";
 import React, { Suspense, lazy, useLayoutEffect, useState, useEffect } from "react";
-import parse, { attributesToProps, domToReact } from "html-react-parser";
+import parse, { attributesToProps } from "html-react-parser";
 import {
+  BuyCard,
   Mark,
   PhoneArt,
   UseCaseIcon,
@@ -9,7 +10,6 @@ import {
   About,
   Resources,
   Credit,
-  LocalInterest,
 } from "./components.jsx";
 import { Roadmap } from "./Roadmap.jsx";
 import { Features } from "./Features.jsx";
@@ -91,10 +91,7 @@ function Marketing({ route }) {
           ) : null;
         return <div {...props}>{child}</div>;
       }
-      if (node.name === "form")
-        return (
-          <LocalInterest sourceProps={props}>{domToReact(node.children, options)}</LocalInterest>
-        );
+      if (node.name === "form") return <BuyCard sourceProps={props} />;
     },
   };
 
@@ -134,12 +131,12 @@ export default function KestrelApp() {
                             : route === "developers"
                               ? "Developers"
                               : route === "case-study"
-                              ? "Agency payout case study"
-                              : route === "privacy"
-                                ? "Privacy Policy"
-                                : route === "terms"
-                                  ? "Terms of Service"
-                                  : "Page";
+                                ? "Agency payout case study"
+                                : route === "privacy"
+                                  ? "Privacy Policy"
+                                  : route === "terms"
+                                    ? "Terms of Service"
+                                    : "Page";
     document.title = `Kestrel | ${title}`;
   }, [route]);
 
