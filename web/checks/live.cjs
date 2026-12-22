@@ -56,6 +56,7 @@ const FALSE = [
   /unfunded/i,
   /provider emails (?:the )?(?:card|recipient)/i,
   /must never pass through Kestrel/,
+  /do not add up/i,
 ];
 
 const order = (status, extra = {}) => ({
@@ -65,9 +66,9 @@ const order = (status, extra = {}) => ({
   fees: {
     cardMicros: "50000000",
     providerFeeMicros: "10000000",
-    relayFeeMicros: "200000",
+    relayFeeMicros: "40000",
     kestrelFeeMicros: "0",
-    totalMicros: "60200000",
+    totalMicros: "10040000",
   },
   buyer: "0x" + "1".repeat(40),
   relayRequestId: "0x" + "2".repeat(64),

@@ -156,7 +156,11 @@ export function Order() {
                 asset={order.data.pay?.asset ?? "USDG"}
               />
             )}
-          <FeeTable fees={order.data.fees} caption="Fees in USD" />
+          <FeeTable
+            fees={order.data.fees}
+            caption="Fees in USD"
+            cardLater={order.data.topupRequired === true && order.data.leg !== "topup"}
+          />
           {order.data.topupRequired && order.data.leg !== "topup" && (
             <CardTopupPanel card={order.data} />
           )}

@@ -46,23 +46,45 @@ export type Fees = {
   totalMicros: string;
 };
 
-export type FeeRow = { key: keyof Fees; label: string; micros: bigint; total?: boolean };
+export type FeeRow = {
+  key: keyof Fees;
+  label: string;
+  micros: bigint;
+  total?: boolean;
+  /** Shown for information: paid by another payment, so not part of this total. */
+  later?: boolean;
+};
 
-/** The lines shown before signing, in order, with the total last. */
-export function feeRows(f: Fees): FeeRow[] {
-  return [
-    { key: 'cardMicros', label: 'Card amount', micros: toMicros(f.cardMicros) },
+/**
+ * The lines shown before signing, in order. With `cardLater` (the first payment of a two-step card, `topupRequired`)
+ * this payment only issues the card: its amount is paid by the second payment, so it follows the total, outside the sum.
+ */
+export function feeRows(f: Fees, cardLater = false): FeeRow[] {
+  const fees: FeeRow[] = [
     { key: 'providerFeeMicros', label: 'Provider fee', micros: toMicros(f.providerFeeMicros) },
     { key: 'relayFeeMicros', label: 'Bridge fee (Relay)', micros: toMicros(f.relayFeeMicros) },
     { key: 'kestrelFeeMicros', label: 'Kestrel fee', micros: toMicros(f.kestrelFeeMicros) },
-    { key: 'totalMicros', label: 'Total', micros: toMicros(f.totalMicros), total: true },
+  ];
+  const card = toMicros(f.cardMicros);
+  const total = toMicros(f.totalMicros);
+  if (cardLater)
+    return [
+      ...fees,
+      { key: 'totalMicros', label: 'Total of this payment', micros: total, total: true },
+      { key: 'cardMicros', label: 'Card amount, paid in the second payment', micros: card, later: true },
+    ];
+  return [
+    { key: 'cardMicros', label: 'Card amount', micros: card },
+    ...fees,
+    { key: 'totalMicros', label: 'Total', micros: total, total: true },
   ];
 }
 
-/** True when card + Provider fee + bridge fee + Kestrel fee add up to the total the API sent. */
-export function feesAddUp(f: Fees): boolean {
-  const rows = feeRows(f);
-  const sum = rows.filter((r) => !r.total).reduce((a, r) => a + r.micros, 0n);
+/** True when the lines this payment covers add up to the total the API sent. */
+export function feesAddUp(f: Fees, cardLater = false): boolean {
+  const sum = feeRows(f, cardLater)
+    .filter((r) => !r.total && !r.later)
+    .reduce((a, r) => a + r.micros, 0n);
   return sum === toMicros(f.totalMicros);
 }
 

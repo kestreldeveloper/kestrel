@@ -554,7 +554,11 @@ export function Checkout() {
                 </Notice>
               )}
               <LockCountdown until={quote.lockedUntil} asset={unit} />
-              <FeeTable fees={quote.fees} caption="Fees in USD" />
+              <FeeTable
+                fees={quote.fees}
+                caption="Fees in USD"
+                cardLater={quote.topupRequired === true}
+              />
               {quote.pay && (
                 <p className="pay-line">
                   You pay{" "}

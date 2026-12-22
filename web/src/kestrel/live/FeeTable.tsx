@@ -1,15 +1,22 @@
 import { type Fees, feeRows, feesAddUp, usd } from "../../lib/money";
 
-export function FeeTable({ fees, caption }: { fees: Fees; caption?: string }) {
-  const rows = feeRows(fees);
-  const adds = feesAddUp(fees);
+type Props = {
+  fees: Fees;
+  caption?: string;
+  /** First payment of a two-step card: the card amount is paid by the second payment. */
+  cardLater?: boolean;
+};
+
+export function FeeTable({ fees, caption, cardLater = false }: Props) {
+  const rows = feeRows(fees, cardLater);
+  const adds = feesAddUp(fees, cardLater);
   return (
     <div>
       <table className="fees">
         {caption && <caption>{caption}</caption>}
         <tbody>
           {rows.map((r) => (
-            <tr key={r.key} className={r.total ? "total" : undefined}>
+            <tr key={r.key} className={r.total ? "total" : r.later ? "muted" : undefined}>
               <th scope="row">{r.label}</th>
               <td className="num">{usd(r.micros)}</td>
             </tr>

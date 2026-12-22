@@ -54,6 +54,32 @@ describe('fee display', () => {
     expect(feesAddUp({ ...fees, totalMicros: '52820001' })).toBe(false);
   });
 
+  // what the API sends for the first payment of a two-step card (app card-topup.test.ts): 10 to issue, 0.04 bridge fee
+  const issue = {
+    cardMicros: '50000000',
+    providerFeeMicros: '10000000',
+    relayFeeMicros: '40000',
+    kestrelFeeMicros: '0',
+    totalMicros: '10040000',
+  };
+
+  it('leaves the card amount out of the first payment of a two-step card, and still refuses a wrong total', () => {
+    expect(feesAddUp(issue, true)).toBe(true);
+    expect(feesAddUp({ ...issue, totalMicros: '10040001' }, true)).toBe(false);
+    expect(feesAddUp({ ...issue, totalMicros: '60040000' }, true)).toBe(false);
+    expect(feesAddUp(issue)).toBe(false);
+  });
+
+  it('shows the card amount of a two-step card after the total, as part of the second payment', () => {
+    expect(feeRows(issue, true).map((r) => [r.label, r.total === true, r.later === true])).toEqual([
+      ['Provider fee', false, false],
+      ['Bridge fee (Relay)', false, false],
+      ['Kestrel fee', false, false],
+      ['Total of this payment', true, false],
+      ['Card amount, paid in the second payment', false, true],
+    ]);
+  });
+
   it('describes catalogue fees plainly', () => {
     expect(describeFee(250, '0')).toBe('2.5%');
     expect(describeFee(300, '1000000')).toBe('3% + $1.00');
