@@ -27,6 +27,8 @@ const s = vi.hoisted(() => ({
   mined: false,
   /** The wallet takes the question about a batch and never answers. */
   silent: false,
+  /** What the wallet says about a batch, 12 seconds after it was asked. */
+  late: null as object | null,
   /** The server does not keep the orders any more. */
   gone: false,
   /** The query of the page's address. */
@@ -65,11 +67,13 @@ vi.mock("wagmi/actions", () => ({
     return receipt;
   },
   getCallsStatus: async () =>
-    s.silent
-      ? new Promise(() => undefined)
-      : s.mined
-        ? { status: "success", receipts: [receipt] }
-        : { status: "pending" },
+    s.late
+      ? new Promise((r) => setTimeout(r, 12_000, s.late))
+      : s.silent
+        ? new Promise(() => undefined)
+        : s.mined
+          ? { status: "success", receipts: [receipt] }
+          : { status: "pending" },
   getTransactionReceipt: async () => {
     if (!s.mined) throw new Error("not found");
     return receipt;
@@ -164,6 +168,7 @@ beforeEach(() => {
     atomic: true,
     mined: false,
     silent: false,
+    late: null,
     gone: false,
     query: "",
   });
@@ -901,5 +906,59 @@ describe("the wallet never answers after a refresh", () => {
     expect(w.aside()?.label).toBe("Buy another card instead");
     expect(s.prompts).toEqual(["ord_1"]);
     w.close();
+  });
+});
+
+describe("the wallet answers late after a refresh", () => {
+  const paid = { status: "success", receipts: [receipt] };
+  const failed = { status: "failure", statusCode: 400, receipts: [] };
+  const back = async (answer: object) => {
+    s.wait = () => new Promise(() => undefined);
+    const p = await (await tab()).checkout();
+    await p.act(p.button("Pay and sign"), "onClick");
+    s.late = answer;
+    const t = await tab();
+    return { t, w: await t.withBox(await t.checkoutPage()) };
+  };
+
+  test("paid: it is written down, and the box says so before the server does", async () => {
+    const { t, w } = await back(paid);
+    await w.wait(40_001);
+    expect(t.journal.readEntry("ord_1")?.steps).toMatchObject([{ state: "confirmed", hash }]);
+    expect(w.aside()?.label).toBe("Buy another card as well");
+    w.close();
+  });
+
+  test("failed: nothing was paid, and the form is free again", async () => {
+    const { t, w } = await back(failed);
+    await w.wait(40_001);
+    expect(t.journal.readEntry("ord_1")).toBeNull();
+    expect(w.shown()).toBe(false);
+    w.close();
+  });
+
+  test("a payment the server settled first stays settled", async () => {
+    const { t, w } = await back(failed);
+    (s.orders[0] as Order).status = "landed";
+    await w.wait(11_000);
+    expect(t.journal.readEntry("ord_1")?.settled).toBe(true);
+    await w.wait(40_001);
+    expect(t.journal.readEntry("ord_1")?.settled).toBe(true);
+    expect(s.prompts).toEqual(["ord_1"]);
+    w.close();
+  });
+
+  test("a top-up from another chain has no server to ask: the late answer finishes it", async () => {
+    s.wait = () => new Promise(() => undefined);
+    s.orders.push({ id: "top_1", status: "built", lockedUntil: Date.now() + 900_000 });
+    void (await tab()).send("top_1", "topup");
+    await pause();
+    s.late = paid;
+    const t = await tab();
+    const { refreshPayment } = await import("./paySend");
+    void refreshPayment("top_1");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(t.journal.readEntry("top_1")?.steps).toMatchObject([{ state: "confirmed", hash }]);
+    expect(s.prompts).toEqual(["top_1"]);
   });
 });

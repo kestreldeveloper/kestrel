@@ -498,11 +498,12 @@ export async function refreshPayment(id: string): Promise<PayEntry | null> {
       const connector = walletOf(e);
       if (!connector) continue;
       try {
-        settleBatch(
-          e,
-          s.batchId,
-          await inTime(getCallsStatus(wagmiConfig, { id: s.batchId, connector })),
-          () => undefined,
+        const batchId = s.batchId;
+        // an answer that comes later is still written down: for a top-up from another chain there is no other word
+        await inTime(
+          getCallsStatus(wagmiConfig, { id: batchId, connector }).then((r) =>
+            settleBatch(e, batchId, r, () => undefined),
+          ),
         );
       } catch {
         // the journal already says what is known; a wallet that does not answer (in time) changes nothing, and must
