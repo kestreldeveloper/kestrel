@@ -7,6 +7,8 @@ import type { OrderStatus } from '../../db/schema';
 //   landed | bridged | paid -> review    (Relay refund/failure/stuck, Provider failed after payment)
 //   built -> review                      (a payment landed after the invoice expired)
 //   review -> refunded | paid | fulfilled (owner script only: refund recorded, or the Provider delivered late)
+//   review -> issued                     (owner only: a two-step card the Provider shows delivered, nothing loaded yet)
+//   review -> paid                       (also the worker, only for a top-up payment the Provider now shows credited)
 //   review -> landed                     (owner only, with an attached on-chain payment the matcher accepted)
 //   landed | bridged | review -> refunded (also the worker, but only with a matched Relay refund: relay-refund.ts)
 //
@@ -30,7 +32,7 @@ export const TRANSITIONS: Readonly<Record<OrderStatus, readonly OrderStatus[]>> 
   fulfilled: [],
   refunded: [],
   expired: [],
-  review: ['refunded', 'paid', 'fulfilled', 'landed'],
+  review: ['refunded', 'paid', 'fulfilled', 'landed', 'issued'],
   issued: ['fulfilled'],
   // unused (see schema.ts): no move into it and none out of it
   unfunded: [],
@@ -42,6 +44,7 @@ export const OWNER_ONLY: ReadonlySet<string> = new Set([
   'review>paid',
   'review>fulfilled',
   'review>landed',
+  'review>issued',
 ]);
 
 /** Moves that need an attached payment (owner.ts attachPayment, after the matcher accepted the transactions). */
@@ -85,7 +88,10 @@ export function assertTransition(
     throw new IllegalTransition(from, to, 'needs an attached on-chain payment');
   if (TOPUP_CREDITED_ONLY.has(move) && !proof.topupCredited)
     throw new IllegalTransition(from, to, 'needs a credited top-up payment');
-  // The worker may close a review as refunded only with a matched Relay refund; every other review exit is the owner's.
-  if (OWNER_ONLY.has(move) && actor !== 'owner' && !(move === 'review>refunded' && proof.relayRefund))
+  // The worker may close a review as refunded only with a matched Relay refund, and put one back to paid only for a
+  // top-up payment the Provider shows credited (advance.ts stepReview); every other review exit is the owner's.
+  const proven =
+    (move === 'review>refunded' && proof.relayRefund) || (move === 'review>paid' && proof.topupCredited);
+  if (OWNER_ONLY.has(move) && actor !== 'owner' && !proven)
     throw new IllegalTransition(from, to, 'owner only');
 }

@@ -1,6 +1,7 @@
 import type { Job, Queue } from 'bullmq';
 import { logger } from '../../lib/logger';
 import { forgetUnpaidEmails } from '../batches/service';
+import { recheckTopupCredits } from '../orders/advance';
 import { sweepRelayRefunds } from '../orders/relay-refund';
 import { runReconcile } from './reconcile';
 
@@ -36,8 +37,15 @@ export async function runSettlementJob(job: Pick<Job, 'name'>): Promise<unknown>
       // the job result stays small; the full report is in Redis (reconcileSettings.lastReportKey)
       return { ok: r.ok, mismatches: r.mismatches.length, stuck: r.stuck.length, window: r.window };
     }
-    case SETTLEMENT_JOBS.relayRefunds:
+    case SETTLEMENT_JOBS.relayRefunds: {
+      // the other review the worker may close by itself: a top-up credited after the wait
+      try {
+        await recheckTopupCredits();
+      } catch (err) {
+        logger.warn({ err: (err as Error).message }, 'top-up credit recheck deferred to the next run');
+      }
       return sweepRelayRefunds();
+    }
     case SETTLEMENT_JOBS.forgetEmails: {
       const uploads = await forgetUnpaidEmails();
       if (uploads > 0) logger.info({ uploads }, 'emails of unpaid bulk uploads deleted');

@@ -5,7 +5,7 @@ import { builtOps, cards, paymentClaims } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { countPaidCard } from '../fraud/velocity';
-import { ProviderError } from '../provider';
+import { orderInvoiceState, ProviderError } from '../provider';
 import { contractOrderHash, depositIdOf, orderDeps, orderSettings } from './advance';
 import { matchPayment, type PaymentExpect, type Sent } from './attribution';
 import { readLoose } from './landed';
@@ -23,7 +23,9 @@ import {
 // Owner exit "Provider delivered late" (review -> paid | fulfilled). Reads the Provider first and moves the order only
 // on its answers: the invoice must be paid; a card the Provider shows delivered (or activated) closes the order as
 // fulfilled; a pending card, or no card id yet, puts it back to paid with a fresh issue budget, and the worker issues
-// with the same idem key (the order id), which returns the card the Provider already made.
+// with the same idem key (the order id), which returns the card the Provider already made. A two-step card (its face
+// value is a second payment) goes to issued, not fulfilled: nothing is loaded on it yet. A top-up payment has no card of
+// its own: it goes back to paid only when the Provider shows it credited, and the worker closes it and its card order.
 
 export type DeliveredResult = { order: OrderRow; invoiceState: string; cardStatus: string | null };
 
@@ -44,7 +46,22 @@ export async function markDelivered(
       throw new AppError('UPSTREAM_UNAVAILABLE', `Could not read the Provider (${why}). Nothing changed.`);
     }
   };
-  const invoiceState = await read(() => provider.invoiceState(order.providerInvoiceId));
+  let topupState: string | null = null;
+  if (order.leg === 'topup') {
+    if (opts.providerCardId)
+      throw new AppError('VALIDATION', 'A top-up payment has no card of its own: leave the card id out.');
+    topupState = await read(async () => {
+      if (!provider.topupState) throw new ProviderError('not_sent', 'validation', 'NO_TOPUP_SUPPORT');
+      return provider.topupState(order.providerInvoiceId);
+    });
+    if (topupState !== 'credited')
+      throw new AppError(
+        'CONFLICT',
+        `The Provider shows the top-up as ${topupState}, not credited to the card. Nothing changed.`,
+      );
+  }
+  const invoiceState =
+    topupState === 'credited' ? 'paid' : await read(() => orderInvoiceState(provider, order));
   if (invoiceState !== 'paid')
     throw new AppError(
       'CONFLICT',
@@ -63,11 +80,13 @@ export async function markDelivered(
     if (s.status === 'cancelled' || s.status === 'failed')
       throw new AppError('CONFLICT', `The Provider shows the card as ${s.status}. Nothing changed.`);
   }
-  const to = cardStatus === 'delivered' || cardStatus === 'activated' ? 'fulfilled' : 'paid';
+  const delivered = cardStatus === 'delivered' || cardStatus === 'activated';
+  const to = delivered ? (order.topupRequired ? 'issued' : 'fulfilled') : 'paid';
   const row = await recordOwnerDelivered(orderId, {
     to,
     reason: opts.reason,
     invoiceState,
+    topupState,
     providerCardId: cardId,
     cardStatus,
     last4,
@@ -91,7 +110,7 @@ export async function refundEvidence(orderId: string): Promise<RefundEvidence> {
   }
   let invoiceState: string | null = null;
   try {
-    invoiceState = await orderDeps.provider().invoiceState(order.providerInvoiceId);
+    invoiceState = await orderInvoiceState(orderDeps.provider(), order);
   } catch {
     invoiceState = null;
   }

@@ -14,10 +14,15 @@
  * The Provider delivered late (owner only; reads the Provider first, writes an audit row):
  *   bun scripts/refund-review.ts --mark-delivered <id> --reason "<text>" [--card <provider card id>]
  *     invoice paid + card delivered -> fulfilled; invoice paid + card pending or unknown -> paid (issue counter reset,
- *     the worker issues with the same idem key); anything else changes nothing.
+ *     the worker issues with the same idem key); anything else changes nothing. A two-step card goes to issued instead of
+ *     fulfilled (its top-up is still due). A top-up payment (no --card): only when the Provider shows it credited; the
+ *     worker then closes it and its card order.
  *
  * Check whether Relay refunded the deposit (Relay status refund + the exact USDG transfer back from a Relay address):
  *   bun scripts/refund-review.ts --match-relay <id>
+ *   bun scripts/refund-review.ts --match-relay <id> --reason "<text>" [--amount <wei>]
+ *     an ETH order (owner only): Relay's own ETH transfer to the buyer is read on chain. --amount is needed only when
+ *     Relay kept its gas: the exact wei that arrived, at most 1% under the deposit.
  *
  * The buyer really paid but the order never saw it (owner only; the same on-chain matcher the worker runs):
  *   bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <fee hash>] --reason "<text>"
@@ -34,7 +39,7 @@ import { closeRedis } from '../src/lib/redis';
 import { publicClient } from '../src/lib/viem';
 import { attachPayment, markDelivered, refundEvidence } from '../src/modules/orders/owner';
 import { formatUsdg, type RefundPlan, RefundRefused, refundPlan } from '../src/modules/orders/refund';
-import { settleRelayRefund } from '../src/modules/orders/relay-refund';
+import { settleEthRelayRefund, settleRelayRefund } from '../src/modules/orders/relay-refund';
 import { getOrder, listByStatus, recordOwnerRefund } from '../src/modules/orders/repository';
 
 function arg(name: string): string | undefined {
@@ -85,7 +90,9 @@ async function main(): Promise<number> {
     process.stdout.write(
       `recorded: ${r.order.id} is ${r.order.status} (invoice ${r.invoiceState}, card ${r.cardStatus ?? 'not known yet'})\n` +
         (r.order.status === 'paid'
-          ? 'the worker will issue the card with the same idem key on its next sweep\n'
+          ? r.order.leg === 'topup'
+            ? 'the worker closes the top-up and its card order on its next sweep\n'
+            : 'the worker will issue the card with the same idem key on its next sweep\n'
           : ''),
     );
     return 0;
@@ -110,6 +117,25 @@ async function main(): Promise<number> {
 
   const relayId = arg('--match-relay');
   if (relayId) {
+    if ((await getOrder(relayId))?.payWith === 'ETH') {
+      const reason = arg('--reason');
+      const amount = arg('--amount');
+      if (!reason?.trim() || (amount !== undefined && !/^\d+$/.test(amount))) {
+        process.stderr.write('--match-relay on an ETH order needs --reason "<text>" (and --amount in wei)\n');
+        return 2;
+      }
+      const e = await settleEthRelayRefund(relayId, {
+        reason,
+        ...(amount === undefined ? {} : { amountWei: BigInt(amount) }),
+      });
+      process.stdout.write(
+        e.reason === null
+          ? `recorded: ${relayId} is refunded (Relay's ETH transfer proven on chain)\n`
+          : `not matched: ${relayId} stays ${e.status ?? 'unknown'} (${e.reason})\n` +
+              (e.amountWei === undefined ? '' : `Relay sent the buyer ${e.amountWei} wei\n`),
+      );
+      return e.reason === null ? 0 : 1;
+    }
     const r = await settleRelayRefund(relayId);
     if (r.status === 'refunded' && r.reason === null) {
       process.stdout.write(`recorded: ${relayId} is refunded (Relay refund matched on chain)\n`);

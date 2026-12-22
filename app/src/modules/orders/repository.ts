@@ -749,16 +749,23 @@ export async function ledgerRefs(orderId: string, db: DbOrTx = getDb()): Promise
   return new Set(rows.map((r) => r.ref.split(':')[0] ?? ''));
 }
 
+/** An ETH refund can arrive net of Relay's gas: at most this far below the deposit, and never above it. */
+const ETH_REFUND_MAX_GAS_BPS = 100n;
+export const ethRefundInRange = (wei: bigint, deposit: bigint): boolean =>
+  wei <= deposit && wei * 10_000n >= deposit * (10_000n - ETH_REFUND_MAX_GAS_BPS);
+
 /** A Relay refund matched on chain (relay-refund.ts builds it; nothing else should). */
 export type RelayRefundMatch = {
   orderId: string;
   /** The order status the match was made against (the move starts from here). */
   from: OrderStatus;
   txHash: string;
-  /** The Relay address the USDG came from. */
+  /** The Relay address the refund came from. */
   sender: string;
-  /** USDG micros, equal to the order's deposit. */
+  /** In the pay unit: USDG micros equal to the order's deposit, or wei (owner exit only, see `owner`). */
   amount: bigint;
+  /** Set for an ETH refund, which only the owner exit records (relay-refund.ts settleEthRelayRefund). */
+  owner?: { reason: string };
   logIndex: number;
   blockNumber: bigint;
 };
@@ -772,8 +779,10 @@ export async function recordRelayRefund(m: RelayRefundMatch, db: DbOrTx = getDb(
   if (!TX_HASH.test(m.txHash)) throw new AppError('VALIDATION', 'Bad refund transaction hash.');
   const order = await getOrder(m.orderId, db);
   if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
-  if (order.payWith !== 'USDG') throw new AppError('VALIDATION', 'Only USDG Relay refunds are matched.');
-  if (m.amount !== order.amountIn) throw new AppError('VALIDATION', 'Refund is not the exact deposit.');
+  if (order.payWith !== 'USDG' && !m.owner)
+    throw new AppError('VALIDATION', 'Only USDG Relay refunds are matched without the owner.');
+  if (order.payWith === 'USDG' ? m.amount !== order.amountIn : !ethRefundInRange(m.amount, order.amountIn))
+    throw new AppError('VALIDATION', 'Refund is not the exact deposit.');
   const refs = await ledgerRefs(m.orderId, db);
   if (!refs.has('deposit'))
     throw new AppError('CONFLICT', 'No landed deposit is on the ledger for this order.');
@@ -785,20 +794,21 @@ export async function recordRelayRefund(m: RelayRefundMatch, db: DbOrTx = getDb(
       m.from,
       'refunded',
       {
-        actor: 'worker',
-        reason: 'relay_refund_matched',
+        actor: m.owner ? 'owner' : 'worker',
+        reason: m.owner?.reason ?? 'relay_refund_matched',
         proof: { relayRefund: true },
         detail: {
           refundTx: lower(m.txHash),
           sender: lower(m.sender),
           amount: m.amount.toString(),
+          ...(m.amount === order.amountIn ? {} : { deposit: order.amountIn.toString() }),
           logIndex: m.logIndex,
           block: m.blockNumber.toString(),
         },
         also: async (tx) => {
           await tx.insert(refunds).values({
             orderId: m.orderId,
-            asset: 'USDG',
+            asset: order.payWith,
             amount: m.amount,
             toAddress: order.payerAddress,
             txHash: lower(m.txHash),
@@ -813,7 +823,7 @@ export async function recordRelayRefund(m: RelayRefundMatch, db: DbOrTx = getDb(
             creditAccount: refs.has('bridge') ? 'provider_invoice' : 'relay_in_flight',
             usdMicros: order.totalMicros - order.kestrelFeeMicros,
             assetAmt: m.amount,
-            asset: 'USDG',
+            asset: order.payWith,
           });
         },
       },
@@ -827,15 +837,18 @@ export async function recordRelayRefund(m: RelayRefundMatch, db: DbOrTx = getDb(
 
 /**
  * Owner script only ("Provider delivered late"): moves a review order back to `paid` (fresh issue budget, the worker
- * issues with the same idem key) or straight to `fulfilled` when the Provider shows the card delivered. The caller
- * (owner.ts) reads the Provider first; this re-checks the order and the ledger and writes the audit row.
+ * issues with the same idem key) or, when the Provider shows the card delivered, straight to `fulfilled` (a two-step
+ * card: `issued`, it still waits for its face value). A top-up payment only goes back to `paid`, and only when the
+ * Provider shows it credited. The caller (owner.ts) reads the Provider first; this re-checks the order and the ledger and writes the audit row.
  */
 export async function recordOwnerDelivered(
   orderId: string,
   d: {
-    to: 'paid' | 'fulfilled';
+    to: 'paid' | 'fulfilled' | 'issued';
     reason: string;
     invoiceState: string;
+    /** Top-up payment: the Provider's top-up state. */
+    topupState?: string | null;
     providerCardId: string | null;
     cardStatus: string | null;
     last4: string | null;
@@ -848,8 +861,14 @@ export async function recordOwnerDelivered(
   if (order.status !== 'review') throw new AppError('CONFLICT', `Order is ${order.status}, not review.`);
   if (d.invoiceState !== 'paid')
     throw new AppError('CONFLICT', 'The Provider does not show this invoice as paid.');
+  if (order.leg === 'topup' && (d.to !== 'paid' || d.topupState !== 'credited'))
+    throw new AppError('CONFLICT', 'The Provider does not show this top-up as credited to the card.');
+  if (order.topupRequired && d.to === 'fulfilled')
+    throw new AppError('CONFLICT', 'This card still waits for its top-up payment: it goes to issued.');
+  if (!order.topupRequired && d.to === 'issued')
+    throw new AppError('CONFLICT', 'This card has one payment only: it never waits for a top-up.');
   if (
-    d.to === 'fulfilled' &&
+    d.to !== 'paid' &&
     (!d.providerCardId || (d.cardStatus !== 'delivered' && d.cardStatus !== 'activated'))
   )
     throw new AppError('CONFLICT', 'The Provider does not show the card as delivered.');
@@ -878,6 +897,7 @@ export async function recordOwnerDelivered(
       detail: {
         exit: 'provider_delivered_late',
         invoiceState: d.invoiceState,
+        ...(d.topupState ? { topupState: d.topupState } : {}),
         providerCardId: d.providerCardId,
         cardStatus: d.cardStatus,
       },
@@ -894,7 +914,7 @@ export async function recordOwnerDelivered(
             assetAmt: order.amountIn,
             asset: order.payWith,
           });
-        if (d.to === 'fulfilled' && d.providerCardId) {
+        if (d.to !== 'paid' && d.providerCardId) {
           await insertCard(tx, {
             orderId,
             providerCardId: d.providerCardId,

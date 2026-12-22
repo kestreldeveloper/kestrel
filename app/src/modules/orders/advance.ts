@@ -44,6 +44,7 @@ import {
   getOrder,
   insertCard,
   listBatchOrders,
+  listByStatus,
   type OrderRow,
   postLedger,
   recordRelayRefund,
@@ -112,6 +113,7 @@ export type ReviewReason =
   | 'invoice_failed_after_bridge'
   | 'invoice_expired_after_bridge'
   | 'invoice_unpaid_after_bridge'
+  | 'invoice_unreadable_after_bridge'
   | 'provider_rejected_issue'
   | 'provider_issue_failed'
   | 'wallet_limit_at_payment'
@@ -625,14 +627,21 @@ async function stepLandedRoute(order: OrderRow): Promise<OrderRow | null> {
   return null;
 }
 
+/** bridged, and the Provider's invoice cannot be read: wait, but past the stuck time a person must look. */
+async function unreadable(order: OrderRow, e: unknown): Promise<OrderRow | null> {
+  if (ageSec(order.bridgedAt) <= orderSettings.stuckSec) return null;
+  const code = e instanceof ProviderError ? (e.code ?? e.reason) : 'unreachable';
+  return toReview(order, 'invoice_unreadable_after_bridge', { code });
+}
+
 /** bridged: Provider invoice state. */
 async function stepBridged(order: OrderRow): Promise<OrderRow | null> {
   if (order.leg === 'topup') return stepBridgedTopup(order);
   let state: Awaited<ReturnType<CardProvider['invoiceState']>>;
   try {
     state = await orderDeps.provider().invoiceState(order.providerInvoiceId);
-  } catch {
-    return null;
+  } catch (e) {
+    return unreadable(order, e);
   }
   if (state === 'paid') return transition(order.id, 'bridged', 'paid', { actor: 'worker' });
   if (state === 'failed') return toReview(order, 'invoice_failed_after_bridge');
@@ -647,12 +656,13 @@ async function stepBridged(order: OrderRow): Promise<OrderRow | null> {
  */
 async function stepBridgedTopup(order: OrderRow): Promise<OrderRow | null> {
   const provider = orderDeps.provider();
-  if (!provider.topupState) return null;
+  if (!provider.topupState)
+    return unreadable(order, new ProviderError('not_sent', 'validation', 'NO_TOPUP_SUPPORT'));
   let state: Awaited<ReturnType<NonNullable<CardProvider['topupState']>>>;
   try {
     state = await provider.topupState(order.providerInvoiceId);
-  } catch {
-    return null;
+  } catch (e) {
+    return unreadable(order, e);
   }
   if (state === 'credited') return transition(order.id, 'bridged', 'paid', { actor: 'worker' });
   if (state === 'failed') return toReview(order, 'invoice_failed_after_bridge');
@@ -742,12 +752,46 @@ async function stepPaid(order: OrderRow): Promise<OrderRow | null> {
   }
 }
 
+/**
+ * review: only a top-up payment that was paid but not credited in time (`topup_not_credited`). One status read; when
+ * the Provider now shows it credited, the money is on the card and the order goes back to paid, which closes it with no
+ * issue call and no payment. The move is optimistic on `review`, so an owner action at the same moment wins or loses
+ * whole. Every other review waits for the owner.
+ */
+async function stepReview(order: OrderRow): Promise<OrderRow | null> {
+  if (order.leg !== 'topup' || order.reviewReason !== 'topup_not_credited') return null;
+  let state: string | undefined;
+  try {
+    state = await orderDeps.provider().topupState?.(order.providerInvoiceId);
+  } catch {
+    return null;
+  }
+  if (state !== 'credited') return null;
+  return transition(order.id, 'review', 'paid', {
+    actor: 'worker',
+    reason: 'topup_credited_late',
+    proof: { topupCredited: true },
+    detail: { topupState: state },
+  });
+}
+
+/** Looks again at every top-up in review as paid but not credited (settlement/jobs.ts, every 5 minutes). */
+export async function recheckTopupCredits(): Promise<{ checked: number; credited: number }> {
+  const rows = (await listByStatus(['review'])).filter(
+    (r) => r.leg === 'topup' && r.reviewReason === 'topup_not_credited',
+  );
+  let credited = 0;
+  for (const r of rows) if ((await advanceOrder(r.id)) === 'fulfilled') credited++;
+  return { checked: rows.length, credited };
+}
+
 const STEPS: Partial<Record<OrderStatus, (o: OrderRow) => Promise<OrderRow | null>>> = {
   built: stepBuilt,
   landed: stepLanded,
   bridged: stepBridged,
   paid: stepPaid,
   issued: stepIssued,
+  review: stepReview,
 };
 
 /**

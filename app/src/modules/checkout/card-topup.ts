@@ -88,7 +88,8 @@ export async function feeCredit(parent: OrderRow, legs: OrderRow[]): Promise<big
       );
     for (const l of refunded) {
       const r = rows.find((x) => x.orderId === l.id);
-      if (r && r.amount < l.total) paid += l.kestrelFeeMicros;
+      // the refund is in its own asset (owners refund an ETH payment in USDG): compare it in the same unit
+      if (r && r.amount < (r.asset === 'ETH' ? l.total : l.totalMicros)) paid += l.kestrelFeeMicros;
     }
   }
   return paid > used ? paid - used : 0n;

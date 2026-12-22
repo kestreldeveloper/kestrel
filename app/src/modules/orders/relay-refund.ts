@@ -1,10 +1,12 @@
 import { erc20Abi, type Hex, parseEventLogs } from 'viem';
 import { config } from '../../config';
+import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { relayDeps } from '../relay/client';
 import { orderDeps, orderSettings } from './advance';
-import { claimsForOrder } from './payments';
+import { claimsForOrder, claimsOnTxs } from './payments';
 import {
+  ethRefundInRange,
   getOrder,
   listByStatus,
   type OrderRow,
@@ -22,6 +24,9 @@ import {
 //   3. that transaction has not been recorded for any order (unique index on refunds.tx_hash and refunds.order_id).
 // Anything short of that leaves the order where it is (review), for the owner. Relay notes refunds can arrive net of
 // refund gas: such a refund is not "exact" and stays in review on purpose.
+//
+// An ETH refund leaves no log, so the worker never matches one. The owner closes it with settleEthRelayRefund, on the
+// same facts 1 and 3 and, for 2, a plain ETH transfer (the transaction itself) from a Relay address to the buyer.
 
 export type RelayStatusDetail = {
   status: string;
@@ -110,30 +115,44 @@ export type RelayRefundCheck =
 const MATCHABLE: ReadonlySet<OrderRow['status']> = new Set(['landed', 'bridged', 'review']);
 const RELAY_CHAIN = 4663;
 
-/** Checks every fact above. Reads only (Relay GETs and the chain); writes nothing. */
-export async function matchRelayRefund(order: OrderRow): Promise<RelayRefundCheck> {
-  const no = (reason: Extract<RelayRefundCheck, { matched: false }>['reason']): RelayRefundCheck => ({
-    matched: false,
-    reason,
-  });
-  if (!MATCHABLE.has(order.status)) return no('not_matchable_status');
-  // A native ETH refund leaves no log to check; the owner matches it by hand.
-  if (order.payWith !== 'USDG') return no('eth_not_matched');
+type RefuseReason = Extract<RelayRefundCheck, { matched: false }>['reason'];
+
+/** Facts 1 above: Relay's refund of this order's claimed deposit, the transactions it names and who may have sent them. */
+async function linkedRefund(
+  order: OrderRow,
+): Promise<{ reason: RefuseReason } | { senders: Set<string>; candidates: string[] }> {
+  const fail = (reason: RefuseReason) => ({ reason });
   const detail = await relayRefundDeps.status(order.relayRequestId);
-  if (!detail) return no('status_unreadable');
-  if (detail.refundFailReason) return no('refund_failed');
-  if (detail.status !== 'refund') return no('not_refund');
-  if (detail.originChainId !== null && detail.originChainId !== RELAY_CHAIN) return no('wrong_origin_chain');
+  if (!detail) return fail('status_unreadable');
+  if (detail.refundFailReason) return fail('refund_failed');
+  if (detail.status !== 'refund') return fail('not_refund');
+  if (detail.originChainId !== null && detail.originChainId !== RELAY_CHAIN)
+    return fail('wrong_origin_chain');
   // Linked by the order's CLAIMED deposit (r1b-money-01): a reported hash proves nothing, a claimed log does.
   const ours = [
     ...new Set((await claimsForOrder(order.id)).filter((c) => c.kind === 'deposit').map((c) => c.txHash)),
   ];
-  if (!ours.some((h) => detail.inTxHashes.includes(h))) return no('deposit_not_linked');
+  if (!ours.some((h) => detail.inTxHashes.includes(h))) return fail('deposit_not_linked');
   const solvers = await relayRefundDeps.solvers(RELAY_CHAIN);
-  if (!solvers) return no('senders_unreadable');
+  if (!solvers) return fail('senders_unreadable');
   const senders = new Set([...orderSettings.allowedDepositories().map((a) => a.toLowerCase()), ...solvers]);
   const candidates = detail.txHashes.filter((h) => !ours.includes(h));
-  if (candidates.length === 0) return no('no_refund_tx');
+  if (candidates.length === 0) return fail('no_refund_tx');
+  return { senders, candidates };
+}
+
+/** Checks every fact above. Reads only (Relay GETs and the chain); writes nothing. */
+export async function matchRelayRefund(order: OrderRow): Promise<RelayRefundCheck> {
+  const no = (reason: RefuseReason): RelayRefundCheck => ({
+    matched: false,
+    reason,
+  });
+  if (!MATCHABLE.has(order.status)) return no('not_matchable_status');
+  // A native ETH refund leaves no log to check: the owner exit below proves it from the transaction.
+  if (order.payWith !== 'USDG') return no('eth_not_matched');
+  const link = await linkedRefund(order);
+  if ('reason' in link) return no(link.reason);
+  const { senders, candidates } = link;
   const usdg = orderSettings.usdg().toLowerCase();
   const buyer = order.payerAddress.toLowerCase();
   const found: RelayRefundMatch[] = [];
@@ -203,6 +222,79 @@ export async function settleRelayRefund(
         why: (e as Error).message,
       },
     );
+    return { status: (await getOrder(orderId))?.status ?? null, reason: 'not_recorded' };
+  }
+}
+
+export type EthRefundResult = {
+  status: OrderRow['status'] | null;
+  reason: string | null;
+  /** The wei a Relay transfer to the buyer carries, when one was found but its amount was not accepted. */
+  amountWei?: bigint;
+};
+
+/**
+ * Owner exit: Relay refunded an ETH order's deposit (scripts/refund-review.ts --match-relay). Proven, never typed in:
+ * Relay's status for this request is `refund` and names the order's claimed deposit; exactly one of the transactions it
+ * names is a successful plain ETH transfer from a Relay address to the buyer, mined after the deposit and not a payment
+ * on record. The amount must be the whole deposit; when Relay kept its gas (at most 1%), the owner must name the exact
+ * wei. An ETH refund made inside a contract call shows no transfer here, so it stays in review. Recorded once.
+ */
+export async function settleEthRelayRefund(
+  orderId: string,
+  o: { reason: string; amountWei?: bigint },
+): Promise<EthRefundResult> {
+  if (!o.reason.trim()) throw new AppError('VALIDATION', 'Give a reason.');
+  const order = await getOrder(orderId);
+  if (!order) return { status: null, reason: 'not_found' };
+  const stay = (reason: string, amountWei?: bigint): EthRefundResult => ({
+    status: order.status,
+    reason,
+    ...(amountWei === undefined ? {} : { amountWei }),
+  });
+  if (order.status !== 'review') return stay('not_matchable_status');
+  if (order.payWith !== 'ETH') return stay('not_an_eth_order');
+  const link = await linkedRefund(order);
+  if ('reason' in link) return stay(link.reason);
+  let depositBlock = 0n;
+  for (const c of await claimsForOrder(order.id))
+    if (c.kind === 'deposit' && c.block > depositBlock) depositBlock = c.block;
+  const buyer = order.payerAddress.toLowerCase();
+  const found: RelayRefundMatch[] = [];
+  for (const h of link.candidates) {
+    let tx: Awaited<ReturnType<ReturnType<typeof orderDeps.receipts>['getTransaction']>>;
+    let receipt: Awaited<ReturnType<ReturnType<typeof orderDeps.receipts>['getTransactionReceipt']>>;
+    try {
+      tx = await orderDeps.receipts().getTransaction({ hash: h as Hex });
+      receipt = await orderDeps.receipts().getTransactionReceipt({ hash: h as Hex });
+    } catch {
+      continue; // on another chain, or not mined: not proof
+    }
+    if (receipt.status !== 'success' || receipt.blockNumber <= depositBlock) continue;
+    if (tx.to?.toLowerCase() !== buyer || !link.senders.has(tx.from.toLowerCase()) || tx.value === 0n)
+      continue;
+    if ((await claimsOnTxs(orderSettings.chainId(), [h])).size) continue;
+    found.push({
+      orderId: order.id,
+      from: order.status,
+      txHash: h,
+      sender: tx.from.toLowerCase(),
+      amount: tx.value,
+      logIndex: -1,
+      blockNumber: receipt.blockNumber,
+      owner: { reason: o.reason },
+    });
+  }
+  if (found.length > 1) return stay('ambiguous_transfer');
+  const [match] = found;
+  if (!match) return stay('no_exact_transfer');
+  const named = match.amount === order.amountIn || match.amount === o.amountWei;
+  if (!named || !ethRefundInRange(match.amount, order.amountIn))
+    return stay('no_exact_transfer', match.amount);
+  try {
+    return { status: (await recordRelayRefund(match)).status, reason: null };
+  } catch (e) {
+    logger.warn({ orderId, err: (e as Error).message }, 'relay ETH refund proven but not recorded');
     return { status: (await getOrder(orderId))?.status ?? null, reason: 'not_recorded' };
   }
 }
