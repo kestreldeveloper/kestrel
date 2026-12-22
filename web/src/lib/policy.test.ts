@@ -24,7 +24,7 @@ vi.mock("react/jsx-runtime", async (load) => {
   return { ...m, jsx: keepForm(m.jsx), jsxs: keepForm(m.jsxs) };
 });
 
-const { ApprovalsScreen, LiveOverview, SettingsScreen } =
+const { ApprovalDetails, ApprovalsScreen, LiveOverview, SettingsScreen } =
   (await import("../kestrel/live/Workspace.jsx")) as unknown as Record<
     string,
     ComponentType<Record<string, unknown>>
@@ -182,5 +182,26 @@ describe("the workspace", () => {
       "Every order and batch needs 1 approval.",
     );
     expect(rule({ approvalThreshold: 0 })).toBe("No approvals are required by the current policy.");
+  });
+
+  it("shows the wallet that will pay on each approval request", () => {
+    const buyer = "0x00000000000000000000000000000000000000a1";
+    const req = {
+      approvalRequestId: "apr_1",
+      kind: "order",
+      status: "pending",
+      approvals: [],
+      threshold: 1,
+      totalMicros: "10040000",
+      expiresAt: "2026-12-30T00:00:00.000Z",
+      summary: { buyer, productId: "visa_online" },
+    };
+    const card = (r: object) =>
+      text(renderToStaticMarkup(createElement(ApprovalDetails, { req: { ...req, ...r } })));
+    expect(card({})).toContain(`Paying wallet: ${buyer}`);
+    // a batch is approved by its file and total; the wallet is named only when it is paid
+    expect(card({ kind: "batch", summary: { rows: 3 } })).toContain(
+      "Paying wallet: chosen when the batch is paid",
+    );
   });
 });

@@ -36,6 +36,7 @@ import { money, toCSV } from "../workspace.js";
 import { WalletProviders } from "./Providers";
 import { WalletButton } from "./WalletButton";
 import { Bulk } from "./Bulk";
+import { Address } from "./ui";
 import {
   API_SCOPES,
   ROLE_LABEL,
@@ -824,8 +825,36 @@ function ApprovalCard({ orgId, requestId, canApprove, onDone }) {
         </div>
       </article>
     );
+  return (
+    <ApprovalDetails req={req} error={error}>
+      {req.status === "pending" && (
+        <>
+          <Button
+            subtle
+            disabled={!canApprove || busy || !isConnected}
+            onClick={() => approve("wallet")}
+          >
+            Approve with wallet
+          </Button>
+          <Button disabled={!canApprove || busy} onClick={() => approve("passkey")}>
+            Approve with passkey <Check size={14} />
+          </Button>
+        </>
+      )}
+      {req.status === "approved" && req.kind === "order" && !req.orderId && (
+        <Button
+          href={`/checkout?org=${encodeURIComponent(orgId)}&approval=${encodeURIComponent(req.approvalRequestId)}`}
+        >
+          Pay this order <ArrowRight size={14} />
+        </Button>
+      )}
+    </ApprovalDetails>
+  );
+}
+
+/** What an approver signs for: the card or batch, the amount, and the wallet that will pay. */
+export function ApprovalDetails({ req, error, children }) {
   const s = req.summary || {};
-  const open = req.status === "pending";
   return (
     <article className="approval-card">
       <div className="review-icon">
@@ -838,6 +867,16 @@ function ApprovalCard({ orgId, requestId, canApprove, onDone }) {
           {s.memo ? " · " + s.memo : ""}
           {s.costCenter ? " · " + s.costCenter : ""}
         </p>
+        <p>
+          Paying wallet:{" "}
+          {s.buyer ? (
+            <Address value={s.buyer} />
+          ) : req.kind === "batch" ? (
+            "chosen when the batch is paid"
+          ) : (
+            "not given"
+          )}
+        </p>
         <p className="mono">{req.approvalRequestId}</p>
         <Problem error={error} />
       </div>
@@ -845,29 +884,7 @@ function ApprovalCard({ orgId, requestId, canApprove, onDone }) {
         {money(microsToUsd(req.totalMicros))}
         <small>Expires {new Date(req.expiresAt).toLocaleString()}</small>
       </div>
-      <div className="approval-actions">
-        {open && (
-          <>
-            <Button
-              subtle
-              disabled={!canApprove || busy || !isConnected}
-              onClick={() => approve("wallet")}
-            >
-              Approve with wallet
-            </Button>
-            <Button disabled={!canApprove || busy} onClick={() => approve("passkey")}>
-              Approve with passkey <Check size={14} />
-            </Button>
-          </>
-        )}
-        {req.status === "approved" && req.kind === "order" && !req.orderId && (
-          <Button
-            href={`/checkout?org=${encodeURIComponent(orgId)}&approval=${encodeURIComponent(req.approvalRequestId)}`}
-          >
-            Pay this order <ArrowRight size={14} />
-          </Button>
-        )}
-      </div>
+      <div className="approval-actions">{children}</div>
     </article>
   );
 }

@@ -12,6 +12,7 @@ const WIDTHS = (process.env.WIDTHS || "390,768,1280,1920").split(",").map(Number
 const ORG = "org_" + "a".repeat(32);
 const ORDER = "ord_" + "b".repeat(32);
 const APPROVAL = "apr_" + "d".repeat(32);
+const BUYER = "0x" + "a1".repeat(20);
 const TOKEN = "kss_" + "x".repeat(43);
 const now = new Date().toISOString();
 const later = new Date(Date.now() + 3600_000).toISOString();
@@ -142,7 +143,7 @@ function api(route) {
       threshold: 2,
       approvals: [{ memberId: "mem_2", kind: "passkey", at: now }],
       totalMicros: "10040000",
-      summary: { productId: "visa_online", memo: "Approval sample" },
+      summary: { buyer: BUYER, productId: "visa_online", memo: "Approval sample" },
       orderId: null,
       expiresAt: later,
     });
@@ -375,6 +376,8 @@ function api(route) {
         const over = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
         if (over > 1) issues.push(`${width} /dashboard/${slug} overflows by ${over}px`);
         const text = await p.locator("body").innerText();
+        if (slug === "approvals" && !text.includes("Paying wallet: " + BUYER))
+          issues.push(`${width} /dashboard/approvals does not name the paying wallet`);
         for (const re of FALSE)
           if (re.test(text)) issues.push(`${width} /dashboard/${slug} false claim ${re}`);
       }

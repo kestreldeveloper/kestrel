@@ -645,6 +645,9 @@
   flex: 1.15;
   min-width: 0;
 }
+.workspace .approval-who .addr {
+  overflow-wrap: anywhere;
+}
 .workspace .review-purpose {
   flex: 0.92;
   min-width: 0;
