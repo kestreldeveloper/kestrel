@@ -2,8 +2,9 @@ import { config } from '../../config';
 import { fromMicros } from '../../shared/money';
 import type { Mail } from './mailer';
 
-// The two emails a cardholder gets, as HTML with a plain text twin. The address was typed at checkout, by the
-// cardholder or by whoever paid for the card, so the words must be true for both. No card number and no last digits.
+// The two emails a cardholder gets, as HTML with a plain text twin. The cardholder is the buyer, or someone a buyer or a
+// payroll file named, so the words must be true for all of them. The address is never repeated in the body: whoever
+// orders types it, and a mail program would turn a web address hidden in it into a link. No card number and no last digits.
 // Tables and inline styles: mail programs drop the rest.
 
 type Content = Omit<Mail, 'to' | 'idemKey'>;
@@ -14,7 +15,8 @@ const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt
 const network = (productId: string) =>
   /mastercard/i.test(productId) ? 'Mastercard' : /visa/i.test(productId) ? 'Visa' : '';
 
-const dollars = (micros: bigint) => `$${Number(fromMicros(micros)).toFixed(2)}`;
+const dollars = (micros: bigint) =>
+  Number(fromMicros(micros)).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
 const FONT = "font-family:Inter,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;";
 const P = `margin:0 0 20px;${FONT}font-size:16px;line-height:25px;color:#d5cfc6;`;
@@ -33,9 +35,10 @@ function page(o: { title: string; preview: string; hero: boolean; body: string; 
 <title>${escapeHtml(o.title)}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#090b0a;">
-<div style="display:none;max-height:0;overflow:hidden;">${escapeHtml(o.preview)}</div>
+<div style="display:none;max-height:0;overflow:hidden;mso-hide:all;">${escapeHtml(o.preview)}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#090b0a" style="background-color:#090b0a;">
 <tr><td align="center" style="padding:32px 12px;">
+<!--[if mso]><table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#141514" style="max-width:560px;background-color:#141514;border:1px solid #34302b;border-radius:16px;overflow:hidden;">
 <tr><td style="padding:22px 32px;">
 <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
@@ -53,6 +56,7 @@ ${o.body}
 <p style="${SMALL}"><a href="${site}" style="color:#ffa366;text-decoration:none;">${host}</a></p>
 </td></tr>
 </table>
+<!--[if mso]></td></tr></table><![endif]-->
 </td></tr>
 </table>
 </body>
@@ -61,16 +65,16 @@ ${o.body}
 
 export function cardReadyMail(o: {
   orderId: string;
-  email: string;
   productId: string;
   amountMicros: bigint;
   link: string;
 }): Content {
   const card = `${dollars(o.amountMicros)} prepaid ${network(o.productId) || 'card'}`;
-  const title = 'Your order is complete and your card is ready';
-  const intro = `The ${card} ordered on Kestrel for ${o.email} is paid, loaded and ready to use.`;
+  const title = 'Your Kestrel card is ready';
+  const intro = `The order is complete: the ${card} ordered on Kestrel with this email address is paid, loaded and ready to use.`;
   const next = `To keep it safe, we ask for this email address and send you a 6-digit code before we show the card. Keep the link private: you can open it again whenever you need the card.`;
-  const why = `You got this email because ${o.email} was entered at checkout as the address for this card.`;
+  const why =
+    'You got this email because this address was given for the card when it was ordered on Kestrel.';
   const rows: [string, string][] = [
     ['Card', `Prepaid ${network(o.productId) || 'card'}, virtual`],
     ['Loaded', `${dollars(o.amountMicros)} USD`],
@@ -103,7 +107,7 @@ export function cardReadyMail(o: {
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 26px;border-bottom:1px solid #34302b;">
 ${rows.map(([k, v]) => `<tr><td style="${cell}color:#a7a099;">${k}</td><td align="right" style="${cell}color:#f8f5f0;font-weight:600;">${escapeHtml(v)}</td></tr>`).join('\n')}
 </table>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 26px;"><tr><td align="center" bgcolor="#ffa366" style="border-radius:10px;background-color:#ffa366;"><a href="${escapeHtml(o.link)}" style="display:block;padding:15px 24px;${FONT}font-size:16px;line-height:22px;font-weight:600;color:#1a120b;text-decoration:none;">View your card</a></td></tr></table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 26px;"><tr><td align="center" bgcolor="#ffa366" style="border-radius:10px;background-color:#ffa366;mso-padding-alt:15px 24px;"><a href="${escapeHtml(o.link)}" style="display:block;padding:15px 24px;${FONT}font-size:16px;line-height:22px;font-weight:600;color:#1a120b;text-decoration:none;">View your card</a></td></tr></table>
 <p style="${P}">${escapeHtml(next)}</p>`,
     }),
   };

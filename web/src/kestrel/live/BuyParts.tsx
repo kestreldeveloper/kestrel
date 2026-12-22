@@ -1,0 +1,204 @@
+import type { Checkout, Product } from "../../lib/api";
+import { describeFee, usd } from "../../lib/money";
+import { CardArt, networkName } from "./CardArt";
+
+const AMOUNTS = ["25", "50", "100", "250"];
+
+/** One tile per card on offer. The radio keeps the id `card-<product id>`, so the page can put the focus on it. */
+export function CardPicker({
+  products,
+  chosen,
+  onChoose,
+}: {
+  products: Product[];
+  chosen: string;
+  onChoose: (id: string) => void;
+}) {
+  return (
+    <div className="pick-row" role="radiogroup" aria-label="Card">
+      {products.map((p) => (
+        <label key={p.id} className="pick">
+          <input
+            type="radio"
+            name="card"
+            id={`card-${p.id}`}
+            checked={p.id === chosen}
+            onChange={() => onChoose(p.id)}
+          />
+          <span className="pick-art" aria-hidden="true">
+            {networkName(p.network) === "Visa" ? "VISA" : networkName(p.network)}
+          </span>
+          <span className="pick-text">
+            <strong>{networkName(p.network)}</strong>
+            <small>Virtual prepaid, {p.region === "GLOBAL" ? "global" : p.region}</small>
+          </span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+export function CardTerms({ product }: { product: Product }) {
+  return (
+    <>
+      <dl className="term-grid">
+        <div>
+          <dt>Amount</dt>
+          <dd>
+            {usd(product.minUsdMicros)} to {usd(product.maxUsdMicros)}
+          </dd>
+        </div>
+        <div>
+          <dt>Provider fee</dt>
+          <dd>{describeFee(product.feeBps, product.feeFlatMicros)}</dd>
+        </div>
+        <div>
+          <dt>Expires</dt>
+          <dd>{product.expiryMonths} months after issue</dd>
+        </div>
+        <div>
+          <dt>Apple Pay</dt>
+          <dd>{product.applePay ? "Yes" : "No"}</dd>
+        </div>
+      </dl>
+      <p className="small muted">
+        Card terms (limits, regions, prohibited uses such as ATM or cash) are the Provider&apos;s.
+      </p>
+    </>
+  );
+}
+
+/** Quick amounts under an amount field; only those the card takes. */
+export function AmountChips({
+  amount,
+  min = 0n,
+  max,
+  disabled,
+  onPick,
+}: {
+  amount: string;
+  min?: bigint;
+  max?: bigint;
+  disabled?: boolean;
+  onPick: (amount: string) => void;
+}) {
+  const fits = (a: string) => {
+    const m = BigInt(a) * 1_000_000n;
+    return m >= min && (max === undefined || m <= max);
+  };
+  return (
+    <div className="chip-row" role="group" aria-label="Quick amounts">
+      {AMOUNTS.filter(fits).map((a) => (
+        <button
+          key={a}
+          type="button"
+          className="chip"
+          aria-pressed={amount.trim() === a}
+          disabled={disabled}
+          onClick={() => onPick(a)}
+        >
+          ${a}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const share = (micros: bigint, bps: number) => (micros * BigInt(bps) + 9_999n) / 10_000n;
+
+/** What an order costs before the bridge fee, from the catalogue's own rates. The quote has the exact figures. */
+export function estimate(product: Product, kestrelFeeBps: number, amountMicros: bigint) {
+  const provider = share(amountMicros, product.feeBps) + BigInt(product.feeFlatMicros);
+  const kestrel = share(amountMicros, kestrelFeeBps);
+  return { provider, kestrel, total: amountMicros + provider + kestrel };
+}
+
+export function EstimateTable({
+  product,
+  kestrelFeeBps,
+  amountMicros,
+}: {
+  product: Product;
+  kestrelFeeBps: number;
+  amountMicros: bigint;
+}) {
+  const e = estimate(product, kestrelFeeBps, amountMicros);
+  const rows: [string, bigint][] = [
+    ["On the card", amountMicros],
+    ["Provider fee", e.provider],
+    ["Kestrel fee", e.kestrel],
+  ];
+  return (
+    <table className="fees">
+      <caption>Estimate in USD</caption>
+      <tbody>
+        {rows.map(([k, v]) => (
+          <tr key={k}>
+            <th scope="row">{k}</th>
+            <td className="num">{usd(v.toString())}</td>
+          </tr>
+        ))}
+        <tr>
+          <th scope="row">Bridge fee</th>
+          <td className="num">in your quote</td>
+        </tr>
+        <tr className="total">
+          <th scope="row">About</th>
+          <td className="num">{usd(e.total.toString())}</td>
+        </tr>
+      </tbody>
+    </table>
+  );
+}
+
+const DONE: Record<string, number> = {
+  quoted: 0,
+  built: 0,
+  landed: 1,
+  bridged: 2,
+  paid: 2,
+  issued: 3,
+  fulfilled: 9,
+};
+
+/** The steps of an order and how many are done; null when the order left the usual path. */
+export function orderSteps(order: Pick<Checkout, "leg" | "topupRequired" | "status" | "progress">) {
+  const done = DONE[order.progress?.status ?? order.status];
+  if (done === undefined) return null;
+  const steps =
+    order.leg === "topup"
+      ? ["Payment received", "Sent to the Provider", "Money on the card"]
+      : order.topupRequired
+        ? ["Payment received", "Sent to the Provider", "Card issued", "Card loaded"]
+        : ["Payment received", "Sent to the Provider", "Card issued and loaded"];
+  return { steps, done: Math.min(done, steps.length) };
+}
+
+/** Top of the order page: the card and how far it is. */
+export function OrderHero({ order }: { order: Checkout }) {
+  const s = orderSteps(order);
+  const complete = !!s && s.done === s.steps.length;
+  // loaded more than once: the first amount says nothing about the card any more
+  const again = (order.progress?.topup?.credited ?? 0) > 1;
+  return (
+    <div className="order-hero">
+      <CardArt
+        amountMicros={again || !s ? null : order.fees.cardMicros}
+        amountLabel={complete ? "Loaded" : "To load"}
+      />
+      {s && (
+        <ol className="steps">
+          {s.steps.map((label, i) => {
+            const state = i < s.done ? "done" : i === s.done ? "now" : "next";
+            return (
+              <li key={label} className={state} aria-current={state === "now" ? "step" : undefined}>
+                <span>{label}</span>
+                <small>{state === "done" ? "Done" : state === "now" ? "Next" : ""}</small>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </div>
+  );
+}

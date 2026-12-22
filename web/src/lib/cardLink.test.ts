@@ -1,7 +1,8 @@
 import { expect, test } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { CardFace, readCardLink } from "../kestrel/live/CardLink";
+import { CardArt } from "../kestrel/live/CardArt";
+import { readCardLink } from "../kestrel/live/CardLink";
 
 test("only a complete private link is read", () => {
   const id = `ord_${"a".repeat(32)}`;
@@ -12,12 +13,12 @@ test("only a complete private link is read", () => {
 });
 
 test("the card shows no figure before it is opened, and all of them after", () => {
-  const card = { productId: "visa_online", last4: "4242", amountMicros: "5000000" };
-  const closed = renderToStaticMarkup(createElement(CardFace, { card, details: null }));
+  const card = { network: "visa_online", amountMicros: "5000000" };
+  const closed = renderToStaticMarkup(createElement(CardArt, card));
   expect(closed).not.toContain("4242");
   expect(closed).toContain('aria-hidden="true"');
-  const details = { number: "4000000000004242", expMonth: "12", expYear: "2028", cvv: "123" };
-  const open = renderToStaticMarkup(createElement(CardFace, { card, details }));
+  const figures = { number: "4000 0000 0000 4242", expiry: "12/28", cvv: "123" };
+  const open = renderToStaticMarkup(createElement(CardArt, { ...card, figures }));
   for (const s of ["4000 0000 0000 4242", "12/28", ">123<", "$5.00", "VISA"])
     expect(open).toContain(s);
   expect(open).not.toContain("aria-hidden");

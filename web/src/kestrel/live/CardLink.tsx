@@ -1,5 +1,6 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { ApiError, api, type CardDetails, type OpenedCard } from "../../lib/api";
+import { CardArt } from "./CardArt";
 import { ErrorBox } from "./ui";
 
 /** `#ord_... .token`: the secret stays after the hash, which a browser never sends to a server. */
@@ -9,63 +10,40 @@ export function readCardLink(hash: string): { orderId: string; token: string } |
 }
 
 const grouped = (n: string) => n.replace(/(\d{4})(?=\d)/g, "$1 ");
+const CANNOT_COPY =
+  "Your browser did not allow copying. Select it on the card and copy it by hand.";
 const expiry = (d: CardDetails) => `${d.expMonth}/${d.expYear.slice(-2)}`;
 const fields = (d: CardDetails): [string, string][] => [
   ["card number", d.number],
   ["expiry date", expiry(d)],
   ["security code", d.cvv],
 ];
-const network = (productId: string) =>
-  /mastercard/i.test(productId) ? "Mastercard" : /visa/i.test(productId) ? "VISA" : "";
-const dollars = (micros: string) =>
-  (Number(micros) / 1e6).toLocaleString("en-US", { style: "currency", currency: "USD" });
-
-/** The card as a card. Until it is opened every figure is a dot, and a screen reader skips it. */
-export function CardFace({
-  card,
-  details,
-}: {
-  card: OpenedCard["card"] | null;
-  details: CardDetails | null;
-}) {
-  return (
-    <dl className="live-card own-card" aria-hidden={details ? undefined : true}>
-      <div className="own-card-brand">
-        <img src="/brand/kestrel-icon.png" alt="" width="64" height="64" />
-        <span>kestrel</span>
-        <small>Prepaid</small>
-      </div>
-      <img className="own-card-chip" src="/assets/5WG7N5HA4rBuaonFVfti8G7TxE.png" alt="" />
-      <div className="own-card-number">
-        <dt className="sr-only">Card number</dt>
-        <dd className="mono">{details ? grouped(details.number) : "•••• •••• •••• ••••"}</dd>
-      </div>
-      <div className="own-card-row">
-        <div>
-          <dt>Expires</dt>
-          <dd className="mono">{details ? expiry(details) : "••/••"}</dd>
-        </div>
-        <div>
-          <dt>Security code</dt>
-          <dd className="mono">{details?.cvv ?? "•••"}</dd>
-        </div>
-        {card && (
-          <div>
-            <dt>Loaded</dt>
-            <dd className="mono">{dollars(card.amountMicros)}</dd>
-          </div>
-        )}
-        {card && <b>{network(card.productId)}</b>}
-      </div>
-    </dl>
-  );
-}
-
 const asError = (e: unknown) => (e instanceof Error ? e : new Error("Something went wrong."));
 
 /** The recipient's private card page: own address, emailed code, then the card. Nothing is kept in the browser. */
 export function CardLink() {
   const [link, setLink] = useState<ReturnType<typeof readCardLink> | undefined>(undefined);
+
+  useEffect(() => {
+    const read = () => setLink(readCardLink(window.location.hash));
+    read();
+    window.addEventListener("hashchange", read);
+    return () => window.removeEventListener("hashchange", read);
+  }, []);
+
+  if (link === undefined) return null;
+  if (link === null)
+    return (
+      <div className="page narrow">
+        <h1>Your card</h1>
+        <p>This link is not complete. Open it again from the email we sent you.</p>
+      </div>
+    );
+  // another link in the same tab starts over: nothing of the first card stays
+  return <LinkedCard key={`${link.orderId}.${link.token}`} link={link} />;
+}
+
+function LinkedCard({ link }: { link: NonNullable<ReturnType<typeof readCardLink>> }) {
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [sent, setSent] = useState(false);
@@ -74,13 +52,6 @@ export function CardLink() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [copied, setCopied] = useState("");
-
-  useEffect(() => {
-    const read = () => setLink(readCardLink(window.location.hash));
-    read();
-    window.addEventListener("hashchange", read);
-    return () => window.removeEventListener("hashchange", read);
-  }, []);
 
   // the card leaves the screen when the session ends
   useEffect(() => {
@@ -112,15 +83,6 @@ export function CardLink() {
     }
   }
 
-  if (link === undefined) return null;
-  if (link === null)
-    return (
-      <div className="page narrow">
-        <h1>Your card</h1>
-        <p>This link is not complete. Open it again from the email we sent you.</p>
-      </div>
-    );
-
   const askCode = (e: FormEvent) => {
     e.preventDefault();
     void run(async () => {
@@ -133,6 +95,7 @@ export function CardLink() {
     e.preventDefault();
     void run(async () => {
       const o = await api.cardLinkOpen({ ...link, code: code.trim() });
+      setDetails(null);
       setOpened(o);
       setDetails(await api.cardLinkDetails(o.session));
       setCopied("");
@@ -143,10 +106,16 @@ export function CardLink() {
     <div className="page narrow">
       <h1>Your card</h1>
       {error && <ErrorBox error={error} />}
-      {!details && <CardFace card={opened?.card ?? null} details={null} />}
+      {!details && (
+        <CardArt network={opened?.card.productId} amountMicros={opened?.card.amountMicros} />
+      )}
       {opened && details ? (
         <>
-          <CardFace card={opened.card} details={details} />
+          <CardArt
+            network={opened.card.productId}
+            amountMicros={opened.card.amountMicros}
+            figures={{ number: grouped(details.number), expiry: expiry(details), cvv: details.cvv }}
+          />
           <div className="own-card-copy">
             {fields(details).map(([label, value]) => (
               <button
@@ -155,12 +124,15 @@ export function CardLink() {
                 className="k-button"
                 onClick={() =>
                   void run(async () => {
-                    await navigator.clipboard.writeText(value);
+                    if (!navigator.clipboard) throw new Error(CANNOT_COPY);
+                    await navigator.clipboard.writeText(value).catch(() => {
+                      throw new Error(CANNOT_COPY);
+                    });
                     setCopied(label);
                   })
                 }
               >
-                {copied === label ? "Copied" : `Copy ${label}`}
+                {copied === label ? `Copied ${label}` : `Copy ${label}`}
               </button>
             ))}
           </div>
@@ -188,7 +160,7 @@ export function CardLink() {
           Show my card
         </button>
       ) : sent ? (
-        <form onSubmit={open}>
+        <form className="card-form" onSubmit={open}>
           <p role="status">We emailed a 6-digit code to {email.trim()}.</p>
           <label>
             <span>Code</span>
@@ -213,7 +185,7 @@ export function CardLink() {
           </button>
         </form>
       ) : (
-        <form onSubmit={askCode}>
+        <form className="card-form" onSubmit={askCode}>
           <p>
             To open your card, enter the email address this link was sent to. We will email you a
             code.

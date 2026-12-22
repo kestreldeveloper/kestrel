@@ -304,7 +304,7 @@ const EMAIL = (name) => `${name.toLowerCase()}@recipient.test`;
 /** Opens the checkout, fills the form, connects the wallet and gets a quote. */
 async function quote(page, name, asset) {
   await page.goto(`${SITE}/checkout`, { waitUntil: "networkidle" });
-  await page.locator("form select").selectOption({ index: 0 });
+  await page.locator("form .pick input").first().check();
   await page.getByLabel("Amount (USD)").fill("50");
   await page.getByLabel("Recipient email").fill(EMAIL(name));
   await page.getByLabel("Cardholder name").fill("Test Buyer");
@@ -477,12 +477,12 @@ async function recipient(browser, width, name, link, state) {
     const code = /\b(\d{6})\b/.exec((await mailTo(EMAIL(name), /\b\d{6}\b/, had)).text)[1];
     await page.getByLabel("Code").fill(code);
     await page.getByRole("button", { name: "Open my card" }).click();
-    await page.locator("dl.live-card").waitFor();
-    const shown = await page.locator("dl.live-card dd").allInnerTexts();
+    await page.getByRole("button", { name: "Copy card number" }).waitFor();
+    const shown = await page.locator(".own-card dd").allInnerTexts();
     const card = state.cards.find((c) => shown[0].endsWith(c.last4));
     assert.ok(card, `no card ends in ${shown[0].slice(-4)}`);
     // the stand-in's fake test number, expiry and code
-    assert.deepEqual(shown, [`2221 0000 0000 ${card.last4}`, "12/29", "123"]);
+    assert.deepEqual(shown, [`2221 0000 0000 ${card.last4}`, "12/29", "123", "$50.00"]);
     assert.equal(Number(card.balance), 50, "the balance on the card");
     await clean(page, errors, "recipient's card");
     await shot(page, `${name}-5-card`);

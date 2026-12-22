@@ -127,7 +127,9 @@ describe('sending the private link', () => {
     for (const body of [mail.text, mail.html]) {
       expect(body).toContain(cardLink(ready));
       expect(body).toContain('$50.00 prepaid Visa');
-      expect(body).toContain(`${EMAIL} was entered at checkout`);
+      expect(body).toContain('this address was given for the card');
+      // whoever orders types the address: it never comes back in the body
+      expect(body).not.toContain(EMAIL);
       expect(body).not.toContain('4242');
       expect(body).not.toMatch(/someone sent you/i);
     }
@@ -161,28 +163,25 @@ describe('sending the private link', () => {
 });
 
 describe('what the emails say', () => {
-  test('an address with markup in it is shown as text', () => {
+  test('a link with markup in it stays a link, and a large amount is written like on the site', () => {
     const mail = cardReadyMail({
       orderId: id(),
-      email: `"<img src=x>'&"@example.com`,
       productId: 'mastercard_online',
-      amountMicros: 5_250_000n,
-      link: 'https://get-kestrel.com/card#ord_1.token',
+      amountMicros: 1_234_560_000n,
+      link: 'https://get-kestrel.com/card#"><img src=x>',
     });
     expect(mail.html).not.toContain('<img src=x>');
-    expect(mail.html).toContain('&#60;img src=x&#62;');
-    expect(mail.html).toContain('$5.25 prepaid Mastercard');
+    expect(mail.html).toContain('$1,234.56 prepaid Mastercard');
   });
   test('a product we have no name for is still a card', () => {
     const mail = cardReadyMail({
       orderId: id(),
-      email: EMAIL,
       productId: 'other_online',
       amountMicros: 5_000_000n,
       link: 'https://get-kestrel.com/card#ord_1.token',
     });
     expect(mail.subject).toBe('Kestrel order complete: your prepaid card is ready');
-    expect(mail.text).toContain('The $5.00 prepaid card ordered on Kestrel');
+    expect(mail.text).toContain('the $5.00 prepaid card ordered on Kestrel');
   });
   test('the code email has the code in both versions, and images come from our own site only', () => {
     const mail = cardCodeMail('012345');

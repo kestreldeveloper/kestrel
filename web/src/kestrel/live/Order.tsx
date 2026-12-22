@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "./nav";
+import { OrderHero } from "./BuyParts";
 import { CardTopupPanel } from "./CardTopupPanel";
 import { LockCountdown, msLeft } from "./Countdown";
 import { FeeTable } from "./FeeTable";
@@ -118,6 +119,10 @@ export function Order() {
               keeps trying.
             </Notice>
           )}
+          <OrderHero order={order.data} />
+          {order.data.topupRequired && order.data.leg !== "topup" && (
+            <CardTopupPanel card={order.data} />
+          )}
           <dl className="facts order-facts">
             <div>
               <dt>Status</dt>
@@ -187,9 +192,6 @@ export function Order() {
             caption="Fees in USD"
             cardLater={order.data.topupRequired === true && order.data.leg !== "topup"}
           />
-          {order.data.topupRequired && order.data.leg !== "topup" && (
-            <CardTopupPanel card={order.data} />
-          )}
           <p className="small muted">
             This page refreshes every 10 seconds. The card itself is shown only to its recipient,
             through the private link we email them.

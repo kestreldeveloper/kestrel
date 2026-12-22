@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "./nav";
 import { erc20Abi } from "viem";
 import { useAccount, useBalance, useReadContract, useSwitchChain } from "wagmi";
+import { AmountChips, CardPicker, CardTerms, EstimateTable } from "./BuyParts";
+import { CardArt } from "./CardArt";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
 import { FeeTable } from "./FeeTable";
@@ -20,7 +22,7 @@ import {
   DecodeRefused,
   decodeCheckoutBatch,
 } from "../../lib/decode";
-import { describeFee, eth, ethWithUsd, holdsLess, parseUsd, usd, usdg } from "../../lib/money";
+import { eth, ethWithUsd, holdsLess, parseUsd, usd, usdg } from "../../lib/money";
 import {
   NO_FEE_SAFE,
   checkPayment,
@@ -392,6 +394,7 @@ export function Checkout() {
       </div>
     );
 
+  const { kestrelFeeBps } = catalog.data;
   const locked = phase === "review" || phase === "signing" || phase === "quoting";
   // the decode already refused a quote whose amounts do not parse; the balance hint must not throw on one
   const shown = (() => {
@@ -438,34 +441,13 @@ export function Checkout() {
         >
           <fieldset disabled={locked}>
             <legend>Card</legend>
-            <label>
-              <span>Card</span>
-              <select value={productId} onChange={(e) => setProductId(e.target.value)}>
-                {products.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.network} · {p.region}
-                  </option>
-                ))}
-              </select>
-              {show("product") && <span className="field-error">{formErrors.product}</span>}
-            </label>
-            {product && (
-              <ul className="terms small">
-                <li>
-                  Amount {usd(product.minUsdMicros)} to {usd(product.maxUsdMicros)}
-                </li>
-                <li>Provider fee {describeFee(product.feeBps, product.feeFlatMicros)}</li>
-                <li>Expires {product.expiryMonths} months after issue</li>
-                <li>Apple Pay: {product.applePay ? "yes" : "no"}</li>
-                <li>
-                  Card terms (limits, regions, prohibited uses such as ATM or cash) are the
-                  Provider's.
-                </li>
-              </ul>
-            )}
+            <CardPicker products={products} chosen={productId} onChoose={setProductId} />
+            {show("product") && <span className="field-error">{formErrors.product}</span>}
+            {product && <CardTerms product={product} />}
             <label>
               <span>Amount (USD)</span>
               <input
+                className="amount-input"
                 inputMode="decimal"
                 autoComplete="off"
                 value={amount}
@@ -474,6 +456,12 @@ export function Checkout() {
               />
               {show("amount") && <span className="field-error">{formErrors.amount}</span>}
             </label>
+            <AmountChips
+              amount={amount}
+              min={product && BigInt(product.minUsdMicros)}
+              max={product && BigInt(product.maxUsdMicros)}
+              onPick={setAmount}
+            />
           </fieldset>
           <fieldset disabled={locked}>
             <legend>Recipient</legend>
@@ -607,13 +595,27 @@ export function Checkout() {
         </form>
 
         <aside className="k-glass live-panel review" aria-live="polite">
+          <CardArt
+            network={product?.network}
+            amountMicros={quote?.fees.cardMicros ?? amountMicros?.toString()}
+            amountLabel="Amount"
+          />
           {!quote && (
             <>
-              <h2>Your quote</h2>
-              <p className="muted">
+              <h2>What it costs</h2>
+              {product &&
+                kestrelFeeBps !== undefined &&
+                amountMicros !== null &&
+                !formErrors.amount && (
+                  <EstimateTable
+                    product={product}
+                    kestrelFeeBps={kestrelFeeBps}
+                    amountMicros={amountMicros}
+                  />
+                )}
+              <p className="small muted">
                 Fill in the card and recipient, connect a wallet on Robinhood Chain, and get a
-                quote. You will see the card amount, Provider fee, bridge fee, Kestrel fee and total
-                before anything is signed.
+                quote. It has the exact figures, the bridge fee included, before anything is signed.
               </p>
             </>
           )}

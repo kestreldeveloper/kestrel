@@ -28,6 +28,7 @@ export const Route = createFileRoute("/$")({
       { rel: "stylesheet", href: "/kestrel/roadmap.css" },
       { rel: "stylesheet", href: "/kestrel/docs.css" },
       { rel: "stylesheet", href: "/kestrel/live.css" },
+      { rel: "stylesheet", href: "/kestrel/buy.css" },
     ],
   }),
   component: KestrelClient,

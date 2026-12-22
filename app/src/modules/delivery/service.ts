@@ -97,18 +97,17 @@ export async function sendCardLinks(): Promise<number> {
     for (const r of due) {
       const attempts = r.attempts + 1;
       try {
-        const to = openEmail(r.emailEnc as string, r.orderId);
         await sendMail({
-          to,
+          to: openEmail(r.emailEnc as string, r.orderId),
           ...cardReadyMail({
             orderId: r.orderId,
-            email: to,
             productId: r.productId,
             amountMicros: r.amountMicros,
             link: cardLink(r.orderId),
           }),
           // a retry after a lost answer is not a second email
-          idemKey: `card-link/${r.orderId}`,
+          // the version goes up with the wording: the mail service refuses a known key with another body
+          idemKey: `card-link/v2/${r.orderId}`,
         });
       } catch (err) {
         const waitSec = Math.min(HOUR, 30 * 2 ** Math.min(attempts, 7));

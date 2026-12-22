@@ -19,6 +19,7 @@ import { linkedLoad } from "../../lib/linkedLoad";
 import { inJournal } from "../../lib/payJournal";
 import { blocking, useArrived, useStartedPayments } from "../../lib/unfinished";
 import { useApi, useNow } from "../../lib/useApi";
+import { AmountChips } from "./BuyParts";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
 import { FeeTable } from "./FeeTable";
@@ -282,12 +283,16 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
         <label>
           <span>Amount to load (USD)</span>
           <input
+            className="amount-input"
             inputMode="decimal"
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
             disabled={busy}
           />
         </label>
+      )}
+      {due && isConnected && !leg && (
+        <AmountChips amount={amount} disabled={busy} onPick={setAmount} />
       )}
       {due && isConnected && !leg && (
         <button
