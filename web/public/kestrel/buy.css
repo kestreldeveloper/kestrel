@@ -344,6 +344,10 @@
 .live-page .topup-leg {
   margin: 28px 0 24px;
 }
+.live-page .order-facts + div + p,
+.live-page .review .live-block + p {
+  margin-top: 16px;
+}
 .live-page .checkout > .live-panel + p {
   margin-top: 20px;
 }
