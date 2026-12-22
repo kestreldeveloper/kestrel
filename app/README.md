@@ -4,6 +4,7 @@ Bun, Hono, Drizzle and viem. The API builds quotes and serves the site and the S
 settings and the route table are in the [main README](../README.md); security notes are in [SECURITY.md](../SECURITY.md).
 
 ## API routes
+
 The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public ones.
 - `GET /health`: liveness, environment (`live` or `sandbox`), chain id and run state.
 - `POST /v1/webhooks/provider`: signed card Provider events (HMAC-SHA256 of the raw body in `x-izipay-signature`, or
@@ -28,10 +29,10 @@ The routes `app/src/app.ts` mounts. `GET /v1/openapi.json` describes the public 
 - `GET /v1/ledger` (API key with `ledger:read`); `GET /v1/openapi.json`.
 
 ## Developer sandbox
+
 A separate instance of the same build for outside developers, at `https://sandbox-api.get-kestrel.com`: Robinhood Chain testnet (46630), the mock Provider, its own database, Redis db, env file and units. It is not
 a mode of the live API. `KESTREL_ENV=sandbox` marks it, and the process refuses to start with that setting on any other
 chain, with a live Provider key or live writes, or on the live database or Redis db (SECURITY.md, Developer sandbox).
-
 - **Keys.** The sandbox has its own organizations and keys. Its keys start with `kst_test_`; live keys keep the
   `kst_` format. Each API answers 401 to the other kind and says which kind it was sent.
 - **Orders.** `POST /v1/sandbox/orders` (`orders:write`) makes a simulated order under the organization's real policy,
@@ -46,15 +47,15 @@ chain, with a live Provider key or live writes, or on the live database or Redis
   with every scope, shown once. No sign-up; at most 5 an hour per network. The live API has no such route.
 
 ## Order flow (two-step card)
+
 With a Provider whose face value is a separate top-up (izipay; `faceValue: 'topup'` in the adapter), a card is one
 card order plus one top-up order per payment onto it, all on the normal order machine
 (`app/src/modules/orders/states.ts`):
 
-| Order | States | Pays | Kestrel fee |
-| --- | --- | --- | --- |
-| Card order (`leg: card`) | built, landed, bridged, paid, **issued**, then **fulfilled** | izipay's issue invoice (10 USD) plus the Relay fee | none |
+| Order                                                   | States                                                                 | Pays                                                                           | Kestrel fee                                    |
+| ------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------- |
+| Card order (`leg: card`)                                | built, landed, bridged, paid, **issued**, then **fulfilled**           | izipay's issue invoice (10 USD) plus the Relay fee                             | none                                           |
 | Top-up (`leg: topup`, `parentOrderId` = the card order) | built, landed, bridged, paid, fulfilled (or expired, refunded, review) | izipay's top-up invoice for the amount (2.5% plus 0.10 USD) plus the Relay fee | 1.5% of the amount, less the card's fee credit |
-
 1. The buyer quotes and pays the card order as today. Its quote shows the expected second payment
    (`topupEstimate`) and says plainly that the card is issued first and then loaded by a second payment. When izipay
    issues the card, the worker stores it and moves the order `paid -> issued`: the card exists with a zero balance.
@@ -94,6 +95,7 @@ SDKs do the same with `cardTopup` plus `verifyCardTopup` / `card_topup` plus `ve
 A one-invoice Provider (the mock) keeps the single payment with the fee.
 
 ## Card Provider (izipay)
+
 The live Provider is izipay (D7), in `app/src/modules/provider/izipay.ts`; `PROVIDER_MODE=mock` and
 `PROVIDER_LIVE_WRITES=false` stay the defaults, and invoice, issue, cancel and top-up refuse before any call while
 writes are off.
@@ -126,30 +128,40 @@ writes are off.
   signature, catalog, quote).
 
 ## Server
+
 Steps 1 to 5 (toolchain and contracts) are in [contracts/README.md](../contracts/README.md).
 
-6. **Provision the server** (fresh Ubuntu or Debian, as root, from a copy of `app/scripts/server`):
-   ```bash
-   ./provision.sh --preflight                          # what it would do
-   ./provision.sh --domain <domain> --repo-url <git url>
-   ./provision.sh --deploy-key                         # add the printed public key as a read-only deploy key
-   ```
-   It writes `/etc/kestrel/db.env` itself and `/etc/kestrel/api.env` and `worker.env` from
-   `app/scripts/server/env.example`. Fill every `#OWNER` line there on the server (`FEE_SAFE_ADDRESS`,
-   `ALERT_WEBHOOK_URL`, `RECEIPT_ANCHOR_ADDRESS` from the deployment record, and in `worker.env` the anchorer's
-   `ANCHORER_KEYSTORE_FILE` and `ANCHORER_PASSWORD_FILE`: an encrypted keystore from `cast wallet new` and its password
-   file, both `kestrel-worker`-owned and chmod 600, for the address the owner Safe set as ReceiptAnchor's anchorer), set
-   `CHECKOUT_ADDRESS` from the deployment record, and keep `PROVIDER_MODE=mock` until go.
-   After DNS points at the box: `./provision.sh --enable-caddy`.
-7. **Deploy the app** (as root on the server, from the pinned copy). It refuses while an `#OWNER` line or `__DOMAIN__`
-   is left, runs the migrations first (`kestrel-migrate.service`), then starts `kestrel-api` and `kestrel-worker` and
-   checks `/health` by content (version = the sha, chain id); on any failure it goes back to the previous release.
-   ```bash
-   KESTREL_ALLOW_REAL_DEPLOY=1 /usr/local/lib/kestrel/deploy.sh --sha <40-hex commit on origin/main>
-   /usr/local/lib/kestrel/deploy.sh --check
-   ```
+### 6. Provision the server
+
+On a fresh Ubuntu or Debian, as root, from a copy of `app/scripts/server`:
+
+```bash
+./provision.sh --preflight                          # what it would do
+./provision.sh --domain <domain> --repo-url <git url>
+./provision.sh --deploy-key                         # add the printed public key as a read-only deploy key
+```
+
+It writes `/etc/kestrel/db.env` itself and `/etc/kestrel/api.env` and `worker.env` from
+`app/scripts/server/env.example`. Fill every `#OWNER` line there on the server (`FEE_SAFE_ADDRESS`,
+`ALERT_WEBHOOK_URL`, `RECEIPT_ANCHOR_ADDRESS` from the deployment record, and in `worker.env` the anchorer's
+`ANCHORER_KEYSTORE_FILE` and `ANCHORER_PASSWORD_FILE`: an encrypted keystore from `cast wallet new` and its password
+file, both `kestrel-worker`-owned and chmod 600, for the address the owner Safe set as ReceiptAnchor's anchorer), set
+`CHECKOUT_ADDRESS` from the deployment record, and keep `PROVIDER_MODE=mock` until go.
+After DNS points at the box: `./provision.sh --enable-caddy`.
+
+### 7. Deploy the app
+
+As root on the server, from the pinned copy. It refuses while an `#OWNER` line or `__DOMAIN__`
+is left, runs the migrations first (`kestrel-migrate.service`), then starts `kestrel-api` and `kestrel-worker` and
+checks `/health` by content (version = the sha, chain id); on any failure it goes back to the previous release.
+
+```bash
+KESTREL_ALLOW_REAL_DEPLOY=1 /usr/local/lib/kestrel/deploy.sh --sha <40-hex commit on origin/main>
+/usr/local/lib/kestrel/deploy.sh --check
+```
 
 ### Developer sandbox server (optional, off by default)
+
 `app/scripts/server/sandbox/` holds its env example, units, Caddy site and one script. `provision.sh` and `deploy.sh`
 know nothing of it, and it starts nothing until each step is run on the server as root:
 ```bash
