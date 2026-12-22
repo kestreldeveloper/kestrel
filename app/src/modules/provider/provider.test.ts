@@ -220,6 +220,15 @@ describe('signed client', () => {
     await rejects(providerRequest('GET', '/h'), 'not_sent');
     expect(calls.length).toBe(0);
   });
+  test('a base URL that does not parse is a setup problem, not a call to try again', async () => {
+    httpSettings.apiKey = () => 'sk_live_x';
+    httpSettings.baseUrl = () => 'izipay.me/api/v1';
+    await expect(providerRequest('GET', '/i')).rejects.toMatchObject({
+      outcome: 'not_sent',
+      reason: 'invalid_response',
+      code: 'BAD_BASE_URL',
+    });
+  });
   test('the rate budget refuses past the per-minute limit', async () => {
     respond(200, { success: true, data: {} });
     const savedRate = httpSettings.ratePerMin;

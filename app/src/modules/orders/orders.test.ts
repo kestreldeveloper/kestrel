@@ -891,7 +891,10 @@ describe('advance: built', () => {
     expect(row?.reviewReason).toBe('landed_after_expiry');
     expect(row?.landedAt).not.toBeNull();
     expect(row?.supportId).toMatch(/^sup_/);
-    expect(alerts).toContainEqual({ key: `order-review:${f.order.orderId}`, level: 'critical' });
+    expect(alerts).toContainEqual({
+      key: `order-review:${f.order.orderId}:landed_after_expiry`,
+      level: 'critical',
+    });
   });
   test('a reported hash never mined is dead after PAYMENT_HINT_DEAD_SEC: the order expires (junk never holds it)', async () => {
     const f = await makeOrder();
@@ -964,7 +967,7 @@ describe('advance: landed (Relay)', () => {
     const row = await getOrder(f.order.orderId);
     expect(row?.reviewReason).toBe('relay_stuck');
     expect(row?.supportId).toMatch(/^sup_/);
-    expect(alerts).toContainEqual({ key: `order-review:${f.order.orderId}`, level: 'critical' });
+    expect(alerts).toContainEqual({ key: `order-review:${f.order.orderId}:relay_stuck`, level: 'critical' });
   });
 });
 
@@ -1504,9 +1507,10 @@ describe('Relay refund matching', () => {
     if (relayDetail) relayDetail.txHashes = [a.refundTx];
     expect(await advanceOrder(b.f.order.orderId)).toBe('review');
     expect((await getDb().select().from(refunds)).length).toBe(1);
-    expect(alerts.some((x) => x.key === `order-review:${b.f.order.orderId}` && x.level === 'critical')).toBe(
-      true,
-    );
+    expect(alerts).toContainEqual({
+      key: `order-review:${b.f.order.orderId}:relay_refund`,
+      level: 'critical',
+    });
   });
 
   test('a review order closes later when the refund shows up (sweep), crediting what the ledger moved', async () => {

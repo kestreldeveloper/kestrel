@@ -39,6 +39,7 @@ import {
 import { matchRelayRefund } from './relay-refund';
 import {
   type BuiltOpRow,
+  changeReviewReason,
   claimIssueAttempt,
   getOpenBuiltOp,
   getOrder,
@@ -52,6 +53,7 @@ import {
   StaleOrder,
   transition,
 } from './repository';
+import { RECHECKED_REVIEWS } from './states';
 
 // settlement-svc for one order (spec sections 3 and 6): built -> landed -> bridged -> paid -> fulfilled, with
 // expired before landing and review for every paid-but-not-delivered case ("Do not pay again"; owner script exits).
@@ -77,6 +79,8 @@ export const orderSettings = {
   blocksPerSecMax: () => config.CHAIN_BLOCKS_PER_SEC_MAX,
   /** Provider issue calls per order with the same idem key: the first and one retry. */
   maxIssueAttempts: 2,
+  /** Orders in review the worker reads again per run (recheckReviews). */
+  recheckPerRun: 3,
   sweepEveryMs: 10_000,
   eventsEveryMs: 5_000,
   topupsEveryMs: 15_000,
@@ -121,14 +125,18 @@ export type ReviewReason =
 
 async function toReview(order: OrderRow, reason: ReviewReason, detail: Record<string, unknown> = {}) {
   const row = await transition(order.id, order.status, 'review', { actor: 'worker', reason, detail });
-  await orderDeps.alert(`order-review:${order.id}`, 'critical', 'Order needs review: do not pay again.', {
+  await alertReview(order, reason, row.supportId);
+  return row;
+}
+
+/** One key per order and reason: the once-an-hour marker (lib/alerts.ts) must not swallow a new reason. */
+const alertReview = (order: OrderRow, reason: ReviewReason, supportId: string | null) =>
+  orderDeps.alert(`order-review:${order.id}:${reason}`, 'critical', 'Order needs review: do not pay again.', {
     orderId: order.id,
-    supportId: row.supportId,
+    supportId,
     reason,
     relayRequestId: order.relayRequestId,
   });
-  return row;
-}
 
 /** USD micros of the Relay deposit (for ETH, priced at the order's Chainlink price). */
 const depositUsd = (o: OrderRow) => o.totalMicros - o.kestrelFeeMicros;
@@ -627,51 +635,65 @@ async function stepLandedRoute(order: OrderRow): Promise<OrderRow | null> {
   return null;
 }
 
-/** bridged, and the Provider's invoice cannot be read: wait, but past the stuck time a person must look. */
-async function unreadable(order: OrderRow, e: unknown): Promise<OrderRow | null> {
-  if (ageSec(order.bridgedAt) <= orderSettings.stuckSec) return null;
+/** The read never left this process and the next one can: our own rate limit or Redis, not a setup or id problem. */
+const askAgain = (e: unknown) =>
+  e instanceof ProviderError &&
+  e.outcome === 'not_sent' &&
+  (e.reason === 'rate' || e.reason === 'unavailable') &&
+  !e.code;
+
+/**
+ * bridged or paid (`since`), and the Provider cannot be read: wait, but past the stuck time a person must look. A read
+ * that was never sent says nothing about the order, so it is only tried again (the daily reconcile lists an order stuck
+ * so).
+ */
+async function unreadable(order: OrderRow, e: unknown, since: Date | null): Promise<OrderRow | null> {
+  if (ageSec(since) <= orderSettings.stuckSec || askAgain(e)) return null;
   const code = e instanceof ProviderError ? (e.code ?? e.reason) : 'unreachable';
   return toReview(order, 'invoice_unreadable_after_bridge', { code });
 }
 
-/** bridged: Provider invoice state. */
-async function stepBridged(order: OrderRow): Promise<OrderRow | null> {
-  if (order.leg === 'topup') return stepBridgedTopup(order);
-  let state: Awaited<ReturnType<CardProvider['invoiceState']>>;
-  try {
-    state = await orderDeps.provider().invoiceState(order.providerInvoiceId);
-  } catch (e) {
-    return unreadable(order, e);
-  }
-  if (state === 'paid') return transition(order.id, 'bridged', 'paid', { actor: 'worker' });
-  if (state === 'failed') return toReview(order, 'invoice_failed_after_bridge');
-  if (state === 'expired') return toReview(order, 'invoice_expired_after_bridge');
-  if (ageSec(order.bridgedAt) > orderSettings.stuckSec) return toReview(order, 'invoice_unpaid_after_bridge');
-  return null;
-}
+type BridgedRead = { next: 'paid' | ReviewReason; detail?: Record<string, unknown> };
 
 /**
- * bridged, a top-up payment: the Provider's top-up invoice. Only `credited` (the face value is on the card) moves it
- * on; `paid` means the Provider has the money and is crediting it, so it waits, and a person looks past the stuck time.
+ * What the Provider's invoice says about an order whose money was bridged: paid, a review reason, or null (wait).
+ * Throws when it cannot be read. A top-up payment has its own invoice: only `credited` (the face value is on the card)
+ * moves it on; `paid` means the Provider has the money and is crediting it, so it waits, and a person looks past the
+ * stuck time.
  */
-async function stepBridgedTopup(order: OrderRow): Promise<OrderRow | null> {
+async function readBridged(order: OrderRow): Promise<BridgedRead | null> {
   const provider = orderDeps.provider();
-  if (!provider.topupState)
-    return unreadable(order, new ProviderError('not_sent', 'validation', 'NO_TOPUP_SUPPORT'));
-  let state: Awaited<ReturnType<NonNullable<CardProvider['topupState']>>>;
-  try {
-    state = await provider.topupState(order.providerInvoiceId);
-  } catch (e) {
-    return unreadable(order, e);
+  const late = ageSec(order.bridgedAt) > orderSettings.stuckSec;
+  if (order.leg === 'topup') {
+    if (!provider.topupState) throw new ProviderError('not_sent', 'validation', 'NO_TOPUP_SUPPORT');
+    const state = await provider.topupState(order.providerInvoiceId);
+    if (state === 'credited') return { next: 'paid' };
+    if (state === 'failed') return { next: 'invoice_failed_after_bridge' };
+    if (state === 'expired') return { next: 'invoice_expired_after_bridge' };
+    if (!late) return null;
+    return {
+      next: state === 'paid' ? 'topup_not_credited' : 'invoice_unpaid_after_bridge',
+      detail: { topupState: state },
+    };
   }
-  if (state === 'credited') return transition(order.id, 'bridged', 'paid', { actor: 'worker' });
-  if (state === 'failed') return toReview(order, 'invoice_failed_after_bridge');
-  if (state === 'expired') return toReview(order, 'invoice_expired_after_bridge');
-  if (ageSec(order.bridgedAt) > orderSettings.stuckSec)
-    return toReview(order, state === 'paid' ? 'topup_not_credited' : 'invoice_unpaid_after_bridge', {
-      topupState: state,
-    });
-  return null;
+  const state = await provider.invoiceState(order.providerInvoiceId);
+  if (state === 'paid') return { next: 'paid' };
+  if (state === 'failed') return { next: 'invoice_failed_after_bridge' };
+  if (state === 'expired') return { next: 'invoice_expired_after_bridge' };
+  return late ? { next: 'invoice_unpaid_after_bridge' } : null;
+}
+
+/** bridged: Provider invoice state. */
+async function stepBridged(order: OrderRow): Promise<OrderRow | null> {
+  let read: BridgedRead | null;
+  try {
+    read = await readBridged(order);
+  } catch (e) {
+    return unreadable(order, e, order.bridgedAt);
+  }
+  if (!read) return null;
+  if (read.next === 'paid') return transition(order.id, 'bridged', 'paid', { actor: 'worker' });
+  return toReview(order, read.next, read.detail);
 }
 
 /**
@@ -718,13 +740,27 @@ async function stepIssued(order: OrderRow): Promise<OrderRow | null> {
   });
 }
 
-/** paid: one issue call with idem key = order id, at most one retry with the same key, never more. */
+/**
+ * A Provider that issues on payment (`issueReadsOnly`) could not be read: nothing was asked of it. An answer that was
+ * read and refused (invalid_response with a code, such as FUNDED_FROM_BALANCE) is not one of these.
+ */
+const issueUnread = (provider: CardProvider, e: unknown) =>
+  provider.issueReadsOnly === true &&
+  e instanceof ProviderError &&
+  e.outcome === 'unknown' &&
+  !(e.reason === 'invalid_response' && e.code);
+
+/**
+ * paid: one issue call with idem key = order id, at most one retry with the same key, never more. A call that asked
+ * nothing of the Provider (not sent, or a failed read of one that issues on payment) does not count.
+ */
 async function stepPaid(order: OrderRow): Promise<OrderRow | null> {
   if (order.leg === 'topup') return stepPaidTopup(order);
   const attempt = await claimIssueAttempt(order.id, orderSettings.maxIssueAttempts);
   if (attempt === null) return toReview(order, 'provider_issue_failed', { attempts: order.issueAttempts });
+  const provider = orderDeps.provider();
   try {
-    const { cardId } = await orderDeps.provider().issue(order.providerInvoiceId, order.id);
+    const { cardId } = await provider.issue(order.providerInvoiceId, order.id);
     // two-step card: issued at 0; its face value is the buyer's second payment (checkout/card-topup.ts)
     return transition(order.id, 'paid', order.topupRequired ? 'issued' : 'fulfilled', {
       actor: 'worker',
@@ -745,6 +781,10 @@ async function stepPaid(order: OrderRow): Promise<OrderRow | null> {
       await releaseIssueAttempt(order.id);
       return null;
     }
+    if (issueUnread(provider, e)) {
+      await releaseIssueAttempt(order.id);
+      return unreadable(order, e, order.paidAt);
+    }
     if (outcome === 'rejected') return toReview(order, 'provider_rejected_issue', detail);
     if (attempt >= orderSettings.maxIssueAttempts) return toReview(order, 'provider_issue_failed', detail);
     logger.warn({ orderId: order.id, ...detail }, 'provider issue failed; one retry left with the same key');
@@ -753,36 +793,67 @@ async function stepPaid(order: OrderRow): Promise<OrderRow | null> {
 }
 
 /**
- * review: only a top-up payment that was paid but not credited in time (`topup_not_credited`). One status read; when
- * the Provider now shows it credited, the money is on the card and the order goes back to paid, which closes it with no
- * issue call and no payment. The move is optimistic on `review`, so an owner action at the same moment wins or loses
- * whole. Every other review waits for the owner.
+ * review: only an order whose invoice could not be read (`invoice_unreadable_after_bridge`) and a top-up payment that
+ * was paid but not credited in time (`topup_not_credited`). One status read, judged like a bridged order: paid (a
+ * top-up: credited) goes back to paid, which issues with the order's one idem key, or closes a top-up with no issue
+ * call. Any other answer becomes the review reason (one alert), and from then on only a person moves the order: they may
+ * be refunding it, which refund.ts refuses while the worker still looks (RECHECKED_REVIEWS). Both writes are optimistic on the row as read, so an owner action at the
+ * same moment wins or loses whole. Every other review waits for the owner.
  */
 async function stepReview(order: OrderRow): Promise<OrderRow | null> {
-  if (order.leg !== 'topup' || order.reviewReason !== 'topup_not_credited') return null;
-  let state: string | undefined;
+  if (!RECHECKED_REVIEWS.has(order.reviewReason)) return null;
+  let read: BridgedRead | null;
   try {
-    state = await orderDeps.provider().topupState?.(order.providerInvoiceId);
+    read = await readBridged(order);
   } catch {
     return null;
   }
-  if (state !== 'credited') return null;
-  return transition(order.id, 'review', 'paid', {
-    actor: 'worker',
-    reason: 'topup_credited_late',
-    proof: { topupCredited: true },
-    detail: { topupState: state },
-  });
+  if (!read) return null;
+  if (read.next === 'paid') {
+    const topup = order.leg === 'topup';
+    return transition(order.id, 'review', 'paid', {
+      actor: 'worker',
+      reason: topup ? 'topup_credited_late' : 'invoice_paid_late',
+      proof: topup ? { topupCredited: true } : { invoicePaid: true },
+      version: order.version,
+      detail: topup ? { topupState: 'credited' } : { invoiceState: 'paid' },
+    });
+  }
+  if (read.next === order.reviewReason) return null;
+  // the alert first: after the write the worker looks no more, so a crash in between would lose it
+  await alertReview(order, read.next, order.supportId);
+  await changeReviewReason(order, read.next, read.detail);
+  return null;
 }
 
-/** Looks again at every top-up in review as paid but not credited (settlement/jobs.ts, every 5 minutes). */
-export async function recheckTopupCredits(): Promise<{ checked: number; credited: number }> {
-  const rows = (await listByStatus(['review'])).filter(
-    (r) => r.leg === 'topup' && r.reviewReason === 'topup_not_credited',
+const RECHECK_CURSOR = 'kestrel:review-recheck:last';
+
+/**
+ * Looks again at the reviews of stepReview (settlement/jobs.ts, every 5 minutes): at most `recheckPerRun` orders a
+ * run, in turn, so orders that stay unreadable never block the others. Each takes one Provider read and at most one
+ * issue call, so a run makes at most 6 calls, below the default PROVIDER_FULFIL_RESERVE_PER_MIN (8).
+ */
+export async function recheckReviews(): Promise<{ checked: number; moved: number }> {
+  const redis = getRedis();
+  const rows = (await listByStatus(['review']))
+    .filter((r) => RECHECKED_REVIEWS.has(r.reviewReason))
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const last = (await redis.get(RECHECK_CURSOR)) ?? '';
+  const turn = [...rows.filter((r) => r.id > last), ...rows.filter((r) => r.id <= last)].slice(
+    0,
+    orderSettings.recheckPerRun,
   );
-  let credited = 0;
-  for (const r of rows) if ((await advanceOrder(r.id)) === 'fulfilled') credited++;
-  return { checked: rows.length, credited };
+  let moved = 0;
+  for (const r of turn) {
+    await redis.set(RECHECK_CURSOR, r.id);
+    try {
+      const status = await advanceOrder(r.id);
+      if (status !== null && status !== 'review') moved++;
+    } catch (err) {
+      logger.warn({ orderId: r.id, err: (err as Error).message }, 'review recheck failed; will retry');
+    }
+  }
+  return { checked: turn.length, moved };
 }
 
 const STEPS: Partial<Record<OrderStatus, (o: OrderRow) => Promise<OrderRow | null>>> = {

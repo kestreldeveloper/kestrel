@@ -8,7 +8,8 @@ import type { OrderStatus } from '../../db/schema';
 //   built -> review                      (a payment landed after the invoice expired)
 //   review -> refunded | paid | fulfilled (owner script only: refund recorded, or the Provider delivered late)
 //   review -> issued                     (owner only: a two-step card the Provider shows delivered, nothing loaded yet)
-//   review -> paid                       (also the worker, only for a top-up payment the Provider now shows credited)
+//   review -> paid                       (also the worker, only when the Provider now shows a top-up payment credited, or
+//                                         the invoice of an order it could not read before as paid)
 //   review -> landed                     (owner only, with an attached on-chain payment the matcher accepted)
 //   landed | bridged | review -> refunded (also the worker, but only with a matched Relay refund: relay-refund.ts)
 //
@@ -69,10 +70,25 @@ export class IllegalTransition extends Error {
   }
 }
 
+/**
+ * Review reasons the worker reads again and may move back to paid (advance.ts stepReview): the Provider could not be
+ * read, or had not credited a paid top-up yet. No owner refund while an order has one of them (refund.ts).
+ */
+export const RECHECKED_REVIEWS: ReadonlySet<string | null> = new Set([
+  'invoice_unreadable_after_bridge',
+  'topup_not_credited',
+]);
+
 export type Actor = 'api' | 'worker' | 'provider' | 'owner';
 
 /** What a move may carry besides the actor. Only matchRelayRefund (relay-refund.ts) produces `relayRefund`. */
-export type TransitionProof = { relayRefund?: boolean; attachedPayment?: boolean; topupCredited?: boolean };
+export type TransitionProof = {
+  relayRefund?: boolean;
+  attachedPayment?: boolean;
+  topupCredited?: boolean;
+  /** The Provider's own answer for the order's invoice (advance.ts stepReview). */
+  invoicePaid?: boolean;
+};
 
 export function assertTransition(
   from: OrderStatus,
@@ -88,10 +104,12 @@ export function assertTransition(
     throw new IllegalTransition(from, to, 'needs an attached on-chain payment');
   if (TOPUP_CREDITED_ONLY.has(move) && !proof.topupCredited)
     throw new IllegalTransition(from, to, 'needs a credited top-up payment');
-  // The worker may close a review as refunded only with a matched Relay refund, and put one back to paid only for a
-  // top-up payment the Provider shows credited (advance.ts stepReview); every other review exit is the owner's.
+  // The worker may close a review as refunded only with a matched Relay refund, and put one back to paid only
+  // when the Provider shows the top-up credited or the invoice paid (advance.ts stepReview, which picks the reviews);
+  // every other review exit is the owner's.
   const proven =
-    (move === 'review>refunded' && proof.relayRefund) || (move === 'review>paid' && proof.topupCredited);
+    (move === 'review>refunded' && proof.relayRefund) ||
+    (move === 'review>paid' && (proof.topupCredited || proof.invoicePaid));
   if (OWNER_ONLY.has(move) && actor !== 'owner' && !proven)
     throw new IllegalTransition(from, to, 'owner only');
 }

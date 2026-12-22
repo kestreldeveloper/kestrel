@@ -338,8 +338,19 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   order's claimed deposit, and not a transaction any order claimed as a payment; a hash cannot be recorded twice
   (unique index). An owner refund is USDG only, so an ETH transfer is not accepted as one. Marking a late delivery or a
   Relay refund also needs a claimed deposit. A top-up in review leaves it only when izipay shows it credited (by the
-  owner, or by the worker for `topup_not_credited`), and a two-step card shown delivered goes to `issued`, never
-  straight to `fulfilled`: its face value is still unpaid.
+  owner, or by the worker for `topup_not_credited` and `invoice_unreadable_after_bridge`), and a two-step card shown
+  delivered goes to `issued`, never straight to `fulfilled`: its face value is still unpaid.
+- **An invoice the Provider could not show** (`invoice_unreadable_after_bridge`) is read again by the worker. Every 5
+  minutes it reads at most 3 orders in review, in turn. Only the Provider's own answer `paid` (a top-up: credited) puts
+  the order back to paid, on the exact row version it read, and the issue call uses the order's one idempotency key.
+  Any other answer becomes the review reason, with its own alert, and the worker never touches the order again (a top-up
+  paid but not credited is still watched). An owner refund is refused while the worker still watches the order
+  (`invoice_unreadable_after_bridge`, `topup_not_credited`), so a buyer cannot get both the refund and the card. izipay
+  issues on payment, so the issue step only reads: a failed read there uses no issue attempt, and after 30 minutes the
+  order goes to review for the same reason. An answer that breaks a rule (a card paid from our balance) still counts,
+  and two of them send the order to review for a person. A read that never left this server (our rate limit, Redis) does
+  not send an order to review; one that can never be sent (no key, no top-up support, a bad id, a base URL that does not parse) does while the order waits for its invoice; an order already paid stays `paid` and the daily reconciliation lists it. An order that
+  waits longer than 30 minutes this way is listed by the daily reconciliation.
 - **Relay's own ETH refund** is closed by the owner with
   `bun scripts/refund-review.ts --match-relay <id> --reason "<text>" [--amount <wei>]`. Relay's status must be `refund`
   and name the order's claimed deposit, and exactly one transaction it names must be a successful plain ETH transfer
@@ -456,7 +467,11 @@ How the API caps what one client, wallet, recipient or organization can order (`
   kept for wallets and orgs that have paid before. A batch takes all its cards or none. Past the day: 503 "sold out for
   today"; past a share: 429. Alerts once a day at 70%, when only the kept part is left, and when full. Known limits:
   about eight networks can still use up the open part with unpaid quotes, and a public quote can name a wallet that has
-  paid before, so the kept part is bounded for the public by the network shares, not by proof of the wallet.
+  paid before, so the kept part is bounded for the public by the network shares, not by proof of the wallet. Two orgs
+  that have each landed one payment can hold the whole day, the kept part included, with unpaid quotes (50% each).
+  What limits them is the wallet and network windows (`VELOCITY_CARDS_PER_DAY`, 10 per wallet at once, and
+  `VELOCITY_CARDS_PER_IP_DAY`, 20 a day per network): 50 cards take a few wallets and three IPv4 networks, or one IPv6
+  /48.
 - **Quote holds on a wallet are bounded** (review r3-money-04). A wallet counts as held while any unpaid quote holds
   it. Quotes from anyone, together, hold one wallet at most `VELOCITY_WALLET_HOLD_BUDGET_MIN` (60) minutes in any
   24 h; after that, new quotes for it are still limited by every other window but hold the wallet no longer.

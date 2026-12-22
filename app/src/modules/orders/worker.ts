@@ -38,7 +38,8 @@ export const SCHEDULERS = {
 } as const;
 
 /**
- * Statuses the sweep keeps moving (review is left for the owner, but settlement/jobs.ts rechecks a top-up credited late). An `issued` card order has no deadline, so it is not
+ * Statuses the sweep keeps moving (review is left for the owner, but settlement/jobs.ts rechecks an unread invoice and
+ * a top-up credited late). An `issued` card order has no deadline, so it is not
  * swept for ever: its top-up moves it on (advance.ts stepPaidTopup), and the sweep picks up only an issued card order
  * whose top-up is already fulfilled (a crash between the two moves).
  */

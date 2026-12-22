@@ -370,6 +370,8 @@ export type TransitionOpts = {
   also?: (tx: DbOrTx, row: OrderRow) => Promise<void>;
   /** Evidence some moves need (a matched Relay refund). */
   proof?: TransitionProof;
+  /** Move only this exact version of the row: any move or reason change since it was read makes it a StaleOrder. */
+  version?: number;
 };
 
 /**
@@ -404,7 +406,13 @@ export async function transition(
     const [row] = await tx
       .update(orders)
       .set(set)
-      .where(and(eq(orders.id, orderId), eq(orders.status, from)))
+      .where(
+        and(
+          eq(orders.id, orderId),
+          eq(orders.status, from),
+          opts.version === undefined ? undefined : eq(orders.version, opts.version),
+        ),
+      )
       .returning();
     if (!row) {
       const [current] = await tx.select({ status: orders.status }).from(orders).where(eq(orders.id, orderId));
@@ -431,6 +439,32 @@ export async function transition(
   await emitOrderTransition(moved);
   await rollupAfter(moved.batchId);
   return moved;
+}
+
+/**
+ * Gives an order in review a new reason, on the exact row read (else StaleOrder). `updatedAt` stays: the reconcile
+ * counts how long the order has waited for a person from it.
+ */
+export async function changeReviewReason(
+  order: OrderRow,
+  reason: string,
+  detail: Record<string, unknown> = {},
+  db: DbOrTx = getDb(),
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(orders)
+      .set({ reviewReason: reason, version: sql`${orders.version} + 1` })
+      .where(and(eq(orders.id, order.id), eq(orders.status, 'review'), eq(orders.version, order.version)))
+      .returning({ id: orders.id });
+    if (!row) throw new StaleOrder(order.id, 'review', (await getOrder(order.id, tx))?.status ?? 'review');
+    await audit(tx, {
+      orderId: order.id,
+      actor: 'worker',
+      action: 'review_reason',
+      detail: { reason, was: order.reviewReason, ...detail },
+    });
+  });
 }
 
 /**

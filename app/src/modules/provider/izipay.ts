@@ -143,6 +143,7 @@ function costOf(amountMicros: bigint) {
 export const izipayProvider: CardProvider = {
   kind: 'live',
   faceValue: 'topup',
+  issueReadsOnly: true,
   async catalog() {
     return izipaySettings.cardTypes().flatMap((t) => (CARD_TYPES[t] ? [product(t)] : []));
   },

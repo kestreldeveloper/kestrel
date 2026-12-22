@@ -1,7 +1,7 @@
 import type { Job, Queue } from 'bullmq';
 import { logger } from '../../lib/logger';
 import { forgetUnpaidEmails } from '../batches/service';
-import { recheckTopupCredits } from '../orders/advance';
+import { recheckReviews } from '../orders/advance';
 import { sweepRelayRefunds } from '../orders/relay-refund';
 import { runReconcile } from './reconcile';
 
@@ -38,11 +38,11 @@ export async function runSettlementJob(job: Pick<Job, 'name'>): Promise<unknown>
       return { ok: r.ok, mismatches: r.mismatches.length, stuck: r.stuck.length, window: r.window };
     }
     case SETTLEMENT_JOBS.relayRefunds: {
-      // the other review the worker may close by itself: a top-up credited after the wait
+      // the other reviews the worker may move by itself: an invoice it could not read, a top-up credited after the wait
       try {
-        await recheckTopupCredits();
+        await recheckReviews();
       } catch (err) {
-        logger.warn({ err: (err as Error).message }, 'top-up credit recheck deferred to the next run');
+        logger.warn({ err: (err as Error).message }, 'review recheck deferred to the next run');
       }
       return sweepRelayRefunds();
     }

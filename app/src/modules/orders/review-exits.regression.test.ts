@@ -8,9 +8,12 @@ import { config } from '../../config';
 import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
 import { auditLog, cards, ledgerEntries, type OrderStatus, orders, refunds } from '../../db/schema';
+import { alertSettings, resetLocalAlertMarkers, sendAlert } from '../../lib/alerts';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { createCardTopup, feeCredit } from '../checkout/card-topup';
 import { checkoutSettings, createCheckout } from '../checkout/service';
+import { httpSettings } from '../provider/http';
+import { izipayProvider } from '../provider/izipay';
 import { mockControl, mockProvider, twoStepMockProvider } from '../provider/mock';
 import { type CardProvider, ProviderError } from '../provider/types';
 import { runReconcile } from '../settlement/reconcile';
@@ -39,6 +42,8 @@ const saved = {
   deps: { ...orderDeps },
   settings: { ...orderSettings },
   relay: { ...relayRefund.relayRefundDeps },
+  http: { ...httpSettings },
+  alerts: { ...alertSettings },
 };
 const txs = new Map<string, { from: Hex; to: Hex | null; value: bigint; input: Hex; chainId: number }>();
 const mined = new Map<string, { status: 'success' | 'reverted'; blockNumber: bigint }>();
@@ -91,6 +96,8 @@ afterEach(() => {
   Object.assign(orderDeps, saved.deps);
   Object.assign(orderSettings, saved.settings);
   Object.assign(relayRefund.relayRefundDeps, saved.relay);
+  Object.assign(httpSettings, saved.http);
+  Object.assign(alertSettings, saved.alerts);
 });
 afterAll(closeRedis);
 afterAll(closeDb);
@@ -223,7 +230,17 @@ describe('a top-up in review: the owner exit "Provider delivered"', () => {
     await mockControl.failTopup(leg.invoiceId);
     const failed = await refundEvidence(leg.orderId);
     expect(failed.invoiceState).toBe('failed');
-    expect(provenRefund(row, failed).max).toBe(row.totalMicros);
+    // not while the worker still watches it: a top-up credited after the refund would pay the buyer twice
+    expect(() => provenRefund(row, failed)).toThrow('still checks');
+    alerts.length = 0;
+    for (let i = 0; i < 2; i++) expect(await advanceOrder(leg.orderId)).toBe('review');
+    const told = (await getOrder(leg.orderId)) as OrderRow;
+    expect(told.reviewReason).toBe('invoice_failed_after_bridge');
+    expect(alerts).toHaveLength(1);
+    expect(provenRefund(told, failed).max).toBe(row.totalMicros);
+    // credited after all: the worker keeps out, a person may have refunded it
+    provider = { ...twoStepMockProvider, topupState: async () => 'credited' };
+    expect(await advanceOrder(leg.orderId)).toBe('review');
   });
 });
 
@@ -331,7 +348,10 @@ describe('a Provider state that stays unreadable', () => {
     later();
     expect(await advanceOrder(o.orderId)).toBe('review');
     expect((await getOrder(o.orderId))?.reviewReason).toBe('invoice_unreadable_after_bridge');
-    expect(alerts).toContainEqual({ key: `order-review:${o.orderId}`, level: 'critical' });
+    expect(alerts).toContainEqual({
+      key: `order-review:${o.orderId}:invoice_unreadable_after_bridge`,
+      level: 'critical',
+    });
   });
   for (const [name, broken] of [
     ['top-up invoice', { topupState: down }],
@@ -346,8 +366,319 @@ describe('a Provider state that stays unreadable', () => {
       later();
       expect(await advanceOrder(leg.orderId)).toBe('review');
       expect((await getOrder(leg.orderId))?.reviewReason).toBe('invoice_unreadable_after_bridge');
-      expect(alerts).toContainEqual({ key: `order-review:${leg.orderId}`, level: 'critical' });
+      expect(alerts).toContainEqual({
+        key: `order-review:${leg.orderId}:invoice_unreadable_after_bridge`,
+        level: 'critical',
+      });
     });
+});
+
+describe('a paid order whose invoice could not be read: the worker looks again', () => {
+  const later = () => {
+    now = () => Date.now() + (orderSettings.stuckSec + 60) * 1000;
+  };
+  const failing = (e: ProviderError): CardProvider => {
+    const no = async (): Promise<never> => {
+      throw e;
+    };
+    return { ...twoStepMockProvider, invoiceState: no, topupState: no };
+  };
+  const outage = new ProviderError('unknown', 'unavailable');
+  const reason = async (id: string) => (await getOrder(id))?.reviewReason;
+  const job = async () => {
+    const { runSettlementJob } = await import('../settlement/jobs');
+    await runSettlementJob({ name: 'settlement-relay-refunds' });
+  };
+  /** A bridged card order (or top-up) the Provider could not be read for past the wait: in review. */
+  async function unreadCard(recipientEmail = req.recipientEmail) {
+    const o = await createCheckout({ ...req, recipientEmail });
+    await walk(o.orderId, ['landed', 'bridged']);
+    later();
+    provider = failing(outage);
+    expect(await advanceOrder(o.orderId)).toBe('review');
+    expect(await reason(o.orderId)).toBe('invoice_unreadable_after_bridge');
+    return o;
+  }
+  async function unreadTopup() {
+    const cardOrder = await issuedCard();
+    const leg = await createCardTopup({ parentOrderId: cardOrder, buyer: BUYER });
+    await walk(leg.orderId, ['landed', 'bridged']);
+    later();
+    provider = failing(outage);
+    expect(await advanceOrder(leg.orderId)).toBe('review');
+    return { cardOrder, leg };
+  }
+  /** Counts the Provider's issue calls and reads from here on. */
+  function counted() {
+    const n = { issue: 0, read: 0 };
+    provider = {
+      ...twoStepMockProvider,
+      issue: async (...a) => {
+        n.issue++;
+        return twoStepMockProvider.issue(...a);
+      },
+      invoiceState: async (id) => {
+        n.read++;
+        return twoStepMockProvider.invoiceState(id);
+      },
+    };
+    return n;
+  }
+
+  for (const [name, e] of [
+    ['our own rate limit', new ProviderError('not_sent', 'rate')],
+    ['our own Redis', new ProviderError('not_sent')],
+  ] as const)
+    test(`a read ${name} refused (nothing asked) never sends a paid order to review`, async () => {
+      const o = await createCheckout(req);
+      await walk(o.orderId, ['landed', 'bridged']);
+      await mockControl.markPaid(o.invoiceId);
+      later();
+      provider = failing(e);
+      expect(await advanceOrder(o.orderId)).toBe('bridged');
+      expect(alerts).toEqual([]);
+      provider = twoStepMockProvider;
+      expect(await advanceOrder(o.orderId)).toBe('issued');
+    });
+  for (const [name, e] of [
+    ['a bad invoice id', new ProviderError('not_sent', 'validation', 'BAD_CARD_ID')],
+    ['no API key', new ProviderError('not_sent', 'unavailable', 'NO_API_KEY')],
+    ['a refused base URL', new ProviderError('not_sent', 'invalid_response')],
+  ] as const)
+    test(`a read that can never be sent (${name}) still reaches a person`, async () => {
+      const o = await createCheckout(req);
+      await walk(o.orderId, ['landed', 'bridged']);
+      later();
+      provider = failing(e);
+      expect(await advanceOrder(o.orderId)).toBe('review');
+      expect(alerts).toHaveLength(1);
+    });
+  test('card paid: the five-minute job issues it once', async () => {
+    const o = await unreadCard();
+    await mockControl.markPaid(o.invoiceId);
+    const n = counted();
+    await job();
+    await job();
+    expect(await status(o.orderId)).toBe('issued');
+    expect(n.issue).toBe(1);
+    expect(await getDb().select().from(cards).where(eq(cards.orderId, o.orderId))).toHaveLength(1);
+    const moves = (await auditOf(o.orderId)).filter((a) => a.fromStatus === 'review');
+    expect(moves.map((m) => [m.actor, m.toStatus])).toEqual([['worker', 'paid']]);
+    expect(alerts).toHaveLength(1);
+    expect((await runReconcile({ alert: false })).mismatches.filter((m) => m.orderId === o.orderId)).toEqual(
+      [],
+    );
+  });
+  test('top-up credited: fulfilled with its card order', async () => {
+    const { cardOrder, leg } = await unreadTopup();
+    await mockControl.payTopup(leg.invoiceId);
+    await mockControl.creditTopup(leg.invoiceId);
+    provider = twoStepMockProvider;
+    await job();
+    expect(await status(leg.orderId)).toBe('fulfilled');
+    expect(await status(cardOrder)).toBe('fulfilled');
+  });
+  test('top-up paid but not credited: says so, and still closes once it is credited', async () => {
+    const { leg } = await unreadTopup();
+    await mockControl.payTopup(leg.invoiceId);
+    provider = twoStepMockProvider;
+    await job();
+    expect(await reason(leg.orderId)).toBe('topup_not_credited');
+    await mockControl.creditTopup(leg.invoiceId);
+    await job();
+    expect(await status(leg.orderId)).toBe('fulfilled');
+  });
+  for (const [state, why] of [
+    ['failed', 'invoice_failed_after_bridge'],
+    ['expired', 'invoice_expired_after_bridge'],
+    ['open', 'invoice_unpaid_after_bridge'],
+  ] as const)
+    test(`the Provider answers ${state}: a person decides from then on, told once`, async () => {
+      const o = await unreadCard();
+      provider = { ...twoStepMockProvider, invoiceState: async () => state };
+      await job();
+      await job();
+      expect(await status(o.orderId)).toBe('review');
+      expect(await reason(o.orderId)).toBe(why);
+      expect(alerts).toHaveLength(2);
+      // paid later: a person may already be refunding, so the worker keeps out
+      await mockControl.markPaid(o.invoiceId);
+      const n = counted();
+      await job();
+      expect(await status(o.orderId)).toBe('review');
+      expect(n).toEqual({ issue: 0, read: 0 });
+    });
+  test('read as paid, then the issue is rejected: the team is told the new reason within the same hour', async () => {
+    const posts: string[] = [];
+    alertSettings.url = 'https://hooks.test/x';
+    alertSettings.fetch = async (_u, init) => {
+      posts.push(String(init.body));
+      return new Response('ok');
+    };
+    resetLocalAlertMarkers();
+    orderDeps.alert = sendAlert;
+    const o = await unreadCard();
+    provider = {
+      ...twoStepMockProvider,
+      invoiceState: async () => 'paid',
+      issue: async () => {
+        throw new ProviderError('rejected', 'validation', 'ISSUE_FAILED');
+      },
+    };
+    for (let i = 0; i < 3; i++) await job();
+    expect(await reason(o.orderId)).toBe('provider_rejected_issue');
+    expect(posts).toHaveLength(2);
+    expect(posts[0]).toContain('invoice_unreadable_after_bridge');
+    expect(posts[1]).toContain('provider_rejected_issue');
+  });
+  test('the alert for a new reason goes out before the reason is stored', async () => {
+    const o = await unreadCard();
+    provider = { ...twoStepMockProvider, invoiceState: async () => 'failed' };
+    let stored: string | null | undefined;
+    orderDeps.alert = async () => {
+      stored = await reason(o.orderId);
+      return true;
+    };
+    await job();
+    expect(stored).toBe('invoice_unreadable_after_bridge');
+    expect(await reason(o.orderId)).toBe('invoice_failed_after_bridge');
+  });
+  test('still unreadable: nothing moves and no alert repeats', async () => {
+    const o = await unreadCard();
+    const before = await getOrder(o.orderId);
+    for (let i = 0; i < 3; i++) await job();
+    expect(await getOrder(o.orderId)).toEqual(before);
+    expect(alerts).toHaveLength(1);
+  });
+  test('no owner refund while the worker may still issue: refused until the invoice is read', async () => {
+    const o = await unreadCard();
+    provider = { ...twoStepMockProvider, invoiceState: async () => 'failed' };
+    const plan = async () =>
+      provenRefund((await getOrder(o.orderId)) as OrderRow, await refundEvidence(o.orderId));
+    await expect(plan()).rejects.toThrow('still checks');
+    await job();
+    expect((await plan()).max).toBeGreaterThan(0n);
+  });
+  test('an order a person moved while the Provider was being read is left alone', async () => {
+    const o = await unreadCard();
+    await mockControl.markPaid(o.invoiceId);
+    // during the read the owner resolves it and it comes back to review for another reason
+    provider = {
+      ...twoStepMockProvider,
+      invoiceState: async () => {
+        if ((await reason(o.orderId)) === 'invoice_unreadable_after_bridge') {
+          await transition(o.orderId, 'review', 'paid', { actor: 'owner', reason: 'x' });
+          await transition(o.orderId, 'paid', 'review', {
+            actor: 'worker',
+            reason: 'provider_rejected_issue',
+          });
+        }
+        return 'paid';
+      },
+    };
+    expect(await advanceOrder(o.orderId)).toBe('review');
+    expect(await reason(o.orderId)).toBe('provider_rejected_issue');
+    expect(await getDb().select().from(cards).where(eq(cards.orderId, o.orderId))).toHaveLength(0);
+  });
+  test('each run reads a few orders only and takes turns, so one that stays unreadable blocks nobody', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      now = () => Date.now();
+      provider = twoStepMockProvider;
+      ids.push((await unreadCard(`r${i}@b.co`)).orderId);
+    }
+    const seen: string[][] = [];
+    const byInvoice = new Map<string, string>();
+    for (const id of ids) byInvoice.set((await getOrder(id))?.providerInvoiceId as string, id);
+    provider = {
+      ...twoStepMockProvider,
+      invoiceState: async (inv) => {
+        seen.at(-1)?.push(byInvoice.get(inv) as string);
+        throw outage;
+      },
+    };
+    for (let i = 0; i < 2; i++) {
+      seen.push([]);
+      await job();
+    }
+    expect(seen.map((s) => s.length)).toEqual([3, 3]);
+    expect(new Set(seen.flat())).toEqual(new Set(ids));
+  });
+  test('the worker needs the paid invoice as proof to leave review', () => {
+    expect(() => assertTransition('review', 'paid', 'worker')).toThrow('owner only');
+    expect(() => assertTransition('review', 'paid', 'worker', { invoicePaid: true })).not.toThrow();
+    expect(() => assertTransition('review', 'fulfilled', 'worker', { invoicePaid: true })).toThrow(
+      'owner only',
+    );
+  });
+});
+
+describe('a paid order waiting for its izipay card while izipay cannot be read', () => {
+  type Answer = 'down' | 'balance' | string;
+  /** The real adapter over a fake fetch: `answer` is izipay's issue_status, a 503, or a balance-funded card. */
+  let answer: Answer;
+  const reads = async (id: string, answers: Answer[]) => {
+    const seen: (string | null)[] = [];
+    for (const a of answers) {
+      answer = a;
+      seen.push(await advanceOrder(id));
+    }
+    return seen;
+  };
+  async function paidCard() {
+    const o = await createCheckout(req);
+    await walk(o.orderId, ['landed', 'bridged', 'paid']);
+    Object.assign(httpSettings, {
+      baseUrl: () => 'https://izipay.me/api/v1',
+      apiKey: () => 'izpk_live_not_a_real_key',
+      apiSecret: () => 'izps_not_a_real_secret',
+      liveWrites: () => true,
+      fetch: async (url: string, init: RequestInit) => {
+        expect(init.method).toBe('GET');
+        if (answer === 'down') return new Response('{}', { status: 503 });
+        const data = {
+          card_id: new URL(url).pathname.split('/').at(-1),
+          issue_status: answer === 'balance' ? 'issued' : answer,
+          ...(answer === 'balance' ? { funded_from: 'balance' } : {}),
+        };
+        return new Response(JSON.stringify({ success: true, data }));
+      },
+    });
+    provider = izipayProvider;
+    return o.orderId;
+  }
+  const cardsOf = (id: string) => getDb().select().from(cards).where(eq(cards.orderId, id));
+
+  test('failed reads use no issue attempt: still paid, then one card once izipay answers', async () => {
+    const id = await paidCard();
+    expect(await reads(id, ['paid_pending_issue', 'down', 'down', 'down', 'issued'])).toEqual([
+      'paid',
+      'paid',
+      'paid',
+      'paid',
+      'issued',
+    ]);
+    expect(await cardsOf(id)).toHaveLength(1);
+    expect(alerts).toEqual([]);
+  }, 30_000);
+  test('down for 30 minutes: review with one alert, and the five-minute job finishes it', async () => {
+    const id = await paidCard();
+    now = () => Date.now() + (orderSettings.stuckSec + 60) * 1000;
+    expect(await reads(id, ['down', 'down'])).toEqual(['review', 'review']);
+    expect((await getOrder(id))?.reviewReason).toBe('invoice_unreadable_after_bridge');
+    expect(alerts).toHaveLength(1);
+    answer = 'issued';
+    const { runSettlementJob } = await import('../settlement/jobs');
+    await runSettlementJob({ name: 'settlement-relay-refunds' });
+    expect(await status(id)).toBe('issued');
+    expect(await cardsOf(id)).toHaveLength(1);
+  }, 30_000);
+  test('an answer that was read and refused still counts: a person looks after two', async () => {
+    const id = await paidCard();
+    expect(await reads(id, ['balance', 'balance'])).toEqual(['paid', 'review']);
+    expect((await getOrder(id))?.reviewReason).toBe('provider_issue_failed');
+    expect(await cardsOf(id)).toHaveLength(0);
+  }, 30_000);
 });
 
 /** Turns a built order into an ETH one (the pay unit and the amounts; the calls are not read here). */

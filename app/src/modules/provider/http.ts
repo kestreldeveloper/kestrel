@@ -77,13 +77,19 @@ export async function providerRequest(
 ): Promise<unknown> {
   const apiKey = httpSettings.apiKey();
   const apiSecret = httpSettings.apiSecret();
-  if (!apiKey || !apiSecret) throw new ProviderError('not_sent', 'unavailable');
+  if (!apiKey || !apiSecret) throw new ProviderError('not_sent', 'unavailable', 'NO_API_KEY');
+  let base: URL;
+  try {
+    base = new URL(httpSettings.baseUrl());
+  } catch {
+    // a setup problem, never "try again" like the Redis failures below
+    throw new ProviderError('not_sent', 'invalid_response', 'BAD_BASE_URL');
+  }
   const redis = getRedis();
   let url: string;
   let timestamp = '';
   let signature = '';
   try {
-    const base = new URL(httpSettings.baseUrl());
     if (!baseAllowed(base, { nodeEnv: config.NODE_ENV, chainId: config.CHAIN_ID }))
       throw new ProviderError('not_sent', 'invalid_response');
     const prefix = base.pathname.replace(/\/+$/, '');

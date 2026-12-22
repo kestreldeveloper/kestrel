@@ -127,6 +127,8 @@ export interface CardProvider {
    */
   holdIssues?(idemKeys: string[], client?: IssueClient): Promise<() => Promise<void>>;
   invoiceState(invoiceId: string): Promise<InvoiceState>;
+  /** True when `issue` only reads (the Provider issues on payment): a failed one asked for nothing. */
+  readonly issueReadsOnly?: boolean;
   /** A no-op when the Provider issues on payment; idempotent on idemKey either way. */
   issue(invoiceId: string, idemKey: string): Promise<{ cardId: string }>;
   status(cardId: string): Promise<{ status: CardStatus; last4: string | null }>;

@@ -1,5 +1,6 @@
 import { encodeFunctionData, erc20Abi, getAddress, type Hex, hashTypedData, zeroAddress } from 'viem';
 import type { OrderRow } from './repository';
+import { RECHECKED_REVIEWS } from './states';
 
 // Owner refund plan for orders in review (spec sections 3, 6, 11). This builds TEXT ONLY: the exact refund and the
 // unsigned Safe transaction for the owners to propose and sign in their own Safe tool. Nothing here signs or sends.
@@ -95,6 +96,12 @@ export function provenRefund(
   if (ev.refunded) throw new RefundRefused('a refund is already on the ledger');
   if (ev.invoiceState === null)
     throw new RefundRefused('the Provider invoice could not be read; it may already be paid');
+  // the worker moves this order on as soon as it reads the invoice as paid (a top-up: credited); once it reads anything
+  // else it says so in the review reason and leaves the order to the owner, and only then is a refund safe
+  if (RECHECKED_REVIEWS.has(order.reviewReason) && ev.invoiceState !== 'paid')
+    throw new RefundRefused(
+      'the worker still checks this order with the Provider and may still deliver it; try again when the review reason has changed',
+    );
   if (ev.invoiceState === 'paid')
     throw new RefundRefused('the Provider invoice is paid: deliver the card (markDelivered), do not refund');
   // MON-L2: while the Relay route is open it may still deliver or refund on its own (the buyer would be paid twice)
