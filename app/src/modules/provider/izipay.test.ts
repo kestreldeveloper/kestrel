@@ -201,10 +201,12 @@ describe('izipay adapter against the recorded-response mock', () => {
     await rejects(izipayProvider.issue(inv.invoiceId, key), 'rejected', 'INVOICE_NOT_PAID');
     await mock.control.pay(inv.invoiceId);
     expect(await izipayProvider.invoiceState(inv.invoiceId)).toBe('paid');
-    expect(await izipayProvider.issue(inv.invoiceId, key)).toEqual({ cardId: inv.invoiceId });
+    // paid but not made yet (izipay takes 30 to 90 s): there is no card to report, and the read costs no attempt
+    await rejects(izipayProvider.issue(inv.invoiceId, key), 'not_sent', 'NOT_ISSUED_YET');
     await rejects(izipayProvider.issue(inv.invoiceId, 'ord_other'), 'rejected', 'CARD_REF_MISMATCH');
     expect(await izipayProvider.status(inv.invoiceId)).toEqual({ status: 'pending', last4: null });
     await mock.control.issue(inv.invoiceId);
+    expect(await izipayProvider.issue(inv.invoiceId, key)).toEqual({ cardId: inv.invoiceId });
     const s = await izipayProvider.status(inv.invoiceId);
     expect(s.status).toBe('delivered');
     expect(s.last4).toMatch(/^\d{4}$/);
@@ -486,8 +488,8 @@ describe('card numbers and codes stay in memory', () => {
       const key = idem();
       const inv = await izipayProvider.createInvoice(req(key));
       await mock.control.pay(inv.invoiceId);
-      await izipayProvider.issue(inv.invoiceId, key);
       await mock.control.issue(inv.invoiceId);
+      await izipayProvider.issue(inv.invoiceId, key);
       const d = await izipayCardDetails(inv.invoiceId);
       expect(d.number).toMatch(PAN_SHAPED);
       expect(d.cvv).toMatch(/^\d{3}$/);

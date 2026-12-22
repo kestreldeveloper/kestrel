@@ -36,8 +36,8 @@ import {
 //                    pay_currency usdtbsc}: izipay answers pending_payment with a per-card USDT invoice on BNB Chain.
 //                    Kestrel's invoice id IS the izipay card id (every later read is GET /cards/{id}).
 //   invoiceState  -> GET /cards/{id} issue_status (pending_payment open, paid_pending_issue or issued paid).
-//   issue         -> no call that moves money: izipay issues on payment; checks the card is paid and its
-//                    client_card_ref is this order.
+//   issue         -> no call that moves money: izipay issues on payment; checks the card exists and its
+//                    client_card_ref is this order (paid but not made yet: not_sent, asked again later).
 //   status        -> GET /cards/{id} (issued -> delivered with last 4).
 //   resend, cancel-> izipay has no such calls; both refuse (cancel after issue: ALREADY_DELIVERED).
 // The issue invoice pays izipay's issue fee only. The card's face value is a SECOND izipay invoice (a top-up), which
@@ -220,7 +220,11 @@ export const izipayProvider: CardProvider = {
     const { card } = await readCard(invoiceId);
     if (card.clientRef !== null && card.clientRef !== idemKey)
       throw new ProviderError('rejected', 'validation', 'CARD_REF_MISMATCH');
-    if (card.issue === 'issued' || card.issue === 'paid') return { cardId: invoiceId };
+    if (card.issue === 'issued') return { cardId: invoiceId };
+    // paid_pending_issue: izipay has the payment and is still making the card (30 to 90 s, and it can still fail). This
+    // was only a read, so it costs no attempt: the order stays `paid`, the sweep looks again, and one that never gets
+    // its card raises the stuck-order alert (settlement/reconcile.ts).
+    if (card.issue === 'paid') throw new ProviderError('not_sent', 'unavailable', 'NOT_ISSUED_YET');
     if (card.issue === 'failed') throw new ProviderError('rejected', 'validation', 'ISSUE_FAILED');
     if (card.issue === 'pending_payment' || card.issue === 'expired')
       throw new ProviderError('rejected', 'validation', 'INVOICE_NOT_PAID');

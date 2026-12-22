@@ -21,6 +21,7 @@ import {
   cards,
   ledgerEntries,
   type OrderStatus,
+  orders,
   providerEvents,
   receipts as receiptsTable,
   refunds,
@@ -1036,6 +1037,35 @@ describe('advance: paid (issue)', () => {
     expect(await advanceOrder(f.order.orderId)).toBe('review');
     expect(issueCalls.length).toBe(1);
     expect((await getOrder(f.order.orderId))?.reviewReason).toBe('provider_rejected_issue');
+  });
+  test('a two-step card the Provider is still making stays paid, with no card and no attempt used, until it exists', async () => {
+    const f = await paid();
+    await getDb().update(orders).set({ topupRequired: true }).where(eq(orders.id, f.order.orderId));
+    let made = false;
+    issueImpl = async (inv, key) => {
+      if (!made) throw new ProviderError('not_sent', 'unavailable', 'NOT_ISSUED_YET');
+      return mockProvider.issue(inv, key);
+    };
+    // more looks than the two attempts an order has
+    for (let i = 0; i < 4; i++) expect(await advanceOrder(f.order.orderId)).toBe('paid');
+    expect((await getOrder(f.order.orderId))?.issueAttempts).toBe(0);
+    expect((await getDb().select().from(cards)).length).toBe(0);
+    made = true;
+    expect(await advanceOrder(f.order.orderId)).toBe('issued');
+    expect((await getDb().select().from(cards)).length).toBe(1);
+  });
+  test('a two-step card whose making fails after payment goes to review, never to issued', async () => {
+    const f = await paid();
+    await getDb().update(orders).set({ topupRequired: true }).where(eq(orders.id, f.order.orderId));
+    issueImpl = async () => {
+      throw new ProviderError('not_sent', 'unavailable', 'NOT_ISSUED_YET');
+    };
+    expect(await advanceOrder(f.order.orderId)).toBe('paid');
+    issueImpl = async () => {
+      throw new ProviderError('rejected', 'validation', 'ISSUE_FAILED');
+    };
+    expect(await advanceOrder(f.order.orderId)).toBe('review');
+    expect((await getDb().select().from(cards)).length).toBe(0);
   });
   test('a call that never left (not_sent) does not use up an attempt', async () => {
     const f = await paid();
