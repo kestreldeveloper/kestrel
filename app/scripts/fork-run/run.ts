@@ -85,7 +85,7 @@ async function deploy(area: string, what: string, name: string, args: unknown[])
 }
 
 /**
- * VerifyDeploy.s.sol as is against the fork (the same script and command as README Deploy step 4). Its block numbers
+ * VerifyDeploy.s.sol as is against the fork (the same script and command as contracts/README.md Deploy step 4). Its block numbers
  * come from ArbSys on 4663 (ChainBlock.current()), the numbering eth_getLogs uses, so no wrapper is needed.
  */
 async function verify(area: string, what: string, record: string, expected: string) {

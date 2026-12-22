@@ -18,6 +18,8 @@ TypeScript `cardMicros` pin refused a bigint, so the SDK README's own call refus
 re-score of the same commit found the L-7 fix incomplete (a deployment record whose block points after the deploy).
 All three are fixed in the tree after it, each with a test that failed on `e8a18f5`.
 Nothing here is a third-party guarantee.
+Scope of the automated reviews: `contracts/src`, `app/`, `sdk/`, `sdk-python/`, the shared decode code and `.github/`.
+`web/` was outside one report's scope, and third-party code in `contracts/lib` was not reviewed.
 
 ## Contracts
 
@@ -367,7 +369,7 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
 
 ## Card top-up payments (API)
 
-A two-step card (README, Order flow) is a card order plus one top-up order per payment onto the card
+A two-step card (`app/README.md`, Order flow) is a card order plus one top-up order per payment onto the card
 (`app/src/modules/checkout/card-topup.ts`). An issued card stays open for top-ups with no deadline and no attempt cap;
 after the first (the face value) its payer may top it up again any number of times.
 
