@@ -16,7 +16,7 @@ import { AppError } from '../../lib/errors';
 import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeBulkBatch } from '../../shared/decode';
 import { assertQuoteIsSafe, depositoryAbi, QuoteRefused } from '../checkout/guard';
-import { batchHash, checkoutSettings, kestrelFee } from '../checkout/service';
+import { batchHash, checkoutSettings, invoiceMicros, kestrelFee, relayCap } from '../checkout/service';
 import { saveRecipient } from '../delivery/service';
 import { cardCountryAllowed } from '../fraud/geofence';
 import { isSanctioned } from '../fraud/sanctions';
@@ -376,7 +376,8 @@ type BuiltRow = PaymentRow & {
   deposit: { to: `0x${string}`; data: Hex; value: string };
   amountInN: bigint;
   feeN: bigint;
-  quoteWholesale: bigint;
+  /** What this row's invoice charges, USD micros (a two-step Provider: the issue invoice only). */
+  owedMicros: bigint;
   maxInMicros: bigint;
   relayRequestId: string;
   invoiceId: string;
@@ -509,6 +510,7 @@ async function buildRows(
   progress: { invoices: number },
 ): Promise<BuiltRow[]> {
   const provider = getProvider();
+  const twoStep = provider.faceValue === 'topup';
   const now = batchSettings.now();
   const out: BuiltRow[] = [];
   for (const r of rows) {
@@ -516,6 +518,7 @@ async function buildRows(
     const productId = r.productId as string;
     const email = decryptEmail(r.emailEnc as string, b.id, r.rowNo);
     const quote = await provider.quote(productId, r.amountMicros);
+    if (twoStep && !quote.legs) throw new ProviderError('unknown', 'invalid_response', 'NO_LEGS');
     progress.invoices++;
     const invoice = await provider.createInvoice({
       productId,
@@ -526,10 +529,11 @@ async function buildRows(
     });
     if (invoice.expiresAt.getTime() - now < config.MIN_INVOICE_LEFT_SEC * 1000)
       throw new AppError('CONFLICT', 'A card invoice expires too soon. Please start the payment again.');
-    const maxInMicros =
-      quote.wholesaleMicros +
-      config.RELAY_MAX_FEE_MICROS +
-      (quote.wholesaleMicros * BigInt(config.RELAY_MAX_FEE_BPS)) / 10_000n;
+    // two-step: this payment is the issue invoice only, as in checkout/service.ts; the face value is a second payment
+    const owedMicros = twoStep ? invoiceMicros(invoice) : quote.wholesaleMicros;
+    if (twoStep && owedMicros > (quote.legs?.issueMicros ?? 0n) + 1_000_000n)
+      throw new ProviderError('rejected', 'validation', 'INVOICE_ABOVE_QUOTE');
+    const maxInMicros = relayCap(owedMicros);
     const relayQuote = await quoteInvoicePay({
       user: buyer,
       recipient: invoice.payAddress,
@@ -565,10 +569,10 @@ async function buildRows(
       amountInN: checked.amountIn,
       kestrelFeeMicros: fee.toString(),
       feeN: fee,
-      providerFeeMicros: quote.feeMicros.toString(),
+      providerFeeMicros: (twoStep ? owedMicros : quote.feeMicros).toString(),
       depository: checked.depository,
       deposit: { to: checked.deposit.to, data: checked.deposit.data, value: '0' },
-      quoteWholesale: quote.wholesaleMicros,
+      owedMicros,
       maxInMicros,
       relayRequestId: checked.requestId,
       invoiceId: invoice.invoiceId,
@@ -671,7 +675,7 @@ async function recordPayment(
         productId: r.productId,
         amountMicros: r.amountN,
         providerFeeMicros: BigInt(r.providerFeeMicros),
-        relayFeeMicros: inMicros > r.quoteWholesale ? inMicros - r.quoteWholesale : 0n,
+        relayFeeMicros: inMicros > r.owedMicros ? inMicros - r.owedMicros : 0n,
         kestrelFeeMicros: r.feeN,
         amountIn: inMicros,
         maxTotalMicros: r.maxInMicros + r.feeN,

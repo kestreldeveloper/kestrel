@@ -23,12 +23,13 @@ import { authSettings } from '../auth/service';
 import { type StepUpSigner, signOwnerAction } from '../auth/stepup.testkit';
 import { depositoryEventsAbi } from '../checkout/contract';
 import { depositoryAbi } from '../checkout/guard';
-import { checkoutSettings } from '../checkout/service';
+import { checkoutSettings, relayCap } from '../checkout/service';
 import { advanceOrder, orderDeps } from '../orders/advance';
 import type { ReceiptView } from '../orders/landed';
 import { updateCardStatus } from '../orders/repository';
 import { closeOrdersQueue } from '../orders/worker';
-import { mockControl } from '../provider/mock';
+import { getProvider } from '../provider';
+import { mockControl, mockProvider, twoStepMockProvider } from '../provider/mock';
 import { type RelayQuote, RelayQuoteResponse, relayDeps } from '../relay/client';
 import { webhookKeySettings } from '../webhooks/crypto';
 import { type EmitJob, webhookDeps } from '../webhooks/events';
@@ -476,6 +477,85 @@ describe('bulk batches', () => {
     );
     expect(rep.text).toMatch(/,delivered,,4821,/);
     expect((await get(`/v1/orgs/${o.orgId}/batches`, o.token)).body.batches).toHaveLength(1);
+  });
+
+  describe('two-step Provider: the batch pays the issue invoice only', () => {
+    const single = { ...mockProvider };
+    const ONE = ['product,amount,recipient_email', 'visa-us-virtual,60,ana@example.com'].join('\r\n');
+    beforeEach(() => {
+      expect(getProvider()).toBe(mockProvider);
+      Object.assign(mockProvider, twoStepMockProvider);
+    });
+    afterEach(() => {
+      for (const k of ['faceValue', 'topupInvoice', 'topupState'] as const) delete mockProvider[k];
+      Object.assign(mockProvider, single);
+    });
+    /** Relay asks `overMicros` above what the invoice receives. */
+    const relayAsks = (overMicros: bigint) => {
+      relayDeps.fetch = async (_url, init) => {
+        const b = JSON.parse(String(init?.body));
+        const out = BigInt(b.amount);
+        const amountIn = out / 10n ** 12n + overMicros;
+        return new Response(
+          JSON.stringify(quoteFor({ buyer: b.user, recipient: b.recipient, outUnits: out, amountIn })),
+          { status: 200 },
+        );
+      };
+    };
+    const payOne = async () => {
+      const o = await newOrg();
+      const up = await upload(o.orgId, ONE, o.token);
+      const batchId = up.body.batch.batchId as string;
+      await post(`/v1/orgs/${o.orgId}/batches/${batchId}/approval`, {}, o.token);
+      const pay = await post(
+        `/v1/orgs/${o.orgId}/batches/${batchId}/pay`,
+        { buyer: BUYER, atomic: true },
+        o.token,
+      );
+      return { ...o, batchId, pay };
+    };
+
+    test('a Relay quote far above the issue invoice is refused, though it is below issue plus top-up', async () => {
+      relayAsks(20_000_000n); // 30 USD to pay a 10 USD invoice; the card with its top-up costs about 71.60
+      const { pay } = await payOne();
+      expect(pay.status).toBe(502);
+      expect(pay.body.error.message).toContain('did not pass our checks');
+      expect(await getDb().select().from(orders)).toHaveLength(0);
+    });
+
+    test('the fees and the cap on record come from the issue invoice, and the total adds up', async () => {
+      relayAsks(40_000n);
+      const { pay, orgId, batchId, token } = await payOne();
+      expect(pay.status).toBe(200);
+      const [o] = await getDb().select().from(orders);
+      if (!o) throw new Error('no order');
+      expect(o).toMatchObject({
+        topupRequired: true,
+        amountMicros: 60_000_000n,
+        amountIn: 10_040_000n,
+        providerFeeMicros: 10_000_000n,
+        relayFeeMicros: 40_000n,
+        maxTotalMicros: relayCap(10_000_000n) + o.kestrelFeeMicros,
+      });
+      // what left the wallet is the invoice, Relay's fee and the Kestrel fee, in the answer and in the stored copy
+      expect(BigInt(pay.body.total)).toBe(o.providerFeeMicros + o.relayFeeMicros + o.kestrelFeeMicros);
+      expect(pay.body.rows[0].providerFeeMicros).toBe('10000000');
+      const again = await get(`/v1/orgs/${orgId}/batches/${batchId}`, token);
+      expect(again.text).toContain('"providerFeeMicros":"10000000"');
+    });
+
+    test('an issue invoice above the quoted issue fee is refused', async () => {
+      relayAsks(40_000n);
+      const create = twoStepMockProvider.createInvoice;
+      mockProvider.createInvoice = async (r) => ({
+        ...(await create(r)),
+        payAmount: 11_000_001n * 10n ** 12n,
+      });
+      const { pay } = await payOne();
+      expect(pay.status).toBe(400);
+      expect(pay.body.error.message).toContain('refused a card');
+      expect(await getDb().select().from(orders)).toHaveLength(0);
+    });
   });
 
   test('invalid rows keep the batch building; the same rows again refresh it; a paid batch cannot be re-uploaded', async () => {
