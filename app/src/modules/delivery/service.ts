@@ -13,6 +13,7 @@ import { emailHashOf } from '../batches/rows';
 import { type CardDetails, getProvider, ProviderError } from '../provider';
 import { linkToken, mac, openEmail, sameText, sealEmail } from './crypto';
 import { mailConfigured, sendMail } from './mailer';
+import { cardCodeMail, cardReadyMail } from './templates';
 
 // How a recipient gets their card. Once the card is loaded, the worker emails them a private link (no card number in
 // it). On the page they confirm the address and get a 6-digit code at that same address; the code opens a 15-minute
@@ -72,7 +73,13 @@ export async function sendCardLinks(): Promise<number> {
   let sent = 0;
   try {
     const due = await db
-      .select({ orderId: cardLinks.orderId, emailEnc: cardLinks.emailEnc, attempts: cardLinks.attempts })
+      .select({
+        orderId: cardLinks.orderId,
+        emailEnc: cardLinks.emailEnc,
+        attempts: cardLinks.attempts,
+        productId: cards.productId,
+        amountMicros: cards.amountMicros,
+      })
       .from(cardLinks)
       .innerJoin(orders, eq(orders.id, cardLinks.orderId))
       .innerJoin(cards, eq(cards.orderId, cardLinks.orderId))
@@ -90,18 +97,16 @@ export async function sendCardLinks(): Promise<number> {
     for (const r of due) {
       const attempts = r.attempts + 1;
       try {
+        const to = openEmail(r.emailEnc as string, r.orderId);
         await sendMail({
-          to: openEmail(r.emailEnc as string, r.orderId),
-          subject: 'Your prepaid card is ready',
-          text: [
-            'Someone sent you a prepaid card through Kestrel.',
-            '',
-            'Open your card:',
-            cardLink(r.orderId),
-            '',
-            'We will email you a 6-digit code before we show the card. Keep this link private.',
-            'Kestrel never asks for your card number, a password or a wallet key.',
-          ].join('\n'),
+          to,
+          ...cardReadyMail({
+            orderId: r.orderId,
+            email: to,
+            productId: r.productId,
+            amountMicros: r.amountMicros,
+            link: cardLink(r.orderId),
+          }),
           // a retry after a lost answer is not a second email
           idemKey: `card-link/${r.orderId}`,
         });
@@ -183,15 +188,7 @@ export async function sendCode(orderId: string, token: string, email: string): P
     .expire(codeKey(orderId), CODE_TTL_SEC)
     .exec();
   try {
-    await sendMail({
-      to: email.trim().toLowerCase(),
-      subject: 'Your Kestrel card code',
-      text: [
-        `Your code is ${code}. It works for 10 minutes.`,
-        '',
-        'Enter it only on the card page you opened from our email. If you did not ask for it, ignore this message.',
-      ].join('\n'),
-    });
+    await sendMail({ to: email.trim().toLowerCase(), ...cardCodeMail(code) });
   } catch (err) {
     await redis.del(codeKey(orderId));
     logger.warn({ orderId, err: (err as Error).message }, 'card code not sent');

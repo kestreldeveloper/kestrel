@@ -9,6 +9,58 @@ export function readCardLink(hash: string): { orderId: string; token: string } |
 }
 
 const grouped = (n: string) => n.replace(/(\d{4})(?=\d)/g, "$1 ");
+const expiry = (d: CardDetails) => `${d.expMonth}/${d.expYear.slice(-2)}`;
+const fields = (d: CardDetails): [string, string][] => [
+  ["card number", d.number],
+  ["expiry date", expiry(d)],
+  ["security code", d.cvv],
+];
+const network = (productId: string) =>
+  /mastercard/i.test(productId) ? "Mastercard" : /visa/i.test(productId) ? "VISA" : "";
+const dollars = (micros: string) =>
+  (Number(micros) / 1e6).toLocaleString("en-US", { style: "currency", currency: "USD" });
+
+/** The card as a card. Until it is opened every figure is a dot, and a screen reader skips it. */
+export function CardFace({
+  card,
+  details,
+}: {
+  card: OpenedCard["card"] | null;
+  details: CardDetails | null;
+}) {
+  return (
+    <dl className="live-card own-card" aria-hidden={details ? undefined : true}>
+      <div className="own-card-brand">
+        <img src="/brand/kestrel-icon.png" alt="" width="64" height="64" />
+        <span>kestrel</span>
+        <small>Prepaid</small>
+      </div>
+      <img className="own-card-chip" src="/assets/5WG7N5HA4rBuaonFVfti8G7TxE.png" alt="" />
+      <div className="own-card-number">
+        <dt className="sr-only">Card number</dt>
+        <dd className="mono">{details ? grouped(details.number) : "•••• •••• •••• ••••"}</dd>
+      </div>
+      <div className="own-card-row">
+        <div>
+          <dt>Expires</dt>
+          <dd className="mono">{details ? expiry(details) : "••/••"}</dd>
+        </div>
+        <div>
+          <dt>Security code</dt>
+          <dd className="mono">{details?.cvv ?? "•••"}</dd>
+        </div>
+        {card && (
+          <div>
+            <dt>Loaded</dt>
+            <dd className="mono">{dollars(card.amountMicros)}</dd>
+          </div>
+        )}
+        {card && <b>{network(card.productId)}</b>}
+      </div>
+    </dl>
+  );
+}
+
 const asError = (e: unknown) => (e instanceof Error ? e : new Error("Something went wrong."));
 
 /** The recipient's private card page: own address, emailed code, then the card. Nothing is kept in the browser. */
@@ -21,7 +73,7 @@ export function CardLink() {
   const [details, setDetails] = useState<CardDetails | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState("");
 
   useEffect(() => {
     const read = () => setLink(readCardLink(window.location.hash));
@@ -83,6 +135,7 @@ export function CardLink() {
       const o = await api.cardLinkOpen({ ...link, code: code.trim() });
       setOpened(o);
       setDetails(await api.cardLinkDetails(o.session));
+      setCopied("");
     });
   };
 
@@ -90,36 +143,30 @@ export function CardLink() {
     <div className="page narrow">
       <h1>Your card</h1>
       {error && <ErrorBox error={error} />}
+      {!details && <CardFace card={opened?.card ?? null} details={null} />}
       {opened && details ? (
         <>
-          <dl className="live-card">
-            <div>
-              <dt>Card number</dt>
-              <dd className="mono">{grouped(details.number)}</dd>
-            </div>
-            <div>
-              <dt>Expires</dt>
-              <dd className="mono">
-                {details.expMonth}/{details.expYear.slice(-2)}
-              </dd>
-            </div>
-            <div>
-              <dt>Security code</dt>
-              <dd className="mono">{details.cvv}</dd>
-            </div>
-          </dl>
-          <button
-            type="button"
-            className="k-button"
-            onClick={() =>
-              void run(async () => {
-                await navigator.clipboard.writeText(details.number);
-                setCopied(true);
-              })
-            }
-          >
-            {copied ? "Card number copied" : "Copy card number"}
-          </button>
+          <CardFace card={opened.card} details={details} />
+          <div className="own-card-copy">
+            {fields(details).map(([label, value]) => (
+              <button
+                key={label}
+                type="button"
+                className="k-button"
+                onClick={() =>
+                  void run(async () => {
+                    await navigator.clipboard.writeText(value);
+                    setCopied(label);
+                  })
+                }
+              >
+                {copied === label ? "Copied" : `Copy ${label}`}
+              </button>
+            ))}
+          </div>
+          <p className="sr-only" role="status">
+            {copied ? `Copied the ${copied}.` : ""}
+          </p>
           <p>
             Use it for online purchases. If a shop asks for a verification code, the card provider
             emails it to you.

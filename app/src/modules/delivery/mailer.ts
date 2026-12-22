@@ -2,7 +2,7 @@ import { config, secrets } from '../../config';
 
 // Mail through Resend's HTTP API. Errors carry a status only: never the address, the link or a code.
 
-export type Mail = { to: string; subject: string; text: string; idemKey?: string };
+export type Mail = { to: string; subject: string; text: string; html: string; idemKey?: string };
 
 export class MailError extends Error {}
 
@@ -28,7 +28,13 @@ export async function sendMail(m: Mail): Promise<void> {
         'content-type': 'application/json',
         ...(m.idemKey ? { 'idempotency-key': m.idemKey } : {}),
       },
-      body: JSON.stringify({ from: mailSettings.from(), to: [m.to], subject: m.subject, text: m.text }),
+      body: JSON.stringify({
+        from: mailSettings.from(),
+        to: [m.to],
+        subject: m.subject,
+        text: m.text,
+        html: m.html,
+      }),
       signal: AbortSignal.timeout(mailSettings.timeoutMs),
     });
   } catch {

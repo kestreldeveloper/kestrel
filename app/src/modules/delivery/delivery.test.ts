@@ -12,12 +12,13 @@ import { getProvider } from '../provider';
 import { linkToken } from './crypto';
 import { mailSettings } from './mailer';
 import { CODE_TRIES, cardLink, deliverySettings, saveRecipient, sendCardLinks } from './service';
+import { cardCodeMail, cardReadyMail } from './templates';
 
 const EMAIL = 'recipient@example.com';
 const CARD = { number: '4000000000004242', expMonth: '12', expYear: '2030', cvv: '123' };
 const saved = { mail: { ...mailSettings }, key: batchKeySettings.key, delivery: { ...deliverySettings } };
 const realDetails = getProvider().details;
-type Sent = { to: string[]; subject: string; text: string; idem: string | undefined };
+type Sent = { to: string[]; subject: string; text: string; html: string; idem: string | undefined };
 let mails: Sent[] = [];
 let mailStatus = 200;
 let detailCalls = 0;
@@ -121,7 +122,16 @@ describe('sending the private link', () => {
     expect(mails).toHaveLength(1);
     expect(mails[0]?.to).toEqual([EMAIL]);
     expect(mails[0]?.text).toContain(cardLink(ready));
-    expect(mails[0]?.text).not.toContain('4242');
+    const mail = mails[0] as Sent;
+    // both versions carry the link, the amount and the network, and never a card digit
+    for (const body of [mail.text, mail.html]) {
+      expect(body).toContain(cardLink(ready));
+      expect(body).toContain('$50.00 prepaid Visa');
+      expect(body).toContain(`${EMAIL} was entered at checkout`);
+      expect(body).not.toContain('4242');
+      expect(body).not.toMatch(/someone sent you/i);
+    }
+    expect(mail.subject).toBe('Kestrel order complete: your Visa card is ready');
     // the secret is behind '#', so it is never part of a request line
     expect(new URL(cardLink(ready)).pathname + new URL(cardLink(ready)).search).toBe('/card');
     const row = await linkRow(ready);
@@ -147,6 +157,39 @@ describe('sending the private link', () => {
     await sendCardLinks();
     expect((await linkRow(o))?.emailEnc).toBeNull();
     expect(mails).toHaveLength(0);
+  });
+});
+
+describe('what the emails say', () => {
+  test('an address with markup in it is shown as text', () => {
+    const mail = cardReadyMail({
+      orderId: id(),
+      email: `"<img src=x>'&"@example.com`,
+      productId: 'mastercard_online',
+      amountMicros: 5_250_000n,
+      link: 'https://get-kestrel.com/card#ord_1.token',
+    });
+    expect(mail.html).not.toContain('<img src=x>');
+    expect(mail.html).toContain('&#60;img src=x&#62;');
+    expect(mail.html).toContain('$5.25 prepaid Mastercard');
+  });
+  test('a product we have no name for is still a card', () => {
+    const mail = cardReadyMail({
+      orderId: id(),
+      email: EMAIL,
+      productId: 'other_online',
+      amountMicros: 5_000_000n,
+      link: 'https://get-kestrel.com/card#ord_1.token',
+    });
+    expect(mail.subject).toBe('Kestrel order complete: your prepaid card is ready');
+    expect(mail.text).toContain('The $5.00 prepaid card ordered on Kestrel');
+  });
+  test('the code email has the code in both versions, and images come from our own site only', () => {
+    const mail = cardCodeMail('012345');
+    expect(mail.text).toContain('012345');
+    expect(mail.html).toContain('>012345<');
+    for (const [, src] of mail.html.matchAll(/src="([^"]+)"/g))
+      expect(src?.startsWith(`${config.CARD_LINK_ORIGIN}/brand/`)).toBe(true);
   });
 });
 
