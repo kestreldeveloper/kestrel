@@ -1,8 +1,8 @@
 {
   "chainId": 4663,
   "kestrel": {
-    "KestrelCheckout": "",
-    "ReceiptAnchor": ""
+    "KestrelCheckout": "0xec35b1C658700EEA457bf7a32717601Ab6972169",
+    "ReceiptAnchor": "0x37023035AF54AA9Aeefc9B406602bD514d6AC292"
   },
   "external": {
     "USDG": "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168",

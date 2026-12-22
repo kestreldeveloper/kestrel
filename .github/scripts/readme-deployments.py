@@ -29,6 +29,10 @@ FILE_CHAIN = {"mainnet": 4663, "testnet": 46630}
 NAMES = {4663: "Robinhood Chain", 46630: "Robinhood Chain testnet"}
 ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
 LOCAL_CHAINS = {31337}
+EXPLORERS = {4663: "https://robinhoodchain.blockscout.com/address/"}
+SOURCIFY = "https://repo.sourcify.dev/{chain}/{address}"
+# Our own contracts have their source on Sourcify; the Safes are standard Safe proxies.
+OWN = {"KestrelCheckout", "ReceiptAnchor"}
 
 
 ROWS = (("KestrelCheckout", "checkout"), ("ReceiptAnchor", "anchor"), ("Owner Safe", "owner"), ("Fee Safe", "feeSafe"))
@@ -64,13 +68,15 @@ def section(chain, path, d):
         f"**{name} (`{chain}`)**, deployed at block {int(d['block']):,}. "
         f"Every address is in [`{rel}`]({rel}).",
         "",
-        "| Contract | Address |",
-        "| --- | --- |",
+        "| Contract | Address | Verified source |",
+        "| --- | --- | --- |",
     ]
     for cname, addr in contracts(d).items():
         if not ADDRESS.match(addr):
             sys.exit(f"chain {chain}: '{addr}' is not an address")
-        rows.append(f"| `{cname}` | `{addr}` |")
+        shown = f"[`{addr}`]({EXPLORERS[chain]}{addr})" if chain in EXPLORERS else f"`{addr}`"
+        source = f"[Sourcify]({SOURCIFY.format(chain=chain, address=addr)})" if cname in OWN else "Safe 2-of-3 wallet"
+        rows.append(f"| `{cname}` | {shown} | {source} |")
     return rows
 
 

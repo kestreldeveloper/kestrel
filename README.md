@@ -18,9 +18,9 @@ never holds the card price and never stores card numbers.
 
 ## Status
 
-The website and the developer sandbox are online. Card orders are not open yet and the contracts are not on mainnet. The
-code is **not independently audited**: security work so far is internal review rounds and automated reviews, described in
-[SECURITY.md](SECURITY.md).
+The website and the developer sandbox are online, and the contracts are on Robinhood Chain mainnet (see
+[Deployments](#deployments)). Card orders are not open yet. The code is **not independently audited**: security work so
+far is internal review rounds and automated reviews, described in [SECURITY.md](SECURITY.md).
 
 ## Layout
 
@@ -57,7 +57,16 @@ client), `lib/` (RPC pool, rate limits, queues, alerts). How a card order moves 
 [app/README.md](app/README.md#order-flow-two-step-card).
 
 ## Deployments
-None yet.
+**Robinhood Chain (`4663`)**, deployed at block 144,158,212. Every address is in [`app/deployments/4663.json`](app/deployments/4663.json).
+
+| Contract | Address | Verified source |
+| --- | --- | --- |
+| `KestrelCheckout` | [`0xec35b1C658700EEA457bf7a32717601Ab6972169`](https://robinhoodchain.blockscout.com/address/0xec35b1C658700EEA457bf7a32717601Ab6972169) | [Sourcify](https://repo.sourcify.dev/4663/0xec35b1C658700EEA457bf7a32717601Ab6972169) |
+| `ReceiptAnchor` | [`0x37023035AF54AA9Aeefc9B406602bD514d6AC292`](https://robinhoodchain.blockscout.com/address/0x37023035AF54AA9Aeefc9B406602bD514d6AC292) | [Sourcify](https://repo.sourcify.dev/4663/0x37023035AF54AA9Aeefc9B406602bD514d6AC292) |
+| `Owner Safe` | [`0xE2fB32b5f69c59436aa5f80b24f99fFb2a8F1FaC`](https://robinhoodchain.blockscout.com/address/0xE2fB32b5f69c59436aa5f80b24f99fFb2a8F1FaC) | Safe 2-of-3 wallet |
+| `Fee Safe` | [`0xE86a26892C9f356ABF5150258048000B22799060`](https://robinhoodchain.blockscout.com/address/0xE86a26892C9f356ABF5150258048000B22799060) | Safe 2-of-3 wallet |
+
+This section is generated from the files (`python3 .github/scripts/readme-deployments.py`).
 
 ## Security
 
