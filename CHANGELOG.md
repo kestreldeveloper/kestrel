@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- CSV exports from the workspace open formula-like text as text
 - Each approval request in the workspace names the wallet that will pay
 - Spend policy: `POST /v1/orgs/{id}/policy` takes an optional `expectedVersion` and answers 409 instead of overwriting a policy that changed since it was read. The workspace sends it, shows the allowed products and regions, and offers no form (and claims nothing about approvals) while the policy cannot be read
 - Developer sandbox: `KESTREL_ENV=sandbox` marks a separate instance on Robinhood Chain testnet with the mock Provider, its own database and its own `kst_test_` API keys. It refuses to start on any other chain, with a live Provider key or on the live database, and neither API accepts the other's keys. Simulated orders (`/v1/sandbox/orders`) go from built to delivered, review or failed with the real policy checks and webhooks and no money. `/health` and the startup lines name the environment. The server files (`app/scripts/server/sandbox/`) are off by default.

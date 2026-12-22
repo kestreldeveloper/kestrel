@@ -226,12 +226,20 @@ export function ledgerRows(cards) {
       created: c.created,
     }));
 }
+/**
+ * One CSV cell. Text that a spreadsheet would run as a formula gets a leading apostrophe, so it opens as text; a plain
+ * number such as -12.50 stays a number. Memos and cost centers are typed by members, so any cell can hold one.
+ */
+function csvCell(x) {
+  const v = String(x ?? "");
+  const formula = /^[=+\-@\t\r]/.test(v) && !/^-?\d+(\.\d+)?$/.test(v);
+  return '"' + (formula ? "'" : "") + v.replaceAll('"', '""') + '"';
+}
 export function toCSV(rows) {
   if (!rows.length) return "";
   const headers = Object.keys(rows[0]);
-  const esc = (x) => '"' + String(x ?? "").replaceAll('"', '""') + '"';
   return [
-    headers.map(esc).join(","),
-    ...rows.map((r) => headers.map((h) => esc(r[h])).join(",")),
+    headers.map(csvCell).join(","),
+    ...rows.map((r) => headers.map((h) => csvCell(r[h])).join(",")),
   ].join("\r\n");
 }
