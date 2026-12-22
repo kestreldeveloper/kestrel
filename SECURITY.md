@@ -600,6 +600,9 @@ r3-auth-01, -04, -08, -09).
 - **Keys do not cross.** `kst_test_` keys are refused live and `kst_` keys are refused in the sandbox by format, before
   any database read, so the answer never depends on whether the key exists. Every route that reads a Bearer key goes
   through that one check (`authenticateKey`).
+- **Test keys without sign-up.** `POST /v1/sandbox/keys` makes an organization and a key for anyone, only there: 5 an
+  hour per network, 20 per IPv6 /48 and 500 a day in all. No wallet or passkey can sign in to that organization. Its key
+  can register webhooks, under the same outbound address checks as live.
 - **Simulated orders** (`app/src/modules/sandbox/`) exist only there: the routes are not mounted live, and each function
   refuses outside the sandbox. Their two chain steps are written to the audit log as `simulated`, they carry no
   transaction hash, calls or ledger entry, and only orders made there can be moved. Routes that return calls to sign

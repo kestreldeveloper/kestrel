@@ -1,16 +1,18 @@
+import { randomBytes } from 'node:crypto';
 import type { Context, Hono, MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import { isSandbox } from '../../lib/environment';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
 import { idempotency } from '../../lib/idempotency';
-import { enforceLimit, enforceOrgOrderLimit } from '../../lib/ratelimit';
+import { clientIp, enforceLimit, enforceNetworkLimit, enforceOrgOrderLimit } from '../../lib/ratelimit';
 import { CLOSED_BODY, ordersClosed } from '../../lib/windDown';
 import { QuoteBody, usdToMicros } from '../checkout/routes';
-import { type ApiScope, authenticateKey, type KeyContext } from '../orgs/apikeys';
+import { API_SCOPES, type ApiScope, authenticateKey, createApiKey, type KeyContext } from '../orgs/apikeys';
+import { createOrg } from '../orgs/repository';
 import { createSandboxOrder, moveSandboxOrder, STEPS, sandboxOrder, sandboxView } from './service';
 
-// /v1/sandbox/orders: simulated orders, mounted only when KESTREL_ENV=sandbox (the live API answers 404). They take a
+// /v1/sandbox/keys: a first test key. /v1/sandbox/orders: simulated orders. Both mounted only when KESTREL_ENV=sandbox (the live API answers 404). Orders take a
 // sandbox API key (kst_test_) and act for its organization.
 
 /**
@@ -44,6 +46,11 @@ const CreateBody = QuoteBody.pick({
   costCenter: z.string().trim().max(64).optional(),
   approvalRequestId: z.string().max(64).optional(),
 });
+const KeyBody = z.object({ name: z.string().trim().min(1).max(80) }).strict();
+
+/** New test keys per client network and hour, per IPv6 /48 and hour, and for the whole sandbox and day. */
+export const TEST_KEY_LIMITS = { perNetwork: 5, per48: 20, perDay: 500 };
+
 const MoveBody = z.object({ step: z.enum(STEPS) }).strict();
 
 async function keyOf(c: Context<Env>, scope: ApiScope): Promise<KeyContext> {
@@ -62,6 +69,28 @@ async function keyOf(c: Context<Env>, scope: ApiScope): Promise<KeyContext> {
 export function sandboxRoutes(app: Hono<Env>): void {
   if (!isSandbox()) return;
   for (const path of REAL_PAYMENT_ROUTES) app.use(path, refuseRealPayment);
+  // One call to a working key: a new organization that no wallet or passkey can sign in to, and a key for it. Nothing
+  // here is worth protecting (testnet, mock Provider), so there is no sign-up; the limits keep the database small.
+  app.post('/v1/sandbox/keys', async (c) => {
+    c.header('cache-control', 'no-store');
+    const b = KeyBody.safeParse(await c.req.json().catch(() => null));
+    if (!b.success) throw new AppError('VALIDATION', 'Send { "name": "your app" }, up to 80 characters.');
+    const { perNetwork, per48, perDay } = TEST_KEY_LIMITS;
+    await enforceNetworkLimit(c, 'sandbox-key', clientIp(c), perNetwork, per48, 3_600);
+    await enforceLimit(c, 'sandbox-key-all', 'all', perDay, 86_400);
+    const nobody = `0x${randomBytes(20).toString('hex')}`;
+    const { org, ownerId } = await createOrg({
+      name: b.data.name,
+      owner: { kind: 'wallet', address: nobody },
+    });
+    const made = await createApiKey({
+      orgId: org.id,
+      name: 'First test key',
+      scopes: [...API_SCOPES],
+      createdBy: ownerId,
+    });
+    return c.json({ orgId: org.id, key: made.key, keyId: made.keyId, scopes: made.scopes }, 201);
+  });
   app.use('/v1/sandbox/orders', idempotency());
   app.post('/v1/sandbox/orders', async (c) => {
     const k = await keyOf(c, 'orders:write');

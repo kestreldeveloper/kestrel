@@ -80,6 +80,10 @@ lines = verify_order(order, buyer, fee_safe, card_micros=50_000_000, asset="USDG
   }
 }`,
 
+    sandboxKey: `curl -X POST "${sandboxApi}/v1/sandbox/keys" \\
+  -H "Content-Type: application/json" \\
+  -d '{ "name": "My app" }'`,
+
     sandboxOrder: `curl -X POST "${sandboxApi}/v1/sandbox/orders" \\
   -H "Authorization: Bearer $KESTREL_TEST_KEY" \\
   -H "Content-Type: application/json" \\

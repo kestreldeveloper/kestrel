@@ -798,6 +798,33 @@ function sandboxPaths() {
   };
   const id = [{ name: 'id', in: 'path', required: true, schema: str }];
   return {
+    '/v1/sandbox/keys': {
+      post: {
+        summary:
+          'A new test organization and its first API key, with every scope. No sign-up; the key is shown once',
+        security: [],
+        requestBody: {
+          required: true,
+          content: json({
+            type: 'object',
+            required: ['name'],
+            additionalProperties: false,
+            properties: { name: { type: 'string', minLength: 1, maxLength: 80 } },
+          }),
+        },
+        responses: {
+          '201': {
+            description: 'The key; Kestrel keeps only its hash',
+            content: json({
+              type: 'object',
+              properties: { orgId: str, key: str, keyId: str, scopes: { type: 'array', items: str } },
+            }),
+          },
+          '400': error,
+          '429': error,
+        },
+      },
+    },
     '/v1/sandbox/orders': {
       post: {
         summary:
@@ -872,13 +899,13 @@ export function openApiDocument() {
         'Prepaid Visa and Mastercard cards paid in USDG or ETH on Robinhood Chain. The buyer signs every payment; ' +
         'Kestrel never holds the card price. Decode the returned calls before asking for a signature.\n\n' +
         'API keys: a live key starts with kst_ and works only on the live server. A sandbox key starts with kst_test_ ' +
-        'and works only on the sandbox server, which has its own organizations and keys: sign up there separately. ' +
+        'and works only on the sandbox server, which has its own organizations and keys: get one with POST /v1/sandbox/keys. ' +
         'Each server answers 401 to the other kind. GET /health says which one you reached (environment: live or ' +
         'sandbox).\n\n' +
         'The sandbox runs on Robinhood Chain testnet (46630) with a mock card Provider. No money moves and no card is ' +
         'real. The routes that return calls to sign answer 409 there, because no payment route serves testnet; create ' +
         'an order with POST /v1/sandbox/orders and move it with POST /v1/sandbox/orders/{id}/move (steps pay, deliver ' +
-        'and fail). The openapi.json served by the sandbox documents both.',
+        'and fail). The openapi.json served by the sandbox documents them.',
     },
     servers: [
       {

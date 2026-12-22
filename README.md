@@ -65,8 +65,8 @@ chain, with a live Provider key or live writes, or on the live database or Redis
   paid. Checkout quotes, bulk batch payments and wallet top-ups answer 409, a simulated order has no calls to sign, no
   ledger entry and no on-chain receipt, and nothing is emailed. Test the decode step (`verifyOrder`) with the SDKs'
   shared vectors.
-- **First key.** There is no sandbox website yet: create the organization, its spending policy and an API key through
-  the API with a wallet signature (`GET /v1/openapi.json`).
+- **First key.** `POST /v1/sandbox/keys` with `{"name":"My app"}` answers with a new test organization and an API key
+  with every scope, shown once. No sign-up; at most 5 an hour per network. The live API has no such route.
 
 ## Order flow (two-step card)
 With a Provider whose face value is a separate top-up (izipay; `faceValue: 'topup'` in the adapter), a card is one

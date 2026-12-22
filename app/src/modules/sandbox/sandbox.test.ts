@@ -19,6 +19,7 @@ import { closeRedis, getRedis } from '../../lib/redis';
 import { type ApiScope, authenticateKey, createApiKey } from '../orgs/apikeys';
 import { relayDeps } from '../relay/client';
 import { type EmitJob, WEBHOOK_EVENTS, webhookDeps } from '../webhooks/events';
+import { TEST_KEY_LIMITS } from './routes';
 import { createSandboxOrder } from './service';
 
 // The developer sandbox: its key format, the refusal of the other environment's keys at every place that reads a
@@ -170,6 +171,42 @@ describe('keys', () => {
       expect(unknown.status).toBe(401);
     },
   );
+});
+
+describe('a first test key', () => {
+  const ask = (app: typeof liveApp, body: unknown = { name: 'My app' }) =>
+    call(app, 'POST', '/v1/sandbox/keys', undefined, body);
+
+  test('one call gives a key that places and moves an order in its own organization', async () => {
+    as('sandbox');
+    const made = await ask(sandboxApp);
+    expect(made.status).toBe(201);
+    expect(made.body.key).toMatch(/^kst_test_[A-Za-z0-9_-]{40}$/);
+    const order = await create(made.body.key);
+    expect(order.status).toBe(201);
+    expect((await move(made.body.key, order.body.orderId, 'pay')).body.status).toBe('fulfilled');
+    // another caller's key belongs to another organization and cannot see it
+    const other = await ask(sandboxApp);
+    expect(other.body.orgId).not.toBe(made.body.orgId);
+    expect(
+      (await call(sandboxApp, 'GET', `/v1/sandbox/orders/${order.body.orderId}`, other.body.key)).status,
+    ).toBe(404);
+  });
+
+  test('the live API has no such route, and nothing is made there', async () => {
+    as('live');
+    expect((await ask(liveApp)).status).toBe(404);
+    expect(await getDb().select().from(apiKeys)).toHaveLength(0);
+  });
+
+  test('a bad name is refused, and so is one key too many from a network', async () => {
+    as('sandbox');
+    for (const bad of [{}, { name: ' ' }, { name: 'x'.repeat(81) }, { name: 'a', scopes: [] }])
+      expect((await ask(sandboxApp, bad)).status).toBe(400);
+    for (let i = 0; i < TEST_KEY_LIMITS.perNetwork; i++) expect((await ask(sandboxApp)).status).toBe(201);
+    expect((await ask(sandboxApp)).status).toBe(429);
+    expect(await getDb().select().from(apiKeys)).toHaveLength(TEST_KEY_LIMITS.perNetwork);
+  });
 });
 
 describe('simulated orders', () => {

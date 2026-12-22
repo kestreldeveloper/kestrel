@@ -106,6 +106,11 @@ export function Developers() {
                 ]}
               />
               <p>
+                Ask for a test key. There is no sign-up: the answer holds a new test organization
+                and its key, shown once.
+              </p>
+              <Sample name="POST /v1/sandbox/keys" text={code.sandboxKey} />
+              <p>
                 The sandbox cannot build a real payment, so the quote routes below answer 409 there.
                 Create a simulated order instead, with <code>orders:write</code>. Your spend policy
                 and approvals still apply, and there is nothing to sign.
