@@ -18,9 +18,9 @@ import { Contents, Facts, Sample, Topic } from "./Docs.jsx";
 import { samples } from "./developerSamples.js";
 import { config } from "../config";
 
-// The sandbox is a separate instance of the API. Turn this on once it is live; while it is off the
-// page does not mention it.
-const SHOW_SANDBOX = false;
+// The sandbox is a separate instance of the API. Set this to false if it is ever switched off: the page then does
+// not mention it.
+const SHOW_SANDBOX = true;
 const SANDBOX_API = "https://sandbox-api.get-kestrel.com";
 
 const topics = [
