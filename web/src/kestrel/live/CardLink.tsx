@@ -1,4 +1,5 @@
 import { type FormEvent, useEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { ApiError, api, type CardDetails, type OpenedCard } from "../../lib/api";
 import { CardArt } from "./CardArt";
 import { ErrorBox } from "./ui";
@@ -23,12 +24,19 @@ const asError = (e: unknown) => (e instanceof Error ? e : new Error("Something w
 /** The recipient's private card page: own address, emailed code, then the card. Nothing is kept in the browser. */
 export function CardLink() {
   const [link, setLink] = useState<ReturnType<typeof readCardLink> | undefined>(undefined);
+  const [visit, setVisit] = useState(0);
 
   useEffect(() => {
     const read = () => setLink(readCardLink(window.location.hash));
+    // the browser may keep this page and bring it back with the Back button: it must hold no card by then
+    const leave = () => flushSync(() => setVisit((n) => n + 1));
     read();
     window.addEventListener("hashchange", read);
-    return () => window.removeEventListener("hashchange", read);
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("hashchange", read);
+      window.removeEventListener("pagehide", leave);
+    };
   }, []);
 
   if (link === undefined) return null;
@@ -39,8 +47,8 @@ export function CardLink() {
         <p>This link is not complete. Open it again from the email we sent you.</p>
       </div>
     );
-  // another link in the same tab starts over: nothing of the first card stays
-  return <LinkedCard key={`${link.orderId}.${link.token}`} link={link} />;
+  // another link in the same tab, or leaving the page, starts over: nothing of the first card stays
+  return <LinkedCard key={`${link.orderId}.${link.token}.${visit}`} link={link} />;
 }
 
 function LinkedCard({ link }: { link: NonNullable<ReturnType<typeof readCardLink>> }) {
@@ -56,14 +64,17 @@ function LinkedCard({ link }: { link: NonNullable<ReturnType<typeof readCardLink
   // the card leaves the screen when the session ends
   useEffect(() => {
     if (!opened) return;
-    const t = setTimeout(() => {
+    // by the clock: a timer alone stops while a laptop sleeps
+    const end = Date.now() + opened.expiresInSec * 1000;
+    const t = setInterval(() => {
+      if (Date.now() < end) return;
       setOpened(null);
       setDetails(null);
       setSent(false);
       setCode("");
       setError(new Error("This page timed out to keep your card safe. Ask for a new code."));
-    }, opened.expiresInSec * 1000);
-    return () => clearTimeout(t);
+    }, 1000);
+    return () => clearInterval(t);
   }, [opened]);
 
   async function run(fn: () => Promise<void>) {

@@ -221,6 +221,31 @@ describe('opening the card', () => {
     expect(dump).not.toContain(CARD.number);
     expect(dump).not.toContain(String(opened.body.session));
   });
+  test('a card loaded more than once shows everything put on it, and no load that did not arrive', async () => {
+    const orderId = await order('fulfilled', 'delivered');
+    const [card] = await getDb().select().from(orders).where(eq(orders.id, orderId));
+    if (!card) throw new Error('no order');
+    const load = (status: 'fulfilled' | 'expired', amountMicros: bigint) => {
+      const legId = id();
+      return {
+        ...card,
+        id: legId,
+        relayRequestId: legId,
+        providerInvoiceId: legId,
+        status,
+        amountMicros,
+        leg: 'topup' as const,
+        parentOrderId: orderId,
+      };
+    };
+    await getDb()
+      .insert(orders)
+      .values([load('fulfilled', 50_000_000n), load('fulfilled', 100_000_000n), load('expired', 7_000_000n)]);
+    const link = { orderId, token: linkToken(orderId) };
+    await post('code', { ...link, email: EMAIL });
+    const opened = await post('open', { ...link, code: codeOf() });
+    expect(opened.body.card).toMatchObject({ amountMicros: '150000000' });
+  });
   test('the buyer has the order id but not the link: a wrong or borrowed token opens nothing and sends nothing', async () => {
     const orderId = await order('fulfilled', 'delivered');
     const other = await order('fulfilled', 'delivered');

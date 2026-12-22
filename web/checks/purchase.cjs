@@ -486,6 +486,10 @@ async function recipient(browser, width, name, link, state) {
     assert.equal(Number(card.balance), 50, "the balance on the card");
     await clean(page, errors, "recipient's card");
     await shot(page, `${name}-5-card`);
+    // what the browser may keep for the Back button holds no card
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+    assert.equal(await page.getByRole("button", { name: "Copy card number" }).count(), 0);
+    assert.ok(!(await page.content()).includes(shown[0]), "the card number stayed on the page");
     return `50.00 on a card ending ${card.last4}`;
   } finally {
     await context.close();

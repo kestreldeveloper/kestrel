@@ -106,9 +106,14 @@ export function AmountChips({
 
 const share = (micros: bigint, bps: number) => (micros * BigInt(bps) + 9_999n) / 10_000n;
 
-/** What an order costs before the bridge fee, from the catalogue's own rates. The quote has the exact figures. */
+const CENT = 10_000n;
+
+/** What an order costs before the bridge fee, within a cent of the quote, which has the exact figures. */
 export function estimate(product: Product, kestrelFeeBps: number, amountMicros: bigint) {
-  const provider = share(amountMicros, product.feeBps) + BigInt(product.feeFlatMicros);
+  // the Provider takes its share out of what is sent, so the share is of the amount before the fee, in whole cents
+  const kept = (10_000n - BigInt(product.feeBps)) * CENT;
+  const cents = (amountMicros * BigInt(product.feeBps) + kept - 1n) / kept;
+  const provider = cents * CENT + BigInt(product.feeFlatMicros);
   const kestrel = share(amountMicros, kestrelFeeBps);
   return { provider, kestrel, total: amountMicros + provider + kestrel };
 }

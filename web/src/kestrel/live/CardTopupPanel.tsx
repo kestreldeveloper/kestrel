@@ -263,10 +263,12 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
         <p className="muted">
           {t.latest && latestOpen
             ? `The load payment ${t.latest.orderId} is ${t.latest.status}. This page updates on its own.`
-            : "The card can be loaded once it is issued."}
+            : status === "review"
+              ? "This order is being checked. The card can be loaded after that."
+              : "The card can be loaded once it is issued."}
         </p>
       )}
-      {est && !leg && (
+      {est && !leg && status !== "review" && (
         <p className="small muted">
           Expected: about {usd(est.providerMicros)} to the Provider for the{" "}
           {usd(card.fees.cardMicros)} balance, plus a Kestrel fee of {usd(est.kestrelFeeMicros)} and
@@ -288,10 +290,12 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
             value={amount}
             onChange={(e) => setAmount(e.target.value)}
             disabled={busy}
+            // the first load is the amount the card was bought for
+            readOnly={status === "issued"}
           />
         </label>
       )}
-      {due && isConnected && !leg && (
+      {due && status !== "issued" && isConnected && !leg && (
         <AmountChips amount={amount} disabled={busy} onPick={setAmount} />
       )}
       {due && isConnected && !leg && (

@@ -14,12 +14,19 @@ const visa: Product = {
   expiryMonths: 24,
 };
 
-test("the estimate adds the catalogue's own rates and never rounds down", () => {
+test("the estimate is within a cent of what the two quotes ask", () => {
   expect(estimate(visa, 150, 5_000_000n)).toEqual({
-    provider: 10_225_000n,
+    provider: 10_230_000n,
     kestrel: 75_000n,
-    total: 15_300_000n,
+    total: 15_305_000n,
   });
+  // the server: a 10.00 issue fee, then (amount + 0.10) / (1 - 2.5%) in whole cents for the load
+  for (let usd = 5n; usd <= 1000n; usd++) {
+    const amount = usd * 1_000_000n;
+    const load = (((amount + 100_000n) * 10_000n + 97_499_999n) / 97_500_000n) * 10_000n;
+    const over = estimate(visa, 150, amount).provider - (10_000_000n + load - amount);
+    expect(over >= -10_000n && over <= 10_000n).toBe(true);
+  }
   expect(estimate(visa, 150, 5_000_001n).kestrel).toBe(75_001n);
 });
 

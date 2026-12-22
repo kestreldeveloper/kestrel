@@ -1,5 +1,5 @@
 import { randomBytes, randomInt } from 'node:crypto';
-import { and, asc, eq, inArray, isNotNull, lte, or } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, lte, or, sum } from 'drizzle-orm';
 import { config } from '../../config';
 import { type DbOrTx, getDb } from '../../db/client';
 import { cardLinks, cards, orders } from '../../db/schema';
@@ -213,12 +213,21 @@ export async function openCard(orderId: string, token: string, code: string) {
       'VALIDATION',
       r === 0 ? 'That code is not right.' : 'That code has expired. Ask for a new one.',
     );
+  // everything put on the card so far; a card that came loaded has no load payments
+  const [loads] = await getDb()
+    .select({ total: sum(orders.amountMicros) })
+    .from(orders)
+    .where(and(eq(orders.parentOrderId, orderId), eq(orders.leg, 'topup'), eq(orders.status, 'fulfilled')));
   const session = randomBytes(32).toString('base64url');
   await getRedis().set(sessionKey(session), orderId, 'EX', SESSION_TTL_SEC);
   return {
     session,
     expiresInSec: SESSION_TTL_SEC,
-    card: { productId: card.productId, last4: card.last4, amountMicros: card.amountMicros.toString() },
+    card: {
+      productId: card.productId,
+      last4: card.last4,
+      amountMicros: loads?.total ?? card.amountMicros.toString(),
+    },
   };
 }
 

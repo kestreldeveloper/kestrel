@@ -120,9 +120,11 @@ export function Order() {
             </Notice>
           )}
           <OrderHero order={order.data} />
-          {order.data.topupRequired && order.data.leg !== "topup" && (
-            <CardTopupPanel card={order.data} />
-          )}
+          {order.data.topupRequired &&
+            order.data.leg !== "topup" &&
+            !["refunded", "expired"].includes(order.data.progress?.status ?? order.data.status) && (
+              <CardTopupPanel card={order.data} />
+            )}
           <dl className="facts order-facts">
             <div>
               <dt>Status</dt>
