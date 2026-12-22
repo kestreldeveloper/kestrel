@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "./nav";
 import { CardTopupPanel } from "./CardTopupPanel";
 import { LockCountdown, msLeft } from "./Countdown";
 import { FeeTable } from "./FeeTable";
 import { Address, ErrorBox, Loading, Notice } from "./ui";
+import { UnfinishedOrder } from "./Unfinished";
 import { ApiError, api } from "../../lib/api";
 import { ethWithUsd, usdg } from "../../lib/money";
+import { allConfirmed, removeEntry } from "../../lib/payJournal";
+import { orderSeen, useStartedPayments } from "../../lib/unfinished";
 import { useApi, useNow } from "../../lib/useApi";
 
 const STATUS_TEXT: Record<string, string> = {
@@ -65,6 +68,13 @@ export function Order() {
   const note = params.get("note");
   const order = useApi(() => api.checkout(id), [id], 10_000);
   const now = useNow(5000);
+  const started = useStartedPayments("order").find((e) => e.id === id);
+  const startedLoad = useStartedPayments("load").find((e) => e.id === id);
+  // the server has the payment: nothing is left to continue
+  const seen = order.state === "ready" && orderSeen(order.data) === "seen";
+  useEffect(() => {
+    if (seen) removeEntry(id);
+  }, [seen, id]);
 
   return (
     <div className="page narrow">
@@ -80,6 +90,16 @@ export function Order() {
           {note === "unrecorded" || note === "failed"
             ? "The API did not record the transaction yet; it is tracked on Robinhood Chain by the order below."
             : "It is recorded against this order."}
+        </Notice>
+      )}
+
+      {started && !seen && !allConfirmed(started) && (
+        <UnfinishedOrder entry={started} onOrderPage />
+      )}
+      {startedLoad && !seen && !allConfirmed(startedLoad) && startedLoad.card && (
+        <Notice tone="warn">
+          This load payment is not finished. Do not pay again: check and continue it on{" "}
+          <Link to={`/order/${encodeURIComponent(startedLoad.card)}`}>the card&apos;s page</Link>.
         </Notice>
       )}
 

@@ -1,9 +1,9 @@
-import { sendCalls, sendTransaction, waitForCallsStatus, waitForTransactionReceipt } from 'wagmi/actions';
 import { config } from '../config';
 import { type ApiCall, ApiError } from './api';
 import { type Allowed, amountFromWire, type DecodedBatch, decodeBulkBatch } from './decode';
 import { supportsAtomic, toCalls } from './pay';
-import { wagmiConfig } from './wagmi';
+import { readEntry } from './payJournal';
+import { knownHashes, PayStopped, seedFor, sendBatch, sendOneByOne, startedPayment } from './paySend';
 
 // Bulk order (org console): CSV upload, per-row report, approval, ONE payment for the whole batch, live status and
 // the report download. The org id and the bearer token (an org API key kst_... or a session token) stay in memory.
@@ -154,10 +154,19 @@ export function bulkLineLabels(d: DecodedBatch, p: BatchPayment): string[] {
   });
 }
 
+type BulkSent = { txHash: `0x${string}`; feeTxHash?: `0x${string}` };
+
+/** The hashes of a batch payment the server can be told so far; null while there is no payment hash. */
+export function bulkHashes(batchId: string): BulkSent | null {
+  const [txHash, feeTxHash] = knownHashes(readEntry(batchId));
+  return txHash ? { txHash, ...(feeTxHash ? { feeTxHash } : {}) } : null;
+}
+
 /**
  * Sends the bulk payment: one atomic wallet batch (decoded again on the exact calls first). A wallet without batching
  * may pay a 1-row batch one call at a time; the server refuses several rows to such a wallet before this point.
- * Returns the hash to report, and the fee transaction for the one-by-one path.
+ * Returns the hash to report, and the fee transaction for the one-by-one path. Called again for the same batch, it
+ * goes on where the journal says it stopped and never asks twice for a call that was sent or may have been.
  */
 export async function sendBulk(opts: {
   account: `0x${string}`;
@@ -166,53 +175,45 @@ export async function sendBulk(opts: {
   allowed: Allowed;
   atomic: boolean;
   onStep: (s: string) => void;
-}): Promise<{ txHash: `0x${string}`; feeTxHash?: `0x${string}` }> {
+  /** Called each time one more hash is known. */
+  onHashes?: (sent: BulkSent) => void;
+}): Promise<BulkSent> {
   const check = () => verifyBulk(opts.payment, opts.allowed);
   const decoded = check();
   const calls = toCalls(opts.payment.calls);
-  if (Date.now() > opts.payment.lockedUntil)
-    throw new Error('The price lock ended before signing. Build the payment again.');
-  if (opts.atomic) {
-    check();
-    opts.onStep('Confirm the one batch in your wallet');
-    const { id } = await sendCalls(wagmiConfig, {
-      account: opts.account,
-      chainId: opts.chainId as never,
-      calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value })),
-      forceAtomic: true,
-    });
-    opts.onStep('Waiting for Robinhood Chain to include the batch');
-    const status = await waitForCallsStatus(wagmiConfig, { id });
-    if (status.status !== 'success') throw new Error('The wallet reports the batch did not go through.');
-    const hashes = [...new Set((status.receipts ?? []).map((r) => r.transactionHash))];
+  const id = opts.payment.batchId;
+  const ref = { id, kind: 'bulk' as const };
+  const started = startedPayment(id);
+  if (!started && Date.now() > opts.payment.lockedUntil)
+    throw new Error('The price lock ended before signing. Nothing was sent.');
+  const onSent = () => {
+    const sent = bulkHashes(id);
+    if (sent) opts.onHashes?.(sent);
+  };
+  if (started ? started.mode === 'batch' : opts.atomic) {
+    const seed = seedFor(ref, { ...opts, mode: 'batch', calls, kinds: ['batch'] });
+    const hashes = await sendBatch({ seed, calls, check: () => void check(), onStep: opts.onStep, onSent });
     const last = hashes.at(-1);
     if (!last || hashes.length !== 1)
-      throw new Error(
-        'The wallet did not send the payment as one transaction. Contact support with the batch id.',
+      throw new PayStopped(
+        'The wallet did not send the payment as one transaction. Do not pay again; contact support with the batch id.',
+        'unknown',
       );
     return { txHash: last };
   }
   if (opts.payment.rows.length !== 1) throw new Error('This wallet cannot pay several cards in one batch.');
-  const hashes: `0x${string}`[] = [];
-  for (const [i, c] of calls.entries()) {
-    check();
-    if (Date.now() > opts.payment.lockedUntil)
-      throw new Error(
-        `The price lock ended after ${i} of ${calls.length} transactions. Nothing more will be asked.`,
-      );
-    opts.onStep(`Confirm transaction ${i + 1} of ${calls.length} in your wallet`);
-    const hash = await sendTransaction(wagmiConfig, {
-      account: opts.account,
-      chainId: opts.chainId as never,
-      to: c.to,
-      data: c.data,
-      value: c.value,
-    });
-    hashes.push(hash);
-    const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, chainId: opts.chainId as never });
-    if (receipt.status !== 'success')
-      throw new Error(`Transaction ${i + 1} reverted. Nothing after it was sent.`);
-  }
+  const seed = seedFor(ref, { ...opts, mode: 'single', calls, kinds: decoded.lines.map((l) => l.kind) });
+  const hashes = await sendOneByOne({
+    seed,
+    calls,
+    check: (_i, sent) => {
+      check();
+      if (!sent && Date.now() > opts.payment.lockedUntil)
+        throw new Error('The price lock ended. No payment was sent, and nothing more will be asked.');
+    },
+    onStep: opts.onStep,
+    onSent,
+  });
   const at = (kind: string) => hashes[decoded.lines.findIndex((l) => l.kind === kind)];
   const deposit = at('deposit');
   if (!deposit) throw new Error('No deposit transaction was sent.');

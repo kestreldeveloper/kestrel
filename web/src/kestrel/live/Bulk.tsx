@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAccount } from "wagmi";
 import { ErrorBox, Notice } from "./ui";
+import { UnfinishedBox } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 import { CHAIN_ID, config } from "../../config";
 import {
   type BatchPayment,
   type BatchView,
   bulkApi,
+  bulkHashes,
   bulkLineLabels,
   type Org,
   ROW_TEXT,
@@ -20,6 +22,10 @@ import {
 } from "../../lib/bulk";
 import type { DecodedBatch } from "../../lib/decode";
 import { usdg } from "../../lib/money";
+import { walletError } from "../../lib/pay";
+import { allConfirmed, removeEntry } from "../../lib/payJournal";
+import { refreshPayment } from "../../lib/paySend";
+import { useStartedPayments } from "../../lib/unfinished";
 
 const FINAL = new Set(["completed", "partial", "failed"]);
 
@@ -158,6 +164,12 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
     }
   }, [payment, allowed]);
 
+  // A batch takes one payment ever. Once it was sent, or may have been, it is checked and continued, never offered
+  // again: the journal says so, because the server only knows after it has matched the payment on chain.
+  const started = useStartedPayments("bulk");
+  const unfinished = busy === "pay" ? undefined : started.find((e) => e.id === batch?.batchId);
+  const elsewhere = started.filter((e) => e.id !== batch?.batchId && !allConfirmed(e));
+
   const run = async (label: string, f: () => Promise<void>) => {
     setBusy(label);
     setStep(null);
@@ -166,7 +178,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
     try {
       await f();
     } catch (e) {
-      setError(e as Error);
+      setError(new Error(walletError(e)));
     } finally {
       setBusy(null);
       setStep(null);
@@ -180,6 +192,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
       setBatch(r.batch);
       setRows(r.rows);
       if (r.payment) setPayment(r.payment);
+      if (r.batch.payTxHash) removeEntry(id);
     },
     [org],
   );
@@ -194,14 +207,41 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
 
   // live status while the cards are on their way
   useEffect(() => {
-    if (!org || !batch?.payTxHash || FINAL.has(batch.status)) return;
+    if (!org || !batch || (!batch.payTxHash && !unfinished) || FINAL.has(batch.status)) return;
     const t = setInterval(() => void refresh(batch.batchId).catch(() => undefined), 5000);
     return () => clearInterval(t);
-  }, [org, batch, refresh]);
+  }, [org, batch, refresh, unfinished]);
 
   const canPay =
     batch && (batch.status === "awaiting_payment" || batch.status === "awaiting_approval");
   const wrongChain = isConnected && chainId !== CHAIN_ID;
+
+  const pay = (batchId: string, p: BatchPayment, from: `0x${string}`) =>
+    run("pay", async () => {
+      if (!allowed) throw new Error("The fee Safe is not configured on this site.");
+      const atomic = await supportsAtomic(from, CHAIN_ID);
+      const sent = await sendBulk({
+        account: from,
+        chainId: CHAIN_ID,
+        payment: p,
+        allowed,
+        atomic,
+        onStep: setStep,
+        // told at once, so the server looks for the payment even if this page is closed before the last step
+        onHashes: (h) =>
+          void bulkApi.submitted(org, batchId, h.txHash, h.feeTxHash).catch(() => undefined),
+      });
+      await bulkApi.submitted(org, batchId, sent.txHash, sent.feeTxHash);
+      setNote("Payment sent. Each card is checked on chain and then bought.");
+      await refresh(batchId);
+    });
+  const check = (batchId: string) =>
+    run("check", async () => {
+      await refreshPayment(batchId);
+      const h = bulkHashes(batchId);
+      if (h) await bulkApi.submitted(org, batchId, h.txHash, h.feeTxHash).catch(() => undefined);
+      await refresh(batchId);
+    });
 
   return (
     <div className="live-page ws-embedded bulk">
@@ -214,6 +254,26 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
 
       {error && <ErrorBox error={error} />}
       {note && <Notice tone="ok">{note}</Notice>}
+      {elsewhere.map((e) => (
+        <Notice key={e.id} tone="warn">
+          The payment of batch <span className="mono">{e.id}</span> is not finished. Do not pay for
+          the same cards again before you have checked it.{" "}
+          <button
+            type="button"
+            className="link"
+            disabled={busy !== null}
+            onClick={() =>
+              void run("open", async () => {
+                setReport(null);
+                setPayment(null);
+                await refresh(e.id);
+              })
+            }
+          >
+            Open it
+          </button>
+        </Notice>
+      ))}
 
       <div className="checkout-grid">
         <form
@@ -317,8 +377,8 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                 <Notice tone="warn">Fix the rows the report marks and check the file again.</Notice>
               )}
 
-              {canPay && !payment && !isConnected && <WalletButton />}
-              {canPay && !payment && (
+              {canPay && !payment && !unfinished && !isConnected && <WalletButton />}
+              {canPay && !payment && !unfinished && (
                 <button
                   type="button"
                   className="k-button live-block"
@@ -343,34 +403,41 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
               {payment && decoded && !(decoded instanceof Error) && (
                 <>
                   <PaymentLines decoded={decoded} payment={payment} />
-                  {!batch.payTxHash && address && (
+                  {canPay && !batch.payTxHash && !unfinished && address && (
                     <button
                       type="button"
                       className="k-button live-block"
                       disabled={busy !== null || wrongChain}
-                      onClick={() =>
-                        void run("pay", async () => {
-                          if (!allowed)
-                            throw new Error("The fee Safe is not configured on this site.");
-                          const atomic = await supportsAtomic(address, CHAIN_ID);
-                          const sent = await sendBulk({
-                            account: address,
-                            chainId: CHAIN_ID,
-                            payment,
-                            allowed,
-                            atomic,
-                            onStep: setStep,
-                          });
-                          await bulkApi.submitted(org, batch.batchId, sent.txHash, sent.feeTxHash);
-                          setNote("Payment sent. Each card is checked on chain and then bought.");
-                          await refresh(batch.batchId);
-                        })
-                      }
+                      onClick={() => void pay(batch.batchId, payment, address)}
                     >
                       Sign and pay {usdg(decoded.totalOut)}
                     </button>
                   )}
                 </>
+              )}
+              {unfinished && !batch.payTxHash && (
+                <UnfinishedBox
+                  entry={unfinished}
+                  title="The payment of this batch"
+                  busy={busy ? "Working" : ""}
+                  onCheck={() => void check(batch.batchId)}
+                  onContinue={() => {
+                    if (payment && address) void pay(batch.batchId, payment, address);
+                  }}
+                  continueBlocked={
+                    !address ? (
+                      <WalletButton />
+                    ) : wrongChain ? (
+                      <Notice tone="warn">
+                        Switch your wallet to Robinhood Chain to continue.
+                      </Notice>
+                    ) : !payment || !decoded || decoded instanceof Error ? (
+                      <Notice tone="error">
+                        The payment could not be checked, so your wallet will not be asked for it.
+                      </Notice>
+                    ) : null
+                  }
+                />
               )}
               {step && (
                 <p className="step" role="status">

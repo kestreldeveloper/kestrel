@@ -1,13 +1,5 @@
 import { decodeFunctionData, encodeFunctionData, type Hex, parseSignature } from 'viem';
-import {
-  getAccount,
-  getCapabilities,
-  sendCalls,
-  sendTransaction,
-  signTypedData,
-  waitForCallsStatus,
-  waitForTransactionReceipt,
-} from 'wagmi/actions';
+import { getAccount, getCapabilities, sendTransaction, signTypedData } from 'wagmi/actions';
 import type { ApiCall, CheckoutContract } from './api';
 import {
   type Allowed,
@@ -17,10 +9,26 @@ import {
   checkoutPayAbi,
   contractFromWire,
   type DecodedBatch,
+  DecodeRefused,
   decodeCheckoutBatch,
   decodeTopupBatch,
   PERMIT_TYPES,
 } from './decode';
+import { type Fees, feesAddUp } from './money';
+import { readEntry, setStep, stepOf } from './payJournal';
+import {
+  ask,
+  isDeclined,
+  knownHashes,
+  type PayRef,
+  PayStopped,
+  seedFor,
+  sendBatch,
+  sendOneByOne,
+  startedPayment,
+  UNKNOWN_ANSWER,
+  waitForStep,
+} from './paySend';
 import { wagmiConfig } from './wagmi';
 
 /** Wire calls to the decode's form, strictly (SDK-01, L-5): a canonical decimal value, even-length hex data. Throws
@@ -43,12 +51,35 @@ export async function supportsAtomic(account: `0x${string}`, chainId: number): P
   }
 }
 
+/** Without the fee Safe address the site cannot tell the Kestrel fee from a payment to someone else. */
+export const NO_FEE_SAFE = 'This site has no fee Safe address configured, so it cannot take payments';
+const needsFeeSafe = (feeSafe: string | undefined): void => {
+  if (!/^0x[0-9a-fA-F]{40}$/.test(feeSafe ?? '')) throw new DecodeRefused(NO_FEE_SAFE);
+};
+
+/** Why a payment must not be put to the wallet, before its calls are even read; null when nothing speaks against it. */
+export function payRefusal(o: { feeSafe: string | undefined; fees?: Fees; cardLater?: boolean }): string | null {
+  try {
+    needsFeeSafe(o.feeSafe);
+    if (o.fees && !feesAddUp(o.fees, o.cardLater))
+      return 'The fee lines do not add up to the total sent by the API';
+    return null;
+  } catch (e) {
+    return e instanceof DecodeRefused ? e.message : 'The fee lines could not be read';
+  }
+}
+
 /**
  * Decode, then send. The decode runs again right here, on the exact calls handed to the wallet, and again before every
  * single prompt in the one-by-one path, so nothing reaches the wallet that the screen did not show.
- * `stillValid` is checked before each prompt (price lock); returning false stops before the next prompt.
+ * `stillValid` is checked before each prompt (price lock); returning false stops before the next prompt. Once the
+ * deposit is out it is no longer asked: what is left (the fee) must still be paid, or the order goes to review.
+ * Called again for the same payment, it goes on where the journal says it stopped and never asks twice for a call that
+ * was sent or may have been (paySend.ts). Throws PayStopped, which says whether anything may have been sent.
  */
 export async function decodeAndSend(opts: {
+  /** The order or top-up being paid: what the journal keeps the steps under. */
+  pay: PayRef;
   account: `0x${string}`;
   chainId: number;
   calls: ApiCall[];
@@ -62,59 +93,55 @@ export async function decodeAndSend(opts: {
   topupFrom?: number;
   stillValid: () => boolean;
   onStep: Step;
+  /** The hashes the server can be told, each time one more is known (the deposit before the fee is asked for). */
+  onHashes?: (hashes: `0x${string}`[]) => void;
 }): Promise<SendResult> {
   const calls = toCalls(opts.calls);
   const topupFrom = opts.topupFrom;
   const check = (): DecodedBatch => {
-    if (topupFrom === undefined) return decodeCheckoutBatch(calls, opts.allowed, opts.shownTotal, opts.unit);
+    if (topupFrom === undefined) {
+      needsFeeSafe(opts.allowed.feeSafe);
+      return decodeCheckoutBatch(calls, opts.allowed, opts.shownTotal, opts.unit);
+    }
     if (getAccount(wagmiConfig).chainId !== topupFrom)
-      throw new Error('Your wallet is on another chain than the one this top-up is for. Nothing was sent.');
+      throw new Error('Your wallet is on another chain than the one this top-up is for. Switch it, then go on.');
     return decodeTopupBatch(calls, opts.allowed, opts.shownTotal, topupFrom);
   };
-  check();
-  if (!opts.stillValid()) throw new Error('The price lock ended before signing. Get a new quote.');
+  const decoded = check();
+  const started = startedPayment(opts.pay.id);
+  if (!started && !opts.stillValid()) throw new Error('The price lock ended before signing. Get a new quote.');
+  const onSent = () => {
+    const known = knownHashes(readEntry(opts.pay.id));
+    if (known.length > 0) opts.onHashes?.(known);
+  };
 
   // An ETH fee is a plain transfer the server can only find as its own transaction (never inside a batch), so ETH
-  // orders are always sent one by one, even by wallets that can batch.
-  if (opts.unit !== 'ETH' && (await supportsAtomic(opts.account, opts.chainId))) {
-    check();
-    opts.onStep('Confirm the batch in your wallet');
-    const { id } = await sendCalls(wagmiConfig, {
-      account: opts.account,
-      chainId: opts.chainId as never,
-      calls: calls.map((c) => ({ to: c.to, data: c.data, value: c.value })),
-      forceAtomic: true,
-    });
-    opts.onStep('Waiting for Robinhood Chain to include the batch');
-    const status = await waitForCallsStatus(wagmiConfig, { id });
-    if (status.status !== 'success') throw new Error('The wallet reports the batch did not go through.');
-    const hashes = [...new Set((status.receipts ?? []).map((r) => r.transactionHash))];
+  // orders are always sent one by one, even by wallets that can batch. A payment already started stays as it was.
+  const batched = started
+    ? started.mode === 'batch'
+    : opts.unit !== 'ETH' && (await supportsAtomic(opts.account, opts.chainId));
+  if (batched) {
+    const seed = seedFor(opts.pay, { ...opts, mode: 'batch', calls, kinds: ['batch'] });
+    const hashes = await sendBatch({ seed, calls, check: () => void check(), onStep: opts.onStep, onSent });
     return { hashes, batched: true };
   }
 
-  const hashes: `0x${string}`[] = [];
-  for (const [i, c] of calls.entries()) {
-    check();
-    if (!opts.stillValid())
+  const seed = seedFor(opts.pay, { ...opts, mode: 'single', calls, kinds: decoded.lines.map((l) => l.kind) });
+  const hashes = await sendOneByOne({
+    seed,
+    calls,
+    check: (i, sent) => {
+      check();
+      if (sent || opts.stillValid()) return;
       throw new Error(
         i === 0
           ? 'The price lock ended before signing. Get a new quote.'
-          : `The price lock ended after ${i} of ${calls.length} transactions. Nothing more will be asked; get a new quote.`,
+          : 'The price lock ended after the approval. No payment was sent; get a new quote.',
       );
-    opts.onStep(`Confirm transaction ${i + 1} of ${calls.length} in your wallet`);
-    const hash = await sendTransaction(wagmiConfig, {
-      account: opts.account,
-      chainId: opts.chainId as never,
-      to: c.to,
-      data: c.data === '0x' ? undefined : c.data,
-      value: c.value,
-    });
-    hashes.push(hash);
-    opts.onStep(`Waiting for transaction ${i + 1} of ${calls.length}`);
-    const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, chainId: opts.chainId as never });
-    if (receipt.status !== 'success')
-      throw new Error(`Transaction ${i + 1} reverted. Nothing after it was sent.`);
-  }
+    },
+    onStep: opts.onStep,
+    onSent,
+  });
   return { hashes, batched: false };
 }
 
@@ -163,6 +190,7 @@ export function decodeContract(
  * filled call again, then ONE transaction. Nothing reaches the wallet that the decode did not pass.
  */
 export async function signAndSendContract(opts: {
+  pay: PayRef;
   account: `0x${string}`;
   chainId: number;
   contract: CheckoutContract;
@@ -170,50 +198,75 @@ export async function signAndSendContract(opts: {
   shownTotal: bigint;
   stillValid: () => boolean;
   onStep: Step;
+  onHashes?: (hashes: `0x${string}`[]) => void;
 }): Promise<SendResult> {
+  needsFeeSafe(opts.allowed.feeSafe);
   const { mode } = decodeContract(opts.contract, opts.allowed, opts.shownTotal);
+  const seed = seedFor(opts.pay, {
+    ...opts,
+    mode: 'contract',
+    calls: toCalls([opts.contract.call]),
+    kinds: ['permit', 'payment'],
+  });
+  const onSent = () => {
+    const known = knownHashes(readEntry(opts.pay.id));
+    if (known.length > 0) opts.onHashes?.(known);
+  };
+  // already sent once: only wait for it, never sign again
+  const started = startedPayment(opts.pay.id);
+  if (started) {
+    const sent = started.digest === seed.digest ? stepOf(started, 1)?.hash : undefined;
+    if (!sent) throw new PayStopped(UNKNOWN_ANSWER, 'unknown');
+    opts.onStep('Waiting for Robinhood Chain to include the payment');
+    return { hashes: [await waitForStep(seed, 1, sent, onSent)], batched: false, contract: true };
+  }
   if (!opts.stillValid()) throw new Error('The price lock ended before signing. Get a new quote.');
   opts.onStep('Sign the USDG permit in your wallet (a signature, not a transaction)');
   const p = mode.permit;
-  const signature = await signTypedData(wagmiConfig, {
-    account: opts.account,
-    domain: {
-      name: p.domain.name,
-      version: p.domain.version,
-      chainId: p.domain.chainId,
-      verifyingContract: p.domain.verifyingContract as `0x${string}`,
-    },
-    types: PERMIT_TYPES,
-    primaryType: 'Permit',
-    message: {
-      owner: p.message.owner as `0x${string}`,
-      spender: p.message.spender as `0x${string}`,
-      value: p.message.value,
-      nonce: p.message.nonce,
-      deadline: p.message.deadline,
-    },
-  });
+  const signature = await ask(seed, 0, () =>
+    signTypedData(wagmiConfig, {
+      account: opts.account,
+      domain: {
+        name: p.domain.name,
+        version: p.domain.version,
+        chainId: p.domain.chainId,
+        verifyingContract: p.domain.verifyingContract as `0x${string}`,
+      },
+      types: PERMIT_TYPES,
+      primaryType: 'Permit',
+      message: {
+        owner: p.message.owner as `0x${string}`,
+        spender: p.message.spender as `0x${string}`,
+        value: p.message.value,
+        nonce: p.message.nonce,
+        deadline: p.message.deadline,
+      },
+    }),
+  );
   const call = fillPermitSignature(opts.contract.call, signature);
   decodeContract(opts.contract, opts.allowed, opts.shownTotal, call);
   if (!opts.stillValid())
     throw new Error('The price lock ended after the permit signature. Nothing was sent; get a new quote.');
   opts.onStep('Confirm the payment in your wallet');
-  const hash = await sendTransaction(wagmiConfig, {
-    account: opts.account,
-    chainId: opts.chainId as never,
-    to: call.to,
-    data: call.data,
-    value: 0n,
-  });
+  const hash = await ask(seed, 1, () =>
+    sendTransaction(wagmiConfig, {
+      account: opts.account,
+      chainId: opts.chainId as never,
+      to: call.to,
+      data: call.data,
+      value: 0n,
+    }),
+  );
+  setStep(seed, { i: 1, state: 'sent', hash });
+  onSent();
   opts.onStep('Waiting for Robinhood Chain to include the payment');
-  const receipt = await waitForTransactionReceipt(wagmiConfig, { hash, chainId: opts.chainId as never });
-  if (receipt.status !== 'success') throw new Error('The payment transaction reverted. No USDG moved.');
-  return { hashes: [hash], batched: false, contract: true };
+  return { hashes: [await waitForStep(seed, 1, hash, onSent)], batched: false, contract: true };
 }
 
+/** The text for anything thrown while paying. A stopped payment already says what was sent and what was not. */
 export function walletError(e: unknown): string {
-  const err = e as { shortMessage?: string; message?: string; name?: string };
-  if (err?.name === 'UserRejectedRequestError' || /reject|denied/i.test(err?.message ?? ''))
-    return 'You declined the request in your wallet. Nothing was sent.';
+  const err = e as { shortMessage?: string; message?: string };
+  if (e instanceof PayStopped) return e.message;
+  if (isDeclined(e)) return 'You declined the request in your wallet.';
   return err?.shortMessage ?? err?.message ?? 'The wallet returned an error.';
 }

@@ -8,6 +8,7 @@ import { FeeTable } from "./FeeTable";
 import { useCatalog } from "./ProductList";
 import { TopupPanel } from "./TopupPanel";
 import { ErrorBox, Loading, Notice } from "./ui";
+import { UnfinishedOrder } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 import { CHAIN_ID, config } from "../../config";
 import { chosenOrg, orgApi, sessionToken } from "../../lib/account";
@@ -29,6 +30,7 @@ import {
   toCalls,
   walletError,
 } from "../../lib/pay";
+import { blocking, useStartedPayments } from "../../lib/unfinished";
 
 const EMAIL_RE = /^[^\s@,]{1,64}@[^\s@,]+\.[^\s@,]{2,}$/;
 
@@ -90,6 +92,12 @@ export function Checkout() {
   const [payError, setPayError] = useState<string | null>(null);
   const [requoted, setRequoted] = useState(false);
   const requoteFor = useRef<string | null>(null);
+
+  // A payment this browser started and did not finish comes first: after a refresh, a timeout or a declined later
+  // transaction the same order is checked and continued, never offered again as a new payment.
+  const started = useStartedPayments("order");
+  const thisStarted = started.find((e) => e.id === quote?.orderId);
+  const unfinished = phase === "signing" ? undefined : (thisStarted ?? blocking(started));
 
   const products = catalog.state === "ready" ? catalog.data.products : [];
   const payOptions: PayAsset[] =
@@ -228,7 +236,7 @@ export function Checkout() {
 
   // re-quote once when the 15-minute lock ends while the buyer is still reviewing
   useEffect(() => {
-    if (!quote || phase !== "review") return;
+    if (!quote || phase !== "review" || thisStarted) return;
     const left = msLeft(quote.lockedUntil, Date.now());
     const t = setTimeout(() => {
       if (requoteFor.current === quote.orderId) return;
@@ -237,7 +245,7 @@ export function Checkout() {
       void getQuote();
     }, left + 250);
     return () => clearTimeout(t);
-  }, [quote, phase, getQuote]);
+  }, [quote, phase, getQuote, thisStarted]);
 
   // a quote belongs to one wallet; a different wallet must quote again
   const quotedFor = useRef(address);
@@ -255,9 +263,14 @@ export function Checkout() {
     setPhase("signing");
     try {
       const stillValid = () => msLeft(quote.lockedUntil, Date.now()) > 0;
+      const ref = { id: quote.orderId, kind: "order" as const };
+      // told at once, so the server looks for the payment even if this page is closed before the last step
+      const onHashes = (hashes: string[]) =>
+        void api.submitted(quote.orderId, hashes).catch(() => undefined);
       const res =
         contractPath && quote.contract
           ? await signAndSendContract({
+              pay: ref,
               account: address,
               chainId: CHAIN_ID,
               contract: quote.contract,
@@ -265,8 +278,10 @@ export function Checkout() {
               shownTotal: total,
               stillValid,
               onStep: setStep,
+              onHashes,
             })
           : await decodeAndSend({
+              pay: ref,
               account: address,
               chainId: CHAIN_ID,
               calls: quote.calls,
@@ -275,6 +290,7 @@ export function Checkout() {
               unit,
               stillValid,
               onStep: setStep,
+              onHashes,
             });
       const sentHashes = paymentHashes(decode.ok, res);
       let note = "";
@@ -299,14 +315,31 @@ export function Checkout() {
 
   const wrongChain = isConnected && chainId !== CHAIN_ID;
   const canQuote =
-    Object.keys(formErrors).length === 0 && isConnected && !wrongChain && phase === "form";
+    Object.keys(formErrors).length === 0 &&
+    isConnected &&
+    !wrongChain &&
+    phase === "form" &&
+    !unfinished;
   const show = (k: string) => touched && formErrors[k];
+
+  const unfinishedBox = unfinished && (
+    <UnfinishedOrder
+      key={unfinished.id}
+      entry={unfinished}
+      onAside={() => {
+        setQuote(null);
+        setPayError(null);
+        setPhase("form");
+      }}
+    />
+  );
 
   if (catalog.state === "loading") return <Loading label="Loading the card catalogue" />;
   if (catalog.state === "error")
     return (
       <div className="page">
         <h1>Buy a card</h1>
+        {unfinishedBox}
         <ErrorBox error={catalog.error} retry={catalog.reload} />
       </div>
     );
@@ -314,6 +347,7 @@ export function Checkout() {
     return (
       <div className="page">
         <h1>Buy a card</h1>
+        {unfinishedBox}
         <p className="muted">
           No cards are on offer right now. The catalogue follows the Provider; check back later.
         </p>
@@ -350,6 +384,8 @@ export function Checkout() {
           before your wallet is asked for anything.
         </p>
       </div>
+
+      {unfinishedBox}
 
       <div className="checkout-grid">
         <form
@@ -511,13 +547,13 @@ export function Checkout() {
             <button
               type="submit"
               className="k-button live-block"
-              disabled={!isConnected || wrongChain}
+              disabled={!isConnected || wrongChain || !!unfinished}
             >
               Get a quote
             </button>
           )}
           {phase === "quoting" && <Loading label="Building your quote" />}
-          {phase === "review" && (
+          {phase === "review" && !unfinished && (
             <button
               type="button"
               className="k-button subtle live-block"
@@ -621,14 +657,18 @@ export function Checkout() {
               )}
               {payError && <Notice tone="error">{payError}</Notice>}
               {step && <p className="step">{step}…</p>}
-              <button
-                type="button"
-                className="k-button live-block"
-                disabled={!decode || !("ok" in decode) || phase !== "review" || wrongChain || short}
-                onClick={() => void pay()}
-              >
-                {phase === "signing" ? "Waiting for your wallet…" : "Pay and sign"}
-              </button>
+              {!unfinished && (
+                <button
+                  type="button"
+                  className="k-button live-block"
+                  disabled={
+                    !decode || !("ok" in decode) || phase !== "review" || wrongChain || short
+                  }
+                  onClick={() => void pay()}
+                >
+                  {phase === "signing" ? "Waiting for your wallet…" : "Pay and sign"}
+                </button>
+              )}
               <p className="small muted">
                 Payments settle on Robinhood Chain and are final; refunds are issued in USDG on
                 Robinhood Chain, to the paying wallet, only for unfulfilled orders. Order{" "}

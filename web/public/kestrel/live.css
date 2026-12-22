@@ -87,6 +87,9 @@
 .live-page .live-panel + .live-panel {
   margin-top: 24px;
 }
+.live-page .live-panel + .checkout-grid {
+  margin-top: 24px;
+}
 .live-page fieldset {
   border: 0;
   padding: 0;

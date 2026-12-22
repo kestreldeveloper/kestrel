@@ -1,0 +1,85 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, test, vi } from "vitest";
+import type { Checkout } from "./api";
+import type { PayEntry, PayStep } from "./payJournal";
+
+vi.mock("wagmi/actions", () => ({}));
+vi.mock("./wagmi", () => ({ wagmiConfig: {}, explorerFor: () => "https://explorer.test" }));
+
+const { blocking, describeUnfinished, orderSeen } = await import("./unfinished");
+const { UnfinishedBox } = await import("../kestrel/live/Unfinished");
+
+const h = `0x${"ab".repeat(32)}` as const;
+const entry = (steps: PayStep[], over: Partial<PayEntry> = {}): PayEntry => ({
+  id: "ord_1",
+  kind: "order",
+  chainId: 4663,
+  account: "0x1111111111111111111111111111111111111111",
+  mode: "single",
+  digest: "0x1",
+  kinds: ["approve", "deposit", "fee"],
+  steps,
+  at: 1,
+  ...over,
+});
+const done = (i: number): PayStep => ({ i, state: "confirmed", hash: h });
+const order = (status: string, progress?: string) =>
+  ({
+    status,
+    ...(progress ? { progress: { status: progress, leg: "card", supportId: null } } : {}),
+  }) as Checkout;
+
+describe("what is offered for a payment that was started", () => {
+  test("the fee is missing: continue it", () => {
+    const e = entry([done(0), done(1)]);
+    expect(describeUnfinished(e, "open")).toMatchObject({ canContinue: true });
+    expect(blocking([e])).toBe(e);
+  });
+  test("sent and not on chain yet, or no answer from the wallet: only a status check", () => {
+    const waiting = describeUnfinished(entry([done(0), { i: 1, state: "sent", hash: h }]), "open");
+    expect(waiting.canContinue).toBe(false);
+    expect(waiting.text).toContain("Still waiting");
+    const asked = describeUnfinished(entry([done(0), { i: 1, state: "prompted" }]), "open");
+    expect(asked.canContinue).toBe(false);
+    expect(asked.text).toContain("Check your wallet and the order before paying again");
+  });
+  test("an order that closed or was already seen is never continued", () => {
+    const e = entry([done(0), done(1)]);
+    expect(describeUnfinished(e, "closed").canContinue).toBe(false);
+    expect(describeUnfinished(e, "seen").canContinue).toBe(false);
+  });
+  test("a finished payment, or one set aside, does not hold up another one", () => {
+    expect(blocking([entry([done(0), done(1), done(2)])])).toBeUndefined();
+    expect(blocking([entry([done(0), done(1)], { aside: true })])).toBeUndefined();
+  });
+  test("the worker's word on the order comes before the quote's copy", () => {
+    expect(orderSeen(order("built", "landed"))).toBe("seen");
+    expect(orderSeen(order("built", "review"))).toBe("seen");
+    expect(orderSeen(order("built", "built"))).toBe("open");
+    expect(orderSeen(order("expired"))).toBe("closed");
+    expect(orderSeen("gone")).toBe("closed");
+    expect(orderSeen(null)).toBeNull();
+  });
+});
+
+describe("the box on the page", () => {
+  const html = (e: PayEntry) =>
+    renderToStaticMarkup(
+      createElement(UnfinishedBox, {
+        entry: e,
+        seen: "open",
+        title: "A payment is not finished",
+        busy: "",
+        onCheck: () => undefined,
+        onContinue: () => undefined,
+      }),
+    );
+  test("offers a status check, and to continue only what was not sent", () => {
+    expect(html(entry([done(0), done(1)]))).toContain("Continue this payment");
+    const asked = html(entry([done(0), { i: 1, state: "prompted" }]));
+    expect(asked).toContain("Check status");
+    expect(asked).not.toContain("Continue this payment");
+    expect(asked).not.toMatch(/Pay and sign|Nothing was sent/);
+  });
+});

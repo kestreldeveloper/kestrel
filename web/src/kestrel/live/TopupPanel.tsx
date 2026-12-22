@@ -13,9 +13,16 @@ import {
 } from "../../lib/decode";
 import { formatUnitsTrim, parseUsd, usdg } from "../../lib/money";
 import { decodeAndSend, toCalls, walletError } from "../../lib/pay";
+import { allConfirmed, removeEntry, setAside } from "../../lib/payJournal";
+import { refreshPayment } from "../../lib/paySend";
+import { blocking, useStartedPayments } from "../../lib/unfinished";
 import { explorerFor, wagmiConfig } from "../../lib/wagmi";
 import { DecodedLines } from "./DecodedLines";
 import { ErrorBox, Notice } from "./ui";
+import { UnfinishedBox } from "./Unfinished";
+
+/** A bridge quote is not put to the wallet after this long: its price and its Relay order may be out of date. */
+const QUOTE_MS = 10 * 60_000;
 
 /**
  * Pay from another chain: a Relay deposit on the source chain that lands as USDG in the buyer's own wallet on Robinhood
@@ -32,6 +39,17 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
   const [busy, setBusy] = useState("");
   const [hashes, setHashes] = useState<`0x${string}`[]>([]);
   const [startBal, setStartBal] = useState<bigint | null>(null);
+  const [quotedAt, setQuotedAt] = useState(0);
+  const [checking, setChecking] = useState("");
+  // a top-up that was started and not finished is looked up again, never offered again as a new one
+  const started = useStartedPayments("topup").filter((e) => !e.aside);
+  const unfinished = busy || hashes.length > 0 ? undefined : (blocking(started) ?? started[0]);
+  const blocked = !!unfinished && !allConfirmed(unfinished);
+  const check = async (id: string) => {
+    setChecking("Looking up the payment");
+    await refreshPayment(id);
+    setChecking("");
+  };
 
   const src = sources.find((s) => s.chainId === sourceId);
   // SDK-03: the token, decimals and symbol shown and checked come from the table built into this site for the chain
@@ -76,10 +94,10 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
   }, [topup, allowed, pinned, sourceId]);
   const wrongChainOnCall = topup?.calls.some((c) => c.chainId !== sourceId);
 
-  if (sources.length === 0) return null;
+  if (sources.length === 0 && !unfinished) return null;
 
   async function quote() {
-    if (!address || !src) return;
+    if (!address || !src || blocked) return;
     if (parseUsd(amount) === null) {
       setErr(new Error("Enter an amount in USD, up to 2 decimals."));
       return;
@@ -87,6 +105,9 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
     setErr(null);
     setBusy("Getting a bridge quote");
     setHashes([]);
+    // a top-up that is on chain needs no record any more once a new one is asked for
+    for (const e of started) if (allConfirmed(e)) removeEntry(e.id);
+    setQuotedAt(Date.now());
     try {
       setTopup(
         await api.topupQuote({
@@ -104,7 +125,16 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
   }
 
   async function send() {
-    if (!topup || !address || !allowed || !decode || !("ok" in decode) || wrongChainOnCall) return;
+    if (
+      !topup ||
+      !address ||
+      !allowed ||
+      !decode ||
+      !("ok" in decode) ||
+      wrongChainOnCall ||
+      blocked
+    )
+      return;
     setErr(null);
     try {
       setStartBal(
@@ -121,6 +151,7 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
         await switchChainAsync({ chainId: sourceId as never });
       }
       const res = await decodeAndSend({
+        pay: { id: topup.topupId, kind: "topup" },
         account: address,
         chainId: sourceId,
         calls: topup.calls,
@@ -128,7 +159,7 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
         shownTotal: amountFromWire(topup.amountIn, "the amount shown"),
         unit: "USDG",
         topupFrom: sourceId,
-        stillValid: () => true,
+        stillValid: () => Date.now() - quotedAt < QUOTE_MS,
         onStep: setBusy,
       });
       setHashes(res.hashes);
@@ -163,6 +194,36 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
           {open ? "Close" : "Top up"}
         </button>
       </div>
+      {unfinished && (
+        <UnfinishedBox
+          entry={unfinished}
+          title={blocked ? "A top-up is not finished" : "Your last top-up was sent"}
+          text={
+            blocked
+              ? undefined
+              : "It is on chain. The USDG usually arrives in your wallet on Robinhood Chain in under a minute. Do not send it again."
+          }
+          busy={checking}
+          onCheck={() => void check(unfinished.id)}
+          aside={
+            blocked
+              ? {
+                  label: "Start another top-up",
+                  warning:
+                    "A new top-up is a separate payment. If this one was sent as well, both are taken from your wallet, so check your wallet first.",
+                  onClick: () => {
+                    setAside(unfinished.id);
+                    setTopup(null);
+                  },
+                }
+              : {
+                  label: "Hide this",
+                  warning: "Seen it arrive?",
+                  onClick: () => removeEntry(unfinished.id),
+                }
+          }
+        />
+      )}
       {open && (
         <div className="topup-body">
           {!isConnected && <p className="small muted">Connect a wallet first.</p>}
@@ -199,7 +260,7 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
             <button
               type="button"
               className="k-button"
-              disabled={!isConnected || !!busy}
+              disabled={!isConnected || !!busy || blocked}
               onClick={() => void quote()}
             >
               Get bridge quote
@@ -234,7 +295,12 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
                 type="button"
                 className="k-button"
                 disabled={
-                  !decode || !("ok" in decode) || !!busy || wrongChainOnCall || hashes.length > 0
+                  !decode ||
+                  !("ok" in decode) ||
+                  !!busy ||
+                  wrongChainOnCall ||
+                  hashes.length > 0 ||
+                  blocked
                 }
                 onClick={() => void send()}
               >

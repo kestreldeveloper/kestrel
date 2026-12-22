@@ -8,10 +8,12 @@ import { decodeCardTopup, shownTotal } from "../../lib/cardTopup";
 import { type DecodedBatch, DecodeRefused } from "../../lib/decode";
 import { ethWithUsd, holdsLess, parseUsd, usd, usdg } from "../../lib/money";
 import { decodeAndSend, paymentHashes, supportsAtomic, walletError } from "../../lib/pay";
+import { blocking, useStartedPayments } from "../../lib/unfinished";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
 import { FeeTable } from "./FeeTable";
 import { ErrorBox, Notice } from "./ui";
+import { UnfinishedOrder } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 
 /**
@@ -42,6 +44,13 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
   // The first load is the card's face value; later loads are whatever the payer asks for (the API holds the caps).
   const [amount, setAmount] = useState(() => (Number(card.fees.cardMicros) / 1e6).toFixed(2));
   const loadMicros = parseUsd(amount);
+  // a load of this card that was started and not finished is checked and continued, never offered again as a new one
+  const started = useStartedPayments("load").filter(
+    (e) => e.card === card.orderId || e.mode === "unknown",
+  );
+  const unfinished = busy
+    ? undefined
+    : (started.find((e) => e.id === leg?.orderId) ?? blocking(started));
 
   useEffect(() => {
     setLeg(null);
@@ -142,6 +151,12 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
     setBusy(true);
     try {
       const res = await decodeAndSend({
+        pay: {
+          id: leg.orderId,
+          kind: "load",
+          card: card.orderId,
+          ...(asked !== null ? { amount: asked.toString() } : {}),
+        },
         account: address,
         chainId: CHAIN_ID,
         calls: leg.calls,
@@ -156,6 +171,7 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
         unit,
         stillValid: () => msLeft(leg.lockedUntil, Date.now()) > 0,
         onStep: setStep,
+        onHashes: (h) => void api.submitted(leg.orderId, h).catch(() => undefined),
       });
       let note = "";
       const hashes = paymentHashes(decode.ok, res);
@@ -177,6 +193,19 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
       setStep("");
     }
   }
+
+  if (unfinished)
+    return (
+      <UnfinishedOrder
+        key={unfinished.id}
+        entry={unfinished}
+        card={card}
+        onAside={() => {
+          setLeg(null);
+          setPayError(null);
+        }}
+      />
+    );
 
   return (
     <section className="k-glass live-panel topup-leg" aria-live="polite">
