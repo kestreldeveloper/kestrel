@@ -415,7 +415,11 @@ describe('settlement jobs', () => {
       await scheduleSettlementJobs(q);
       await scheduleSettlementJobs(q); // idempotent
       const ids = await getRedis().zrange('kestrel-settle-test:orders:repeat', '0', '-1');
-      expect(ids.sort()).toEqual(['settlement-reconcile', 'settlement-relay-refunds']);
+      expect(ids.sort()).toEqual([
+        'settlement-forget-emails',
+        'settlement-reconcile',
+        'settlement-relay-refunds',
+      ]);
     } finally {
       await q.obliterate({ force: true });
       await q.close();

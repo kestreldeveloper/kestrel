@@ -15,7 +15,7 @@ import { createApp } from '../../app';
 import { config } from '../../config';
 import { closeDb, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
-import { batchRows, builtOps, cards, orders, orgMembers, paymentClaims } from '../../db/schema';
+import { batches, batchRows, builtOps, cards, orders, orgMembers, paymentClaims } from '../../db/schema';
 import { closeRedis, getRedis } from '../../lib/redis';
 import { decodeBulkBatch } from '../../shared/decode';
 import { softAuthenticator } from '../accounts/testkit';
@@ -35,6 +35,7 @@ import { type EmitJob, webhookDeps } from '../webhooks/events';
 import { ssrfDeps } from '../webhooks/ssrf';
 import { batchKeySettings } from './crypto';
 import { rollupBatch } from './rollup';
+import { forgetUnpaidEmails, UNPAID_EMAIL_DAYS } from './service';
 
 const ORIGIN = 'http://localhost:3000';
 const USDG = config.USDG_ADDRESS.toLowerCase();
@@ -522,6 +523,56 @@ describe('bulk batches', () => {
     const missing = await get(`/v1/orgs/${o.orgId}/batches/bat_${'0'.repeat(32)}`, o.token);
     expect(missing.status).toBe(404);
     expect(missing.body.error.message).toBe('Batch not found.');
+  });
+
+  test('the emails of an upload nobody paid are deleted after 30 days; the same file can then be uploaded again', async () => {
+    expect(UNPAID_EMAIL_DAYS).toBe(30);
+    const age = (id: string, days: number) =>
+      getDb()
+        .update(batchRows)
+        .set({ createdAt: new Date(Date.now() - days * 86_400_000) })
+        .where(eq(batchRows.batchId, id));
+    const emails = async (id: string) =>
+      (await getDb().select().from(batchRows).where(eq(batchRows.batchId, id))).filter((r) => r.emailEnc)
+        .length;
+    const make = async () => {
+      const o = await newOrg();
+      const up = await upload(o.orgId, CSV, o.token);
+      expect(up.status).toBe(201);
+      return { ...o, id: up.body.batch.batchId as string };
+    };
+    const [old, young, bought] = [await make(), await make(), await make()];
+    expect(
+      (await post(`/v1/orgs/${old.orgId}/batches/${old.id}/approval`, {}, old.token)).body.decision,
+    ).toBe('allow');
+    await age(old.id, 31);
+    await age(young.id, 29);
+    // a payment was built for this one: it is an order now, not an abandoned upload
+    await age(bought.id, 31);
+    await getDb()
+      .update(batches)
+      .set({ payHash: `0x${'ab'.repeat(32)}` })
+      .where(eq(batches.id, bought.id));
+
+    expect(await forgetUnpaidEmails()).toBe(1);
+    expect(await emails(old.id)).toBe(0);
+    expect(await emails(young.id)).toBe(3);
+    expect(await emails(bought.id)).toBe(3);
+    expect(await forgetUnpaidEmails()).toBe(0);
+
+    const late = await post(`/v1/orgs/${old.orgId}/batches/${old.id}/approval`, {}, old.token);
+    expect(late.status).toBe(409);
+    expect(late.body.error.message).toBe(
+      'This upload was not paid within 30 days, so its email addresses were deleted. Upload the file again.',
+    );
+    const again = await upload(old.orgId, CSV, old.token);
+    expect(again.status).toBe(201);
+    expect(again.body.batch.batchId).toBe(old.id);
+    expect(await emails(old.id)).toBe(3);
+    expect(await forgetUnpaidEmails()).toBe(0);
+    expect(
+      (await post(`/v1/orgs/${old.orgId}/batches/${old.id}/approval`, {}, old.token)).body.decision,
+    ).toBe('allow');
   });
 
   test('API keys need batches:write to upload; any key of the org reads; others are refused', async () => {

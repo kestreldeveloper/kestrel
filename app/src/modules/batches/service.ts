@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { and, asc, desc, eq, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 import { decodeFunctionData, encodeFunctionData, erc20Abi, type Hex } from 'viem';
 import { config } from '../../config';
 import { getDb } from '../../db/client';
@@ -190,6 +190,47 @@ export async function getBatchRow(orgId: string, batchId: string): Promise<Batch
   return b;
 }
 
+/** An upload nobody paid keeps its recipients' emails for this many days (the Privacy Policy says the same number). */
+export const UNPAID_EMAIL_DAYS = 30;
+
+/**
+ * Erases the emails of uploads left without a payment for UNPAID_EMAIL_DAYS and puts them back to `building`, so the
+ * same file can be uploaded again (which stores the emails anew and restarts the clock). A batch with a payment built
+ * is never touched: its rows gave their emails up when it was built. Returns how many uploads it cleared.
+ */
+export async function forgetUnpaidEmails(): Promise<number> {
+  const cutoff = new Date(batchSettings.now() - UNPAID_EMAIL_DAYS * 86_400_000);
+  return getDb().transaction(async (tx) => {
+    const holding = tx
+      .select({ id: batchRows.batchId })
+      .from(batchRows)
+      .where(and(isNotNull(batchRows.emailEnc), lt(batchRows.createdAt, cutoff)));
+    // the row lock orders this with a re-upload and with a payment being stored (both write the batch row)
+    const old = await tx
+      .select({ id: batches.id })
+      .from(batches)
+      .where(and(isNull(batches.payHash), inArray(batches.id, holding)))
+      .for('update', { skipLocked: true });
+    if (old.length === 0) return 0;
+    const ids = old.map((b) => b.id);
+    // the age is read again under the lock: a re-upload that just finished has new rows
+    const cleared = await tx
+      .update(batchRows)
+      .set({ emailEnc: null })
+      .where(
+        and(inArray(batchRows.batchId, ids), isNotNull(batchRows.emailEnc), lt(batchRows.createdAt, cutoff)),
+      )
+      .returning({ id: batchRows.batchId });
+    const done = [...new Set(cleared.map((r) => r.id))];
+    if (done.length > 0)
+      await tx
+        .update(batches)
+        .set({ status: 'building', approvalRequestId: null, updatedAt: new Date() })
+        .where(inArray(batches.id, done));
+    return done.length;
+  });
+}
+
 const rowsOf = (batchId: string) =>
   getDb().select().from(batchRows).where(eq(batchRows.batchId, batchId)).orderBy(asc(batchRows.rowNo));
 
@@ -259,6 +300,11 @@ export async function requestApproval(input: Who & { batchId: string }): Promise
       };
   }
   const rows = await rowsOf(b.id);
+  if (rows.some((r) => !r.emailEnc))
+    throw new AppError(
+      'CONFLICT',
+      `This upload was not paid within ${UNPAID_EMAIL_DAYS} days, so its email addresses were deleted. Upload the file again.`,
+    );
   const d = await decideBatch(input.orgId, input.memberId, rows);
   if (d.decision === 'refuse') throw new AppError('FORBIDDEN', d.reason);
   if (d.decision === 'allow') {

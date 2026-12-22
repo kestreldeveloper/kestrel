@@ -1251,6 +1251,7 @@ describe('worker', () => {
       expect((await repeat(MONEY_QUEUE)).sort()).toEqual([
         'money-provider-events',
         'money-sweep',
+        'settlement-forget-emails',
         'settlement-reconcile',
         'settlement-relay-refunds',
       ]);
