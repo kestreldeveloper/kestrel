@@ -19,7 +19,7 @@ import {
   DecodeRefused,
   decodeCheckoutBatch,
 } from "../../lib/decode";
-import { describeFee, eth, ethWithUsd, parseUsd, usd, usdg } from "../../lib/money";
+import { describeFee, eth, ethWithUsd, holdsLess, parseUsd, usd, usdg } from "../../lib/money";
 import {
   decodeAndSend,
   decodeContract,
@@ -338,11 +338,8 @@ export function Checkout() {
       : usdgBal.data !== undefined
         ? usdg(usdgBal.data)
         : undefined;
-  const short =
-    shown &&
-    (unit === "ETH"
-      ? ethBal.data !== undefined && ethBal.data.value < shown.total
-      : usdgBal.data !== undefined && usdgBal.data < shown.total);
+  // a payment the wallet cannot cover is never put to it
+  const short = holdsLess(unit === "ETH" ? ethBal.data?.value : usdgBal.data, shown?.total);
 
   return (
     <div className="page checkout">
@@ -627,7 +624,7 @@ export function Checkout() {
               <button
                 type="button"
                 className="k-button live-block"
-                disabled={!decode || !("ok" in decode) || phase !== "review" || wrongChain}
+                disabled={!decode || !("ok" in decode) || phase !== "review" || wrongChain || short}
                 onClick={() => void pay()}
               >
                 {phase === "signing" ? "Waiting for your wallet…" : "Pay and sign"}

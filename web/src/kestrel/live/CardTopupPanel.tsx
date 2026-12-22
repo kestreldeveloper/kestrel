@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "./nav";
-import { useAccount } from "wagmi";
+import { erc20Abi } from "viem";
+import { useAccount, useBalance, useReadContract } from "wagmi";
 import { CHAIN_ID, config } from "../../config";
 import { ApiError, api, type Checkout } from "../../lib/api";
 import { decodeCardTopup, shownTotal } from "../../lib/cardTopup";
 import { type DecodedBatch, DecodeRefused } from "../../lib/decode";
-import { ethWithUsd, parseUsd, usd, usdg } from "../../lib/money";
+import { ethWithUsd, holdsLess, parseUsd, usd, usdg } from "../../lib/money";
 import { decodeAndSend, paymentHashes, supportsAtomic, walletError } from "../../lib/pay";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
@@ -79,7 +80,27 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
     }
   }, [leg, card, address, asked]);
 
+  const asset = leg?.pay?.asset ?? "USDG";
+  const usdgBal = useReadContract({
+    address: config.usdg,
+    abi: erc20Abi,
+    functionName: "balanceOf",
+    args: address ? [address] : undefined,
+    chainId: CHAIN_ID,
+    query: { enabled: !!address && !!leg, refetchInterval: 15_000 },
+  });
+  const ethBal = useBalance({
+    address,
+    chainId: CHAIN_ID,
+    query: { enabled: !!address && !!leg, refetchInterval: 15_000 },
+  });
+
   if (!t) return null;
+  // a payment the wallet cannot cover is never put to it: sent one by one, its approve would go through first
+  const short =
+    !!decode &&
+    "ok" in decode &&
+    holdsLess(asset === "ETH" ? ethBal.data?.value : usdgBal.data, decode.ok.totalOut);
   const est = card.topupEstimate;
   // The card stays open for loads: the payer can load it whenever the card order is issued or fulfilled and no load
   // payment is in progress. The API answers with the daily cap message when a load would pass a cap.
@@ -229,12 +250,18 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
               what this site expects, so your wallet will not be asked to sign it.
             </Notice>
           )}
+          {short && (
+            <Notice tone="warn">
+              Your wallet holds less {asset} on Robinhood Chain than this total. Add {asset} to it
+              first; this page then lets you pay.
+            </Notice>
+          )}
           {payError && <Notice tone="error">{payError}</Notice>}
           {step && <p className="step">{step}…</p>}
           <button
             type="button"
             className="k-button"
-            disabled={busy || !decode || !("ok" in decode) || chainId !== CHAIN_ID}
+            disabled={busy || !decode || !("ok" in decode) || chainId !== CHAIN_ID || short}
             onClick={() => void pay()}
           >
             {busy ? "Waiting for your wallet…" : "Load the card and sign"}

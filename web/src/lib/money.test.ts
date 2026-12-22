@@ -7,6 +7,7 @@ import {
   feesAddUp,
   formatMicros,
   formatUnitsTrim,
+  holdsLess,
   parseUsd,
   usd,
   usdg,
@@ -95,6 +96,19 @@ describe('fee display', () => {
     expect(parseUsd('-5')).toBeNull();
     expect(parseUsd('')).toBeNull();
     expect(parseUsd('1e3')).toBeNull();
+  });
+});
+
+describe('a wallet that holds too little', () => {
+  it('is short below the amount, not at it', () => {
+    expect(holdsLess(52_169_999n, 52_170_000n)).toBe(true);
+    expect(holdsLess(52_170_000n, 52_170_000n)).toBe(false);
+    expect(holdsLess(0n, 1n)).toBe(true);
+  });
+
+  it('does not block a payment whose amount or balance is not known yet', () => {
+    expect(holdsLess(undefined, 52_170_000n)).toBe(false);
+    expect(holdsLess(1n, undefined)).toBe(false);
   });
 });
 

@@ -88,6 +88,10 @@ export function feesAddUp(f: Fees, cardLater = false): boolean {
   return sum === toMicros(f.totalMicros);
 }
 
+/** The wallet holds less than the payment takes. False while either figure is unknown: the wallet then decides. */
+export const holdsLess = (balance: bigint | undefined, total: bigint | undefined): boolean =>
+  balance !== undefined && total !== undefined && balance < total;
+
 export const shortAddr = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 
 /** Base units -> decimal text, trimmed to `maxDecimals` (rounded down), at least `minDecimals`. */
