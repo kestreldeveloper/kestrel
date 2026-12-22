@@ -11,6 +11,10 @@
 # FORK_RUN_PG_PORT (5483), FORK_RUN_REDIS_PORT (6433), FORK_RUN_KEEP=1 to leave the scratch directory.
 # Starts its own anvil, Postgres and Redis on those ports and stops each by its pid on exit. Results:
 # contracts/cache/fork-run/result.json and tables.md (gitignored).
+#
+# web/checks/fork-site.sh reuses this script for its chain, Postgres and Redis: FORK_RUN_ENTRY=<bash script> runs that
+# script instead of the transaction run (same environment), FORK_RUN_NAME names its scratch directory under .fork/, and
+# FORK_RUN_HARDFORK sets anvil's hardfork (default cancun).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -23,10 +27,12 @@ PORT="${FORK_RUN_PORT:-18700}"
 ARB_PORT="${FORK_RUN_ARB_PORT:-18701}"
 PG_PORT="${FORK_RUN_PG_PORT:-5483}"
 REDIS_PORT="${FORK_RUN_REDIS_PORT:-6433}"
+NAME="${FORK_RUN_NAME:-run}"
 out="$root/contracts/cache/fork-run"
-work="$root/.fork/run"
+work="$root/.fork/$NAME"
 
 die() { echo "fork-run: $*" >&2; exit 1; }
+[[ "$NAME" =~ ^[a-z][a-z-]*$ ]] || die "FORK_RUN_NAME: lower-case letters and dashes only"
 for t in anvil forge cast bun initdb pg_ctl redis-server redis-cli curl; do
   command -v "$t" >/dev/null 2>&1 || die "$t not found"
 done
@@ -69,7 +75,7 @@ echo "fork-run: forge build"
 block="$(cast block-number --rpc-url "$RH_RPC")"
 echo "fork-run: anvil fork of 4663 at block $block on 127.0.0.1:$PORT"
 anvil --host 127.0.0.1 --port "$PORT" --fork-url "$RH_RPC" --fork-block-number "$block" --chain-id 4663 \
-  --hardfork cancun --silent >"$work/anvil.log" 2>&1 &
+  --hardfork "${FORK_RUN_HARDFORK:-cancun}" --silent >"$work/anvil.log" 2>&1 &
 pids+=($!)
 wait_rpc "http://127.0.0.1:$PORT" "0x1237"
 
@@ -92,8 +98,18 @@ redis-server --port "$REDIS_PORT" --bind 127.0.0.1 --save '' --appendonly no --d
 pids+=($!)
 for _ in $(seq 1 40); do redis-cli -p "$REDIS_PORT" ping >/dev/null 2>&1 && break; sleep 0.25; done
 
-echo "fork-run: running every transaction"
 status=0
+if [ -n "${FORK_RUN_ENTRY:-}" ]; then
+  # in the background, so a signal reaches the cleanup above at once
+  FORK_URL="http://127.0.0.1:$PORT" FORK_WORK="$work" FORK_BLOCK="$block" \
+    DATABASE_URL="postgres://kestrel@127.0.0.1:$PG_PORT/kestrel_fork" REDIS_URL="redis://127.0.0.1:$REDIS_PORT" \
+    bash "$FORK_RUN_ENTRY" &
+  entry=$!
+  pids+=("$entry")
+  wait "$entry" || status=$?
+  exit "$status"
+fi
+echo "fork-run: running every transaction"
 (cd app && FORK_URL="http://127.0.0.1:$PORT" ARB_FORK_URL="$arb_url" FORK_RUN_OUT="$out" \
   DATABASE_URL="postgres://kestrel@127.0.0.1:$PG_PORT/kestrel_fork" REDIS_URL="redis://127.0.0.1:$REDIS_PORT" \
   bun scripts/fork-run/run.ts) || status=$?

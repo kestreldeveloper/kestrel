@@ -20,7 +20,15 @@ export type RelayMock = {
   status: Map<string, string>;
   /** Relay request id -> the detail fields the refund matcher reads. */
   detail: Map<string, { inTxHashes: string[]; txHashes: string[] }>;
-  quotes: { requestId: string; depositId: string; originChainId: number }[];
+  quotes: {
+    requestId: string;
+    depositId: string;
+    originChainId: number;
+    /** The invoice address and the exact output Relay owes it (destination token units), and what it takes in. */
+    recipient: string;
+    out: bigint;
+    amountIn: bigint;
+  }[];
   /** Restores the real transport. */
   restore: () => void;
 };
@@ -85,7 +93,14 @@ export function installRelayMock(price8: () => Promise<bigint>, usdg: string): R
           token: b.originCurrency,
         });
       }
-      mock.quotes.push({ requestId, depositId, originChainId: b.originChainId });
+      mock.quotes.push({
+        requestId,
+        depositId,
+        originChainId: b.originChainId,
+        recipient: b.recipient,
+        out,
+        amountIn: BigInt(q.details.currencyIn.amount),
+      });
       return new Response(JSON.stringify(q), { status: 200 });
     }
     if (url.pathname.startsWith('/intents/status')) {

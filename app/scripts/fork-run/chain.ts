@@ -356,6 +356,16 @@ export async function safeExec(
 
 // ------------------------------------------------------------------ forge
 
+/** Keeps the deploy and its simulation in one UTC hour (the anchor's FIRST_HOUR is read in the simulation). */
+export async function roomInHour(fork: Fork): Promise<void> {
+  await fork.test.mine({ blocks: 1 });
+  const b = await fork.pub.getBlock();
+  if (Number(b.timestamp % 3600n) > 3300) {
+    await fork.test.setNextBlockTimestamp({ timestamp: (b.timestamp / 3600n + 1n) * 3600n + 30n });
+    await fork.test.mine({ blocks: 1 });
+  }
+}
+
 export type ForgeResult = { code: number; out: string };
 
 /** Runs `forge script` in contracts/ against the fork. Broadcasts sign with the derived deployer (mnemonic index). */

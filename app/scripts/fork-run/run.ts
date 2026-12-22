@@ -39,6 +39,7 @@ import {
   PERMIT2,
   ROLE,
   revertReason,
+  roomInHour,
   safeExec,
   USDG,
   verdict,
@@ -81,16 +82,6 @@ async function deploy(area: string, what: string, name: string, args: unknown[])
   fork.record(area, what, r, r.status === 'success' ? 'deployed' : 'failed');
   if (!r.contractAddress) throw new Error(`${what}: no contract address`);
   return r.contractAddress;
-}
-
-/** Keeps the deploy and its simulation in one UTC hour (the anchor's FIRST_HOUR is read in the simulation). */
-async function roomInHour(): Promise<void> {
-  await fork.test.mine({ blocks: 1 });
-  const b = await fork.pub.getBlock();
-  if (Number(b.timestamp % 3600n) > 3300) {
-    await fork.test.setNextBlockTimestamp({ timestamp: (b.timestamp / 3600n + 1n) * 3600n + 30n });
-    await fork.test.mine({ blocks: 1 });
-  }
 }
 
 /**
@@ -169,7 +160,7 @@ async function phaseDeploy() {
   );
   dry('owner Safe with threshold 1', { KESTREL_OWNER_SAFE: oneOfOne }, 'NotASafe("ownerSafe"');
 
-  await roomInHour();
+  await roomInHour(fork);
   const r = forgeScript(fork, 'script/Deploy.s.sol', env, {
     mnemonicIndex: ROLE.deployer,
     sender: a.deployer.address,
@@ -217,7 +208,7 @@ async function phaseDeploy() {
   );
 
   // a second deployment with the deployer as interim owner: VerifyDeploy passes PENDING, then the Safe accepts
-  await roomInHour();
+  await roomInHour(fork);
   const k2 = await deploy(
     'deploy (pending)',
     'KestrelCheckout, interim owner = deployer',
