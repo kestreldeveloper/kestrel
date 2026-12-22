@@ -76,12 +76,16 @@ beforeEach(() => {
   s.proved = [];
 });
 
+/** The page came up while the batch was still waiting for its payment, and is opened when it is `status`. */
 async function opened(status: BatchStatus, orderStatus: string) {
-  s.status = status;
-  s.orderStatus = orderStatus;
+  s.status = "awaiting_payment";
+  s.orderStatus = "built";
   const props = { org: { orgId: "org_1", token: "t" }, canBuy: true };
   const p = mount(Bulk, props, () => new Promise((r) => setTimeout(r, 2)));
   await p.settle();
+  expect(s.settled).toEqual([]);
+  s.status = status;
+  s.orderStatus = orderStatus;
   await p.act(p.button("Open it"), "onClick");
   const box = p.all().find((e) => e.props.entry);
   type Seen = Parameters<typeof describeUnfinished>[1];
@@ -107,6 +111,17 @@ describe("a batch payment that was started", () => {
       expect(p.button("Sign and pay")).toBeUndefined();
     },
   );
+
+  test("the server has the payment when the page comes up: settled with nobody opening it", async () => {
+    s.status = "paid";
+    s.orderStatus = "landed";
+    const props = { org: { orgId: "org_1", token: "t" }, canBuy: true };
+    const p = mount(Bulk, props, () => new Promise((r) => setTimeout(r, 2)));
+    await p.settle();
+    expect(s.settled).toEqual(["bat_1"]);
+    expect(s.removed).toEqual([]);
+    p.unmount();
+  });
 
   test("a batch that closed unpaid is not continued, and can be put away", async () => {
     const p = await opened("failed", "expired");
@@ -139,11 +154,13 @@ describe("a batch payment that was started", () => {
   test("a paid batch is still followed after its record is settled", async () => {
     vi.useFakeTimers();
     try {
-      s.status = "delivering";
-      s.orderStatus = "bridged";
+      s.status = "awaiting_payment";
+      s.orderStatus = "built";
       const props = { org: { orgId: "org_1", token: "t" }, canBuy: true };
       const p = mount(Bulk, props, () => vi.advanceTimersByTimeAsync(0));
       await p.settle();
+      s.status = "delivering";
+      s.orderStatus = "bridged";
       await p.act(p.button("Open it"), "onClick");
       const before = s.gets;
       await vi.advanceTimersByTimeAsync(5_100);

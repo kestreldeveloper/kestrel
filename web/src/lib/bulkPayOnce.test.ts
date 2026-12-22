@@ -15,9 +15,17 @@ const s = vi.hoisted(() => ({
   gone: false,
   /** The batch closed with no payment matched to it. */
   closed: false,
+  /** Runs while the paying page waits for the batch to be on chain. */
+  wait: (async () => undefined) as () => Promise<void>,
+  /** What the wallet says when a page asks what became of the payment. */
+  wallet: "pending" as "pending" | "mined" | "silent",
   /** Holds the answers about a batch back until it resolves. */
   hold: {} as Record<string, Promise<void> | undefined>,
 }));
+const mined = {
+  status: "success",
+  receipts: [{ status: "success", transactionHash: `0x${"a".repeat(64)}` }],
+};
 vi.mock("react", async (real) => (await import("./testHooks")).hooks(await real()));
 vi.mock("wagmi", () => ({
   useAccount: () => ({ address: BUYER, chainId: 4663, isConnected: true }),
@@ -26,10 +34,14 @@ vi.mock("wagmi/actions", () => ({
   getAccount: () => ({ address: BUYER, connector: { id: "w" } }),
   getCapabilities: async () => ({ atomic: { status: "supported" } }),
   sendCalls: async () => ({ id: `b${++s.prompts}` }),
-  waitForCallsStatus: async () => ({
-    status: "success",
-    receipts: [{ status: "success", transactionHash: `0x${"a".repeat(64)}` }],
-  }),
+  waitForCallsStatus: async () => {
+    await s.wait();
+    return mined;
+  },
+  getCallsStatus: async () => {
+    if (s.wallet === "silent") return new Promise(() => undefined);
+    return s.wallet === "mined" ? mined : { status: "pending" };
+  },
 }));
 vi.mock("./wagmi", () => ({ wagmiConfig: {}, explorerFor: () => "" }));
 vi.mock("../config", async (real) => {
@@ -92,6 +104,8 @@ beforeEach(() => {
     offline: false,
     gone: false,
     closed: false,
+    wait: async () => undefined,
+    wallet: "pending",
     hold: {},
   });
   vi.stubGlobal("window", {
@@ -308,6 +322,47 @@ describe("a batch that was being matched has arrived", () => {
     s.landed = true;
     await p.wait(20_001);
     await said(p);
+  });
+
+  /** Paid, and refreshed before it was mined. */
+  const refreshed = async () => {
+    s.wait = () => new Promise(() => undefined);
+    void otherTab();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readEntry("bat_A")).toMatchObject({ steps: [{ state: "sent" }] });
+    const p = await page(null);
+    expect(p.text()).toContain("is not finished. Do not pay for the same cards");
+    return p;
+  };
+
+  test("refreshed before it was mined: followed from there, with nobody opening it", async () => {
+    const p = await refreshed();
+    await p.wait(20_001);
+    expect(p.text()).toContain("is not finished");
+    s.wallet = "mined";
+    await p.wait(20_001);
+    expect(p.text()).toContain("is on chain and is being matched");
+    expect(p.text()).not.toContain("is not finished");
+    s.landed = true;
+    await p.wait(20_001);
+    await said(p);
+  });
+
+  test("the wallet never answers after the refresh: the word of the server is enough", async () => {
+    s.wallet = "silent";
+    const p = await refreshed();
+    s.landed = true;
+    await p.wait(20_001);
+    await said(p);
+  });
+
+  test("refreshed before it was mined, in a workspace without the batch: said so once it is on chain", async () => {
+    s.gone = true;
+    const p = await refreshed();
+    s.wallet = "mined";
+    await p.wait(20_001);
+    expect(p.text()).toContain("is on chain, but this workspace does not have that batch");
+    expect(p.button("Hide this")).toBeDefined();
   });
 
   test("seen by another tab first: the same", async () => {

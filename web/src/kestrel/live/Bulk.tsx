@@ -193,10 +193,10 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
     started,
     elsewhere.map((e) => e.id),
   ).filter((e) => e.id !== batch?.batchId && known[e.id] !== "gone");
-  // on chain, but the server was not seen to have it: looked up until it does, which settles it and brings the list
-  // of batches up to date
-  const follow = [...elsewhere.filter(allConfirmed), ...arrived]
-    .filter((e) => known[e.id] !== "gone" && known[e.id] !== "seen")
+  // the server was not seen to have it: looked up until it does, on chain already or not (the page may have been
+  // refreshed before that), which settles it and brings the list of batches up to date
+  const follow = [...elsewhere, ...arrived]
+    .filter((e) => known[e.id] !== "seen" && !(known[e.id] === "gone" && allConfirmed(e)))
     .map((e) => e.id)
     .join();
 
@@ -264,10 +264,13 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
   useEffect(() => {
     if (!follow) return;
     const look = () => {
-      for (const id of follow.split(","))
+      for (const id of follow.split(",")) {
+        // side by side: a wallet that does not answer must not hold up the word of the server
+        void refreshPayment(id).catch(() => undefined);
         refresh(id).catch((e: unknown) => {
           if (e instanceof ApiError && e.status === 404) learn(id, "gone");
         });
+      }
     };
     look();
     const t = setInterval(look, FOLLOW_MS);
