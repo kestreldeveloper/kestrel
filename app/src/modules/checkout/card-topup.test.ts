@@ -20,6 +20,7 @@ import { getOrder, transition } from '../orders/repository';
 import { assertTransition, IllegalTransition, TRANSITIONS } from '../orders/states';
 import { moneyDeps } from '../orders/worker';
 import { mockControl, mockProvider, twoStepMockProvider, twoStepTopupCharge } from '../provider/mock';
+import { ProviderError } from '../provider/types';
 import { runReconcile } from '../settlement/reconcile';
 import { cardTopupCaps, createCardTopup, topupFeeDue, topupsToday } from './card-topup';
 import { TOPUP_NOTE, view } from './routes';
@@ -167,6 +168,22 @@ describe('building the top-up payment', () => {
     await expect(createCardTopup({ parentOrderId: o.orderId, buyer: BUYER })).rejects.toThrow(
       'not issued yet',
     );
+  });
+  test('paid but still being issued by the Provider: try again shortly, never "refused"', async () => {
+    const id = await issuedCard();
+    checkoutSettings.provider = () => ({
+      ...twoStepMockProvider,
+      topupInvoice: async () => {
+        throw new ProviderError('rejected', 'unavailable', 'CARD_NOT_READY');
+      },
+    });
+    await expect(createCardTopup({ parentOrderId: id, buyer: BUYER })).rejects.toMatchObject({
+      code: 'CONFLICT',
+      message: 'The card is still being issued. Try again in a minute. Nothing was charged.',
+    });
+    // nothing is left open: the same press works once the card is there
+    checkoutSettings.provider = () => twoStepMockProvider;
+    expect((await createCardTopup({ parentOrderId: id, buyer: BUYER })).parentOrderId).toBe(id);
   });
   test('only the payer: any other wallet sees no order', async () => {
     const id = await issuedCard();

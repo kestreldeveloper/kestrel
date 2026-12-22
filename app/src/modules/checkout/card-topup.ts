@@ -305,6 +305,12 @@ export async function createCardTopup(req: CardTopupRequest): Promise<CheckoutOr
       await storeBuiltOrder(order);
       return order;
     } catch (error) {
+      // the Provider has the money for the card and is still issuing it (izipay: 30 to 90 seconds)
+      if (error instanceof ProviderError && error.code === 'CARD_NOT_READY')
+        throw new AppError(
+          'CONFLICT',
+          'The card is still being issued. Try again in a minute. Nothing was charged.',
+        );
       throw buildError(error);
     }
   } finally {
