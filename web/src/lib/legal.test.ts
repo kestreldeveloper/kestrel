@@ -25,6 +25,10 @@ describe("terms and privacy", () => {
     expect(src).toMatch(/\.set\(\{ emailEnc: null \}\)/);
     expect(src).toMatch(/sentAt: [^}]*emailEnc: null/);
   });
+  test("the policy and the server agree on when the emails of an unpaid bulk order are deleted", () => {
+    const days = /UNPAID_EMAIL_DAYS = (\d+)/.exec(app("modules/batches/service.ts"))?.[1];
+    expect(text(privacy)).toContain(`within ${days} days of its upload, its emails are deleted`);
+  });
   test("the database has no column for a full card number, security code or expiry", () => {
     expect(app("db/schema.ts")).not.toMatch(/text\('(pan|cvv|cvc|card_number|expiry)/);
   });

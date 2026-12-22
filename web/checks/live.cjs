@@ -120,6 +120,7 @@ function api(route) {
       createdAt: now,
       you: { memberId: "mem_1", role: "owner" },
     });
+  // totals below: the first payment of a two-step card, 10 USD to issue it plus the 0.04 bridge fee (izipay.test.ts)
   if (p === `/v1/orgs/${ORG}/approvals`)
     return json({
       approvals: [
@@ -129,7 +130,7 @@ function api(route) {
           status: "pending",
           approvals: 1,
           threshold: 2,
-          totalMicros: "160200000",
+          totalMicros: "10040000",
         },
       ],
     });
@@ -140,7 +141,7 @@ function api(route) {
       status: "pending",
       threshold: 2,
       approvals: [{ memberId: "mem_2", kind: "passkey", at: now }],
-      totalMicros: "160200000",
+      totalMicros: "10040000",
       summary: { productId: "visa_online", memo: "Approval sample" },
       orderId: null,
       expiresAt: later,
@@ -153,7 +154,7 @@ function api(route) {
           status: "fulfilled",
           productId: "visa_online",
           amountMicros: "50000000",
-          totalMicros: "60200000",
+          totalMicros: "10040000",
           payWith: "USDG",
           memberId: "mem_1",
           memo: "Design fee",
@@ -166,7 +167,7 @@ function api(route) {
           status: "issued",
           productId: "mastercard_online",
           amountMicros: "25000000",
-          totalMicros: "35100000",
+          totalMicros: "10040000",
           payWith: "ETH",
           memberId: "mem_1",
           memo: null,

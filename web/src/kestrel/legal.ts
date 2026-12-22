@@ -136,7 +136,7 @@ export const privacy = {
       heading: "How long we keep it",
       body: [
         "For a single order, the recipient’s email is kept encrypted until the card link has been sent or the order ends without a card. We then delete it and keep only a fingerprint of the address, used for limits and to confirm the recipient.",
-        "For a bulk order, each email is kept encrypted until its order is created. If a bulk order is never finished, its encrypted emails stay until you ask us to delete them.",
+        "For a bulk order, each email is kept encrypted until its order is created. If nobody pays for a bulk order within 30 days of its upload, its emails are deleted.",
         "Order, payment and audit records are kept for as long as we need them for accounting, disputes, security and legal duties. Older server logs are deleted automatically as new ones are written.",
       ],
     },
