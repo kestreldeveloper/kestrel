@@ -83,7 +83,7 @@ card order plus one top-up order per payment onto it, all on the normal order ma
    today."). While orders are closed (wind-down) a repeat top-up is refused; a first top-up still completes its card.
 6. Expiry and refunds follow the first payment: an unpaid top-up expires with its price lock or invoice; a top-up whose
    Relay order fails or refunds is refunded in USDG on Robinhood Chain to the paying wallet, and its Kestrel fee stays
-   as credit on the card for the next top-up; a top-up izipay has been paid for but has not credited 30 minutes after
+   as credit on the card for the next top-up; a top-up izipay does not show as credited 30 minutes after
    bridging goes to review (`topup_not_credited`) with a critical alert for the team; the worker looks again every
    5 minutes and closes it once izipay shows it credited (any answer but paid: item 7). The card order waits in `issued`
    while its first top-up is open.
@@ -91,7 +91,7 @@ card order plus one top-up order per payment onto it, all on the normal order ma
    (`invoice_unreadable_after_bridge`) with a critical alert. A read our own rate limit or Redis stopped does not count:
    the order stays `bridged` and is tried again. The worker looks again every 5 minutes, at most 3 orders a run in turn
    (`topup_not_credited` ones included): paid (a top-up: credited) moves the order on as usual; failed, expired or
-   still unpaid becomes the new review reason with one more alert, and from then on only a person moves the order.
+   (a card order) still unpaid becomes the new review reason with one more alert, and from then on only a person moves the order.
    The same holds for a paid card order while izipay makes the card: a failed read uses no issue attempt, the order
    stays `paid`, and after 30 minutes it goes to review for the same reason and is checked in the same way.
 

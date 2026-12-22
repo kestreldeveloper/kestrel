@@ -386,6 +386,20 @@ describe('the worker on the top-up payment', () => {
     now = () => Date.now() + 365 * 86_400_000;
     expect(await advanceOrder(id)).toBe('issued');
   });
+  test('bridged but not seen by the Provider past the stuck time: review, and it finishes once credited', async () => {
+    const id = await issuedCard();
+    const leg = await createCardTopup({ parentOrderId: id, buyer: BUYER });
+    await force(leg.orderId, ['built', 'landed', 'bridged']);
+    now = () => Date.now() + (orderSettings.stuckSec + 60) * 1000;
+    expect(await advanceOrder(leg.orderId)).toBe('review');
+    // the Provider has the money and may credit it any time: a reason no refund is paid on, looked at again
+    expect((await getOrder(leg.orderId))?.reviewReason).toBe('topup_not_credited');
+    await mockControl.payTopup(leg.invoiceId);
+    await mockControl.creditTopup(leg.invoiceId);
+    await advanceOrder(leg.orderId);
+    expect(await advanceOrder(leg.orderId)).toBe('fulfilled');
+    expect((await getOrder(id))?.status).toBe('fulfilled');
+  });
   test('an unpaid top-up expires on its own invoice; the card waits for another', async () => {
     const id = await issuedCard();
     const leg = await createCardTopup({ parentOrderId: id, buyer: BUYER });

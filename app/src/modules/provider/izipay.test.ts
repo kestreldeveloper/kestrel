@@ -307,7 +307,7 @@ describe('izipay money rules', () => {
     expect(sent).toHaveLength(0);
     expect(await getRedis().keys('provider:izipay:*')).toEqual([]);
   });
-  test('an answer funded from the izipay balance is refused, on every call that reads one', async () => {
+  test('an answer funded from the izipay balance is refused, on every call that opens one', async () => {
     const balance = async (p: Promise<unknown>) => {
       const e = await rejects(p, 'unknown', 'FUNDED_FROM_BALANCE');
       expect(e).toBeInstanceOf(BalanceFundedError);
@@ -321,9 +321,6 @@ describe('izipay money rules', () => {
     await balance(izipayProvider.createInvoice(req('ord_2')));
     useFetch(() => ok({ card_id: 'c1', issue_status: 'paid_pending_issue' }, 201));
     await balance(izipayProvider.createInvoice(req('ord_3')));
-    useFetch(() => ok({ card_id: 'c1', issue_status: 'issued', funded_from: 'balance' }));
-    await balance(izipayProvider.invoiceState('c1'));
-    await balance(izipayProvider.issue('c1', 'ord_1'));
     useFetch(() => ok({ topup_id: 't1', status: 'completed' }, 201));
     await balance(izipayTopup('c1', usd(20), 'k1'));
   });
@@ -335,6 +332,10 @@ describe('izipay money rules', () => {
     expect(await izipayProvider.topupState?.('t1')).toBe('credited');
     useFetch(() => ok({ ...live, status: 'pending' }));
     expect(await izipayProvider.topupState?.('t1')).toBe('open');
+    // the same for a card that was paid by its invoice
+    useFetch(() => ok({ card_id: 'c1', issue_status: 'issued', funded_from: 'balance' }));
+    expect(await izipayProvider.invoiceState('c1')).toBe('paid');
+    expect(await izipayProvider.issue('c1', 'ord_1')).toEqual({ cardId: 'c1' });
     // the answer to opening one is still refused: no invoice, so nobody paid it
     useFetch(() => ok({ ...live, status: 'credited' }, 201));
     const e = await rejects(izipayTopup('c1', usd(20), 'k1'), 'unknown', 'FUNDED_FROM_BALANCE');

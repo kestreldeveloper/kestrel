@@ -673,9 +673,14 @@ describe('a paid order waiting for its izipay card while izipay cannot be read',
     expect(await status(id)).toBe('issued');
     expect(await cardsOf(id)).toHaveLength(1);
   }, 30_000);
+  test('a card the buyer paid for is issued although izipay calls it funded from the balance', async () => {
+    const id = await paidCard();
+    expect(await reads(id, ['balance'])).toEqual(['issued']);
+    expect(await cardsOf(id)).toHaveLength(1);
+  }, 30_000);
   test('an answer that was read and refused still counts: a person looks after two', async () => {
     const id = await paidCard();
-    expect(await reads(id, ['balance', 'balance'])).toEqual(['paid', 'review']);
+    expect(await reads(id, ['not_a_status', 'not_a_status'])).toEqual(['paid', 'review']);
     expect((await getOrder(id))?.reviewReason).toBe('provider_issue_failed');
     expect(await cardsOf(id)).toHaveLength(0);
   }, 30_000);

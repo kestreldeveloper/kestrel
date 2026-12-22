@@ -671,10 +671,9 @@ async function readBridged(order: OrderRow): Promise<BridgedRead | null> {
     if (state === 'failed') return { next: 'invoice_failed_after_bridge' };
     if (state === 'expired') return { next: 'invoice_expired_after_bridge' };
     if (!late) return null;
-    return {
-      next: state === 'paid' ? 'topup_not_credited' : 'invoice_unpaid_after_bridge',
-      detail: { topupState: state },
-    };
+    // the money was bridged to the Provider, which can credit it any time (its `pending` covers both waiting and
+    // crediting): the reason the worker keeps looking at, and no refund is paid on
+    return { next: 'topup_not_credited', detail: { topupState: state } };
   }
   const state = await provider.invoiceState(order.providerInvoiceId);
   if (state === 'paid') return { next: 'paid' };

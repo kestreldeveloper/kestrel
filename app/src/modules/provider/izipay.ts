@@ -115,7 +115,8 @@ export class BalanceFundedError extends ProviderError {
   }
 }
 /**
- * izipay must never pay a card or top-up from the izipay account balance. An answer that says so, or a FIRST answer
+ * izipay must never pay a card or top-up from the izipay account balance. An answer to OPENING one that says so (a
+ * later read may say it of one its invoice paid, see izipayTopupInvoiceState), or a FIRST answer
  * (not an idempotent replay) that is already paid, issued or credited with no invoice, is refused. Unlike the earlier
  * project this holds for sandbox keys too: Kestrel never asks izipay for pay_currency "balance".
  */
@@ -127,7 +128,6 @@ function refuseBalanceFunded(data: Record<string, unknown>, paidWithoutInvoice: 
 
 async function readCard(cardId: string) {
   const data = record(await providerRequest('GET', cardPath(cardId)));
-  if (str(data.funded_from)?.toLowerCase() === 'balance') throw new BalanceFundedError(ident(data.card_id));
   const card = normalizeCard(data);
   if (card.cardId !== null && card.cardId !== cardId)
     throw new ProviderError('unknown', 'invalid_response', 'CARD_ID_MISMATCH');
