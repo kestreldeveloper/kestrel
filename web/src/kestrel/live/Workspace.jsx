@@ -2,7 +2,7 @@
 // batches, approvals, ledger, team, API keys, webhooks, policy and support, in the same shell and styles as the
 // sample workspace (dashboard.jsx). Every figure here comes from the API; nothing is simulated.
 import { useLocation } from "@tanstack/react-router";
-import React, { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAccount } from "wagmi";
 import {
   LayoutGrid,
@@ -50,6 +50,7 @@ import {
   withStepUp,
 } from "../../lib/account";
 import { bulkApi, STATUS_TEXT } from "../../lib/bulk";
+import { POLICY_LOADING, approvalRule, policyBody, readPolicy } from "../../lib/policy";
 
 const routes = [
   ["overview", "Overview", LayoutGrid],
@@ -459,27 +460,33 @@ function LiveDashboard({ membership, principal, onSignOut, onSwitchOrg }) {
   const [notice, setNotice] = useState("");
   const [org, setOrg] = useState(null);
   const [orders, setOrders] = useState([]);
-  const [policy, setPolicy] = useState(null);
+  const [policy, setPolicy] = useState(POLICY_LOADING);
   const [batches, setBatches] = useState([]);
   const [loadError, setLoadError] = useState(null);
   const role = org?.you?.role ?? membership.role;
+  // the policy is read on its own: its failure is shown where the limits are shown, and only the newest read counts
+  const policyRead = useRef(0);
+  const loadPolicy = useCallback(async () => {
+    const n = ++policyRead.current;
+    const p = await readPolicy(() => orgApi.policy(orgId));
+    if (n === policyRead.current) setPolicy(p);
+  }, [orgId]);
   const load = useCallback(async () => {
     setLoadError(null);
+    void loadPolicy();
     try {
-      const [o, list, p, b] = await Promise.all([
+      const [o, list, b] = await Promise.all([
         orgApi.get(orgId),
         orgApi.orders(orgId, 100),
-        orgApi.policy(orgId).catch(() => null),
         bulkApi.list({ orgId, token: sessionToken() ?? "" }).catch(() => ({ batches: [] })),
       ]);
       setOrg(o);
       setOrders(list.orders);
-      setPolicy(p);
       setBatches(b.batches);
     } catch (e) {
       setLoadError(e);
     }
-  }, [orgId]);
+  }, [orgId, loadPolicy]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -507,7 +514,7 @@ function LiveDashboard({ membership, principal, onSignOut, onSwitchOrg }) {
     onSwitchOrg,
     onNewPayout: () => location.assign("/checkout?org=" + encodeURIComponent(orgId)),
   };
-  const shared = { orgId, role, owner, confirm, setNotice, reload: load };
+  const shared = { orgId, role, owner, confirm, setNotice, reload: load, reloadPolicy: loadPolicy };
   return (
     <div className={"workspace" + (compact ? " ws-compact" : "")}>
       <div className="workspace-main">
@@ -613,7 +620,8 @@ function periodStart(period) {
 }
 const COUNTS = new Set(["landed", "bridged", "paid", "issued", "fulfilled", "review"]);
 
-function LiveOverview({ cards, policy, pending }) {
+export function LiveOverview({ cards, policy: state, pending }) {
+  const policy = state.policy;
   const recent = [...cards].sort((a, b) => b.created.localeCompare(a.created)).slice(0, 5);
   const budget = policy?.budgetUsd ? Number(policy.budgetUsd) : null;
   const since = periodStart(policy?.budgetPeriod);
@@ -680,7 +688,15 @@ function LiveOverview({ cards, policy, pending }) {
               </div>
             </div>
           ) : (
-            <p className="notice">No budget is set. An owner can set one in Settings.</p>
+            <p className="notice">
+              {state.status === "loading"
+                ? "Reading the policy."
+                : state.status === "error"
+                  ? "The policy could not be read, so the budget is not known here."
+                  : state.status === "none"
+                    ? approvalRule(state)
+                    : "No budget is set. An owner can set one in Settings."}
+            </p>
           )}
           <div className="ws-breakdown">
             {groups.map(([Icon, label, items, to, tone]) => (
@@ -856,7 +872,16 @@ function ApprovalCard({ orgId, requestId, canApprove, onDone }) {
   );
 }
 
-function ApprovalsScreen({ orgId, role, canApprove, policy, searchStr, reload }) {
+export function ApprovalsScreen({
+  orgId,
+  role,
+  canApprove,
+  policy: state,
+  searchStr,
+  reload,
+  reloadPolicy,
+}) {
+  const policy = state.policy;
   const [open, setOpen] = useState([]);
   const [error, setError] = useState(null);
   const [lookup, setLookup] = useState(() => new URLSearchParams(searchStr).get("request") || "");
@@ -900,13 +925,16 @@ function ApprovalsScreen({ orgId, role, canApprove, policy, searchStr, reload })
             </a>
           </div>
           <div className="ws-total">
-            {policy?.approvalAboveUsd ? money(Number(policy.approvalAboveUsd)) : "—"}
+            {policy?.approvalThreshold && policy.approvalAboveUsd
+              ? money(Number(policy.approvalAboveUsd))
+              : "—"}
           </div>
-          <p>
-            {policy?.approvalThreshold
-              ? `Orders and batches above this amount need ${policy.approvalThreshold} approval${policy.approvalThreshold === 1 ? "" : "s"}.`
-              : "No approvals are required by the current policy."}
-          </p>
+          <p role={state.status === "error" ? "alert" : undefined}>{approvalRule(state)}</p>
+          {state.status === "error" && (
+            <Button subtle onClick={reloadPolicy}>
+              Try again
+            </Button>
+          )}
         </section>
       </div>
       <section className="ws-panel approval-queue">
@@ -1494,10 +1522,31 @@ function DevelopersScreen({ orgId, owner, confirm, setNotice }) {
 
 const USD = /^\d{1,9}(\.\d{1,2})?$/;
 
-function SettingsScreen({ orgId, owner, confirm, setNotice, policy, reload, onSignOut }) {
+/** The products or regions the policy allows. The form does not edit them; a save sends them back unchanged. */
+function Allowed({ label, any, values }) {
+  return (
+    <div>
+      <span>{label}</span>
+      <strong>{values ? values.join(", ") || "None" : any}</strong>
+    </div>
+  );
+}
+
+export function SettingsScreen({
+  orgId,
+  owner,
+  confirm,
+  setNotice,
+  policy: state,
+  reload,
+  reloadPolicy,
+  onSignOut,
+}) {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
-  const p = policy || {};
+  const known = state.status === "ready" || state.status === "none";
+  const stale = error?.status === 409;
+  const p = state.policy || {};
   return (
     <>
       <section className="k-glass dashboard-panel">
@@ -1508,115 +1557,158 @@ function SettingsScreen({ orgId, owner, confirm, setNotice, policy, reload, onSi
           </div>
           <Badge>Organization controls</Badge>
         </div>
-        <form
-          className="k-form"
-          key={p.version ?? "none"}
-          onSubmit={(e) => {
-            e.preventDefault();
-            const fd = new FormData(e.currentTarget);
-            const usd = (k) => {
-              const v = String(fd.get(k) || "").trim();
-              return v === "" ? null : v;
-            };
-            const body = {
-              maxPerCardUsd: usd("cap"),
-              budgetPeriod: fd.get("period") || null,
-              budgetUsd: usd("budget"),
-              approvalThreshold: Number(fd.get("approvers") || 0),
-              approvalAboveUsd: usd("above"),
-              allowedProducts: p.allowedProducts ?? null,
-              allowedRegions: p.allowedRegions ?? null,
-              memoRequired: fd.get("memo") === "on",
-              costCenterRequired: fd.get("cc") === "on",
-            };
-            for (const k of ["maxPerCardUsd", "budgetUsd", "approvalAboveUsd"])
-              if (body[k] !== null && !USD.test(body[k]))
-                return setError(new Error("Amounts are USD with up to two decimals."));
-            if ((body.budgetUsd === null) !== (body.budgetPeriod === null))
-              return setError(new Error("A budget needs both an amount and a period."));
-            setBusy(true);
-            setError(null);
-            confirm("set-policy", null, body)
-              .then((b) => orgApi.setPolicy(orgId, b))
-              .then(() => {
-                setNotice("Spend policy saved");
-                reload();
-              })
-              .catch(setError)
-              .finally(() => setBusy(false));
-          }}
-        >
-          <div className="field-grid">
-            <Field label="Per-card cap (USD)">
+        {state.status === "loading" && <p className="notice">Reading the policy.</p>}
+        {state.status === "error" && (
+          <>
+            <p className="form-error" role="alert">
+              The current policy could not be read, so it cannot be changed now.{" "}
+              {errorText(state.error)}
+            </p>
+            <div className="form-actions">
+              <Button subtle onClick={reloadPolicy}>
+                Try again
+              </Button>
+            </div>
+          </>
+        )}
+        {state.status === "none" && (
+          <p className="notice">
+            No policy is set. The API refuses every order until an owner saves one.
+          </p>
+        )}
+        {known && (
+          <form
+            className="k-form"
+            key={p.version ?? "none"}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const fd = new FormData(e.currentTarget);
+              const usd = (k) => {
+                const v = String(fd.get(k) || "").trim();
+                return v === "" ? null : v;
+              };
+              const body = policyBody(state, {
+                maxPerCardUsd: usd("cap"),
+                budgetPeriod: fd.get("period") || null,
+                budgetUsd: usd("budget"),
+                approvalThreshold: Number(fd.get("approvers") || 0),
+                approvalAboveUsd: usd("above"),
+                memoRequired: fd.get("memo") === "on",
+                costCenterRequired: fd.get("cc") === "on",
+              });
+              for (const k of ["maxPerCardUsd", "budgetUsd", "approvalAboveUsd"])
+                if (body[k] !== null && !USD.test(body[k]))
+                  return setError(new Error("Amounts are USD with up to two decimals."));
+              if ((body.budgetUsd === null) !== (body.budgetPeriod === null))
+                return setError(new Error("A budget needs both an amount and a period."));
+              setBusy(true);
+              setError(null);
+              confirm("set-policy", null, body)
+                .then((b) => orgApi.setPolicy(orgId, b))
+                .then(() => {
+                  setNotice("Spend policy saved");
+                  reload();
+                })
+                .catch(setError)
+                .finally(() => setBusy(false));
+            }}
+          >
+            <div className="field-grid">
+              <Field label="Per-card cap (USD)">
+                <input
+                  name="cap"
+                  inputMode="decimal"
+                  defaultValue={p.maxPerCardUsd ?? ""}
+                  disabled={!owner}
+                />
+              </Field>
+              <Field label="Budget (USD)">
+                <input
+                  name="budget"
+                  inputMode="decimal"
+                  defaultValue={p.budgetUsd ?? ""}
+                  disabled={!owner}
+                />
+              </Field>
+              <Field label="Budget period">
+                <select name="period" defaultValue={p.budgetPeriod ?? ""} disabled={!owner}>
+                  <option value="">No budget</option>
+                  <option value="day">Day</option>
+                  <option value="week">Week</option>
+                  <option value="month">Month</option>
+                </select>
+              </Field>
+            </div>
+            <div className="field-grid">
+              <Field label="Approvals needed">
+                <input
+                  name="approvers"
+                  type="number"
+                  min="0"
+                  max="20"
+                  defaultValue={p.approvalThreshold ?? 0}
+                  disabled={!owner}
+                />
+              </Field>
+              <Field label="Approval above (USD)">
+                <input
+                  name="above"
+                  inputMode="decimal"
+                  defaultValue={p.approvalAboveUsd ?? ""}
+                  disabled={!owner}
+                />
+              </Field>
+            </div>
+            <label className="check-label">
               <input
-                name="cap"
-                inputMode="decimal"
-                defaultValue={p.maxPerCardUsd ?? ""}
+                type="checkbox"
+                name="memo"
+                defaultChecked={!!p.memoRequired}
                 disabled={!owner}
-              />
-            </Field>
-            <Field label="Budget (USD)">
+              />{" "}
+              Memo required on every order
+            </label>
+            <label className="check-label">
               <input
-                name="budget"
-                inputMode="decimal"
-                defaultValue={p.budgetUsd ?? ""}
+                type="checkbox"
+                name="cc"
+                defaultChecked={!!p.costCenterRequired}
                 disabled={!owner}
+              />{" "}
+              Cost center required on every order
+            </label>
+            <div className="detail-list">
+              <Allowed
+                label="Allowed card products"
+                any="Any product"
+                values={p.allowedProducts?.map(productLabel)}
               />
-            </Field>
-            <Field label="Budget period">
-              <select name="period" defaultValue={p.budgetPeriod ?? ""} disabled={!owner}>
-                <option value="">No budget</option>
-                <option value="day">Day</option>
-                <option value="week">Week</option>
-                <option value="month">Month</option>
-              </select>
-            </Field>
-          </div>
-          <div className="field-grid">
-            <Field label="Approvals needed">
-              <input
-                name="approvers"
-                type="number"
-                min="0"
-                max="20"
-                defaultValue={p.approvalThreshold ?? 0}
-                disabled={!owner}
-              />
-            </Field>
-            <Field label="Approval above (USD)">
-              <input
-                name="above"
-                inputMode="decimal"
-                defaultValue={p.approvalAboveUsd ?? ""}
-                disabled={!owner}
-              />
-            </Field>
-          </div>
-          <label className="check-label">
-            <input
-              type="checkbox"
-              name="memo"
-              defaultChecked={!!p.memoRequired}
-              disabled={!owner}
-            />{" "}
-            Memo required on every order
-          </label>
-          <label className="check-label">
-            <input
-              type="checkbox"
-              name="cc"
-              defaultChecked={!!p.costCenterRequired}
-              disabled={!owner}
-            />{" "}
-            Cost center required on every order
-          </label>
-          <Problem error={error} />
-          <div className="form-actions">
-            <Button type="submit" disabled={!owner || busy}>
-              {busy ? "Confirm with your passkey or wallet…" : "Save policy"}
-            </Button>
-          </div>
-        </form>
+              <Allowed label="Allowed card regions" any="Any region" values={p.allowedRegions} />
+            </div>
+            <p className="notice">
+              Allowed products and regions are shown here but not edited. Saving keeps them as they
+              are.
+            </p>
+            <Problem error={error} />
+            <div className="form-actions">
+              {stale && (
+                <Button
+                  type="button"
+                  subtle
+                  onClick={() => {
+                    setError(null);
+                    void reloadPolicy();
+                  }}
+                >
+                  Load the current policy
+                </Button>
+              )}
+              <Button type="submit" disabled={!owner || busy}>
+                {busy ? "Confirm with your passkey or wallet…" : "Save policy"}
+              </Button>
+            </div>
+          </form>
+        )}
       </section>
       <section className="k-glass dashboard-panel">
         <div className="panel-heading">
