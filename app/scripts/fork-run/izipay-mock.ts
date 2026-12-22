@@ -15,6 +15,7 @@
  *   IZIPAY_MOCK_PORT=18742 PROVIDER_API_KEY=... PROVIDER_API_SECRET=... bun scripts/fork-run/izipay-mock.ts
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { supplierFeeOf } from '../../src/modules/provider/izipay-domain';
 
 type Card = {
   card_id: string;
@@ -256,8 +257,8 @@ export function createIzipayMock(opts: IzipayMockOptions) {
       if (t?.status !== 'pending') throw new Error('izipay mock: top-up not open');
       t.status = 'completed';
       const c = card(t.card_id);
-      const bps = BigInt(opts.topupFeeBps ?? 250);
-      c.balance += t.amount - (t.amount * bps) / 10_000n - 100_000n;
+      // izipay's recorded rule, in whole cents
+      c.balance += supplierFeeOf(t.amount, opts.topupFeeBps ?? 250).onCardMicros;
       await webhook('topup.completed', { card_id: c.card_id, topup_id: t.topup_id });
     },
     state: () => ({
