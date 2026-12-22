@@ -19,6 +19,8 @@ import { advanceOrder, orderDeps, orderSettings } from '../orders/advance';
 import { getOrder, transition } from '../orders/repository';
 import { assertTransition, IllegalTransition, TRANSITIONS } from '../orders/states';
 import { moneyDeps } from '../orders/worker';
+import { httpSettings } from '../provider/http';
+import { izipayProvider } from '../provider/izipay';
 import { mockControl, mockProvider, twoStepMockProvider, twoStepTopupCharge } from '../provider/mock';
 import { ProviderError } from '../provider/types';
 import { runReconcile } from '../settlement/reconcile';
@@ -118,6 +120,49 @@ const decodes = (o: Awaited<ReturnType<typeof createCheckout>>) =>
     { buyer: BUYER, usdg: USDG, depositories: [DEPOSITORY], feeSafe: FEE_SAFE, depositId: o.depositId },
     BigInt(o.total),
   );
+
+describe('a load that izipay credited and calls funded from the balance', () => {
+  const http = { ...httpSettings };
+  afterEach(() => {
+    Object.assign(httpSettings, http);
+  });
+  const izipayReads = () => {
+    Object.assign(httpSettings, {
+      baseUrl: () => 'https://izipay.me/api/v1',
+      apiKey: () => 'izpk_live_not_a_real_key',
+      apiSecret: () => 'izps_not_a_real_secret',
+      fetch: async (url: string) => {
+        const data = {
+          topup_id: new URL(url).pathname.split('/').at(-1),
+          status: 'credited',
+          funded_from: 'balance',
+          pay_currency: 'balance',
+        };
+        return new Response(JSON.stringify({ success: true, data }));
+      },
+    });
+    orderDeps.provider = () => ({ ...twoStepMockProvider, topupState: izipayProvider.topupState });
+  };
+  test('the buyer paid: the load and its card order are fulfilled', async () => {
+    const id = await issuedCard();
+    const leg = await createCardTopup({ parentOrderId: id, buyer: BUYER });
+    await force(leg.orderId, ['built', 'landed', 'bridged']);
+    izipayReads();
+    expect(await advanceOrder(leg.orderId)).toBe('fulfilled');
+    expect((await getOrder(id))?.status).toBe('fulfilled');
+  });
+  test('nobody paid: it is never fulfilled, a person looks', async () => {
+    const id = await issuedCard();
+    const leg = await createCardTopup({ parentOrderId: id, buyer: BUYER });
+    izipayReads();
+    now = () => Date.now() + 3 * 86_400_000;
+    for (let i = 0; i < 3; i++) await advanceOrder(leg.orderId);
+    const row = await getOrder(leg.orderId);
+    expect(row?.status).toBe('review');
+    expect(row?.reviewReason).toBe('paid_without_landed_payment');
+    expect((await getOrder(id))?.status).toBe('issued');
+  });
+});
 
 describe('the card payment of a two-step card', () => {
   test('pays the issue invoice only: approve + deposit, no Kestrel fee, the second payment shown up front', async () => {

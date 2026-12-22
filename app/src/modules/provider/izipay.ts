@@ -60,8 +60,8 @@ const BSC_USDT_DECIMALS = 18;
 const RULES =
   'Virtual prepaid card for online use. Bank fees on card activity come from the card balance ' +
   '(cross-border 1 to 2%, 0.30 USD on purchases under 50 USD, 0.40 USD non-USD, 0.20 USD per 3-D Secure check).';
-/** Not stated by izipay; check it on the first live card. */
-const EXPIRY_MONTHS = 36;
+/** Not stated by izipay; read on the first live card (Visa issued 2026-12, expires 12/28). */
+const EXPIRY_MONTHS = 24;
 
 const EMAIL = /^[^\s@,]{1,64}@[^\s@,]{1,190}$/;
 
@@ -358,7 +358,12 @@ export async function izipayTopup(
   return { topupId, state, ...(invoice ? { invoice } : {}), ...(supplier ? { supplier } : {}) };
 }
 
-/** izipay top-up status (GET /topups/{id}) as an invoice of the order path: paid is not yet on the card. */
+/**
+ * izipay top-up status (GET /topups/{id}) as an invoice of the order path: paid is not yet on the card. A top-up paid by
+ * its crypto invoice also reads funded_from "balance" once credited (first live card, 2026-12-22: izipay books the
+ * payment to the account, then moves it to the card), so that field says nothing here. The proof that the buyer paid is
+ * the order's own landed and bridged payment (orders/advance.ts); opening a top-up still refuses it (izipayTopup).
+ */
 const TOPUP_INVOICE_STATES: Record<string, TopupInvoiceState> = {
   completed: 'credited',
   credited: 'credited',
@@ -378,7 +383,6 @@ const TOPUP_INVOICE_STATES: Record<string, TopupInvoiceState> = {
 export async function izipayTopupInvoiceState(topupId: string): Promise<TopupInvoiceState> {
   if (!ident(topupId)) throw new ProviderError('not_sent', 'validation', 'BAD_TOPUP_ID');
   const data = record(await providerRequest('GET', `/topups/${topupId}`));
-  if (str(data.funded_from)?.toLowerCase() === 'balance') throw new BalanceFundedError(topupId);
   const id = ident(data.topup_id ?? data.id);
   if (id !== null && id !== topupId)
     throw new ProviderError('unknown', 'invalid_response', 'TOPUP_ID_MISMATCH');
@@ -390,7 +394,6 @@ export async function izipayTopupInvoiceState(topupId: string): Promise<TopupInv
 export async function izipayTopupState(topupId: string): Promise<TopupState | 'unknown'> {
   if (!ident(topupId)) throw new ProviderError('not_sent', 'validation', 'BAD_TOPUP_ID');
   const data = record(await providerRequest('GET', `/topups/${topupId}`));
-  if (str(data.funded_from)?.toLowerCase() === 'balance') throw new BalanceFundedError(topupId);
   return TOPUP_STATES[str(data.status)?.toLowerCase() ?? ''] ?? 'unknown';
 }
 

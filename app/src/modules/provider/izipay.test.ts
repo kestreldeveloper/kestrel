@@ -326,8 +326,19 @@ describe('izipay money rules', () => {
     await balance(izipayProvider.issue('c1', 'ord_1'));
     useFetch(() => ok({ topup_id: 't1', status: 'completed' }, 201));
     await balance(izipayTopup('c1', usd(20), 'k1'));
-    useFetch(() => ok({ topup_id: 't1', status: 'completed', funded_from: 'balance' }));
-    await balance(izipayTopupState('t1'));
+  });
+  test('a load paid by its invoice reads as credited although izipay says "balance" (first live card)', async () => {
+    // izipay books the crypto payment to the account and moves it to the card at once
+    const live = { topup_id: 't1', funded_from: 'balance', pay_currency: 'balance', amount_on_card: '5' };
+    useFetch(() => ok({ ...live, status: 'credited' }));
+    expect(await izipayTopupState('t1')).toBe('credited');
+    expect(await izipayProvider.topupState?.('t1')).toBe('credited');
+    useFetch(() => ok({ ...live, status: 'pending' }));
+    expect(await izipayProvider.topupState?.('t1')).toBe('open');
+    // the answer to opening one is still refused: no invoice, so nobody paid it
+    useFetch(() => ok({ ...live, status: 'credited' }, 201));
+    const e = await rejects(izipayTopup('c1', usd(20), 'k1'), 'unknown', 'FUNDED_FROM_BALANCE');
+    expect(e).toBeInstanceOf(BalanceFundedError);
   });
   test('an invoice on another network, with no expiry, or above the issue fee is never payable', async () => {
     useFetch(() =>
