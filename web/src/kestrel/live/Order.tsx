@@ -7,7 +7,7 @@ import { Address, ErrorBox, Loading, Notice } from "./ui";
 import { UnfinishedOrder } from "./Unfinished";
 import { ApiError, api } from "../../lib/api";
 import { ethWithUsd, usdg } from "../../lib/money";
-import { allConfirmed, settleEntry } from "../../lib/payJournal";
+import { allConfirmed, type PayEntry, settleEntry } from "../../lib/payJournal";
 import { orderSeen, useStartedPayments } from "../../lib/unfinished";
 import { useApi, useNow } from "../../lib/useApi";
 
@@ -70,6 +70,8 @@ export function Order() {
   const now = useNow(5000);
   const started = useStartedPayments("order").find((e) => e.id === id && !e.settled);
   const startedLoad = useStartedPayments("load").find((e) => e.id === id && !e.settled);
+  // on chain and not matched yet: the notice of the payment (?tx) says so, or else the box does
+  const told = (e: PayEntry) => allConfirmed(e) && txs.length > 0;
   // the server has the payment: nothing is left to continue
   const seen = order.state === "ready" && orderSeen(order.data) === "seen";
   useEffect(() => {
@@ -93,10 +95,8 @@ export function Order() {
         </Notice>
       )}
 
-      {started && !seen && !allConfirmed(started) && (
-        <UnfinishedOrder entry={started} onOrderPage />
-      )}
-      {startedLoad && !seen && !allConfirmed(startedLoad) && startedLoad.card && (
+      {started && !seen && !told(started) && <UnfinishedOrder entry={started} onOrderPage />}
+      {startedLoad && !seen && !told(startedLoad) && startedLoad.card && (
         <Notice tone="warn">
           This load payment is not finished. Do not pay again: check and continue it on{" "}
           <Link to={`/order/${encodeURIComponent(startedLoad.card)}`}>the card&apos;s page</Link>.

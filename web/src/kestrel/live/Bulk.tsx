@@ -4,6 +4,7 @@ import { ErrorBox, Notice } from "./ui";
 import { UnfinishedBox } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 import { CHAIN_ID, config } from "../../config";
+import { ApiError } from "../../lib/api";
 import {
   BATCH_TAKEN,
   batchSeen,
@@ -22,17 +23,21 @@ import {
   supportsAtomic,
   verifyBulk,
 } from "../../lib/bulk";
+import type { OrderSeen } from "../../lib/orderSeen";
 import type { DecodedBatch } from "../../lib/decode";
 import { usdg } from "../../lib/money";
 import { NO_FEE_SAFE, walletError } from "../../lib/pay";
 import { allConfirmed, settleEntry } from "../../lib/payJournal";
 import { proveDeposit } from "../../lib/payProof";
 import { inTime, refreshPayment } from "../../lib/paySend";
-import { useStartedPayments } from "../../lib/unfinished";
+import { useArrived, useStartedPayments } from "../../lib/unfinished";
 
 const FINAL = new Set(["completed", "partial", "failed"]);
+const FOLLOW_MS = 20_000;
 const CLOSED_BATCH =
   "This batch closed and no complete payment was seen for it. If your wallet still holds the payment, reject it there: do not sign it any more. If money left your wallet for it, contact support with this batch id.";
+const CLOSED_PAID =
+  "The payment of this batch is on chain, but the batch has closed, so this page cannot follow it. Do not pay for the same cards again before you have contacted support with this batch id.";
 
 function ReportTable({ report }: { report: RowReport[] }) {
   const bad = report.filter((r) => !r.ok);
@@ -178,9 +183,22 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
   const started = useStartedPayments("bulk");
   const unfinished = busy === "pay" ? undefined : started.find((e) => e.id === batch?.batchId);
   const seen = batch && batchSeen(batch, rows);
-  const elsewhere = started.filter(
-    (e) => e.id !== batch?.batchId && !e.settled && !allConfirmed(e),
-  );
+  const elsewhere = started.filter((e) => e.id !== batch?.batchId && !e.settled);
+  // what the server last said of a batch; gone: this workspace does not have it
+  const [known, setKnown] = useState<Record<string, OrderSeen | "gone">>({});
+  const learn = (id: string, now: OrderSeen | "gone") =>
+    setKnown((k) => (k[id] === now ? k : { ...k, [id]: now }));
+  // settled since this page said that they were not finished, here or in another tab
+  const arrived = useArrived(
+    started,
+    elsewhere.map((e) => e.id),
+  ).filter((e) => e.id !== batch?.batchId && known[e.id] !== "gone");
+  // on chain, but the server was not seen to have it: looked up until it does, which settles it and brings the list
+  // of batches up to date
+  const follow = [...elsewhere.filter(allConfirmed), ...arrived]
+    .filter((e) => known[e.id] !== "gone" && known[e.id] !== "seen")
+    .map((e) => e.id)
+    .join();
 
   const run = async (label: string, f: () => Promise<void>) => {
     setBusy(label);
@@ -202,6 +220,8 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
       if (!org) return;
       const r = await bulkApi.get(org, id);
       const now = batchSeen(r.batch, r.rows);
+      learn(id, now);
+      setRecent((all) => all.map((b) => (b.batchId === id ? r.batch : b)));
       if (now === "seen") settleEntry(id);
       if (wanted.current === id) {
         setBatch(r.batch);
@@ -240,6 +260,20 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
     const t = setInterval(() => void refresh(batch.batchId).catch(() => undefined), 5000);
     return () => clearInterval(t);
   }, [org, batch, refresh, unfinished, seen]);
+
+  useEffect(() => {
+    if (!follow) return;
+    const look = () => {
+      for (const id of follow.split(","))
+        refresh(id).catch((e: unknown) => {
+          if (e instanceof ApiError && e.status === 404) learn(id, "gone");
+        });
+    };
+    look();
+    const t = setInterval(look, FOLLOW_MS);
+    return () => clearInterval(t);
+    // one that another tab settled is looked up at once
+  }, [follow, arrived.length, refresh]);
 
   const canPay =
     batch && (batch.status === "awaiting_payment" || batch.status === "awaiting_approval");
@@ -289,10 +323,9 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
       {!config.feeSafe && <Notice tone="error">{NO_FEE_SAFE}.</Notice>}
       {error && <ErrorBox error={error} />}
       {note && <Notice tone="ok">{note}</Notice>}
-      {elsewhere.map((e) => (
-        <Notice key={e.id} tone="warn">
-          The payment of batch <span className="mono">{e.id}</span> is not finished. Do not pay for
-          the same cards again before you have checked it.{" "}
+      {arrived.map((e) => (
+        <Notice key={e.id} tone="ok">
+          The payment of batch <span className="mono">{e.id}</span> has arrived.{" "}
           <button
             type="button"
             className="link"
@@ -301,6 +334,36 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
           >
             Open it
           </button>
+        </Notice>
+      ))}
+      {elsewhere.map((e) => (
+        <Notice key={e.id} tone="warn">
+          The payment of batch <span className="mono">{e.id}</span>{" "}
+          {!allConfirmed(e)
+            ? "is not finished. Do not pay for the same cards again before you have checked it."
+            : known[e.id] === "gone"
+              ? "is on chain, but this workspace does not have that batch. Look in the workspace it was made in, or contact support with the batch id, before you pay for the same cards again."
+              : known[e.id] === "closed"
+                ? "is on chain, but the batch has closed. Contact support with the batch id before you pay for the same cards again."
+                : "is on chain and is being matched. Do not pay for the same cards again."}{" "}
+          {allConfirmed(e) && (known[e.id] === "gone" || known[e.id] === "closed") ? (
+            <button
+              type="button"
+              className="link"
+              onClick={() => settleEntry(e.id, undefined, "closed")}
+            >
+              Hide this
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="link"
+              disabled={busy !== null}
+              onClick={() => void open(e.id)}
+            >
+              Open it
+            </button>
+          )}
         </Notice>
       ))}
 
@@ -452,7 +515,13 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                 <UnfinishedBox
                   entry={unfinished}
                   seen={seen}
-                  text={seen === "closed" ? CLOSED_BATCH : undefined}
+                  text={
+                    seen !== "closed"
+                      ? undefined
+                      : allConfirmed(unfinished)
+                        ? CLOSED_PAID
+                        : CLOSED_BATCH
+                  }
                   title="The payment of this batch"
                   busy={busy ? "Working" : ""}
                   onCheck={() => void check(batch.batchId)}
@@ -461,7 +530,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                       ? {
                           label: "Hide this",
                           warning: "This batch can no longer be paid.",
-                          onClick: () => settleEntry(unfinished.id),
+                          onClick: () => settleEntry(unfinished.id, undefined, "closed"),
                         }
                       : undefined
                   }

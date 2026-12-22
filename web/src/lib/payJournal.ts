@@ -52,8 +52,13 @@ export type PayEntry = {
   aside?: true;
   /** Nothing is left to pay or to check. The entry stays for a while, so that no tab that is behind can offer it again. */
   settled?: true;
+  /**
+   * Settled, but not because the server has the payment. closed: the order closed, or the buyer put the payment away.
+   * unkept: it is on chain, and older than the server keeps an order.
+   */
+  end?: "closed" | "unkept";
 };
-export type PaySeed = Omit<PayEntry, "steps" | "at" | "aside" | "settled">;
+export type PaySeed = Omit<PayEntry, "steps" | "at" | "aside" | "settled" | "end">;
 
 const PREFIX = "kestrel.pay.";
 const MARKER = "paying";
@@ -258,11 +263,11 @@ export function removeEntry(id: string): void {
 /**
  * Nothing is left to do for this payment: the server has seen it, its order closed, or the buyer put it away. An order
  * takes one payment ever, so its entry is kept as the reason never to ask any wallet for it again, in any tab. With a
- * `seed` that also goes for an order this browser never paid itself.
+ * `seed` that also goes for an order this browser never paid itself. `end` says why, when the server does not have it.
  */
-export function settleEntry(id: string, seed?: PaySeed): void {
+export function settleEntry(id: string, seed?: PaySeed, end?: PayEntry["end"]): void {
   const e = readEntry(id) ?? (seed ? { ...seed, steps: [], at: 0 } : null);
-  if (e && !e.settled) writeEntry({ ...e, at: Date.now(), settled: true });
+  if (e && !e.settled) writeEntry({ ...e, at: Date.now(), settled: true, ...(end ? { end } : {}) });
 }
 
 export function subscribe(f: () => void): () => void {

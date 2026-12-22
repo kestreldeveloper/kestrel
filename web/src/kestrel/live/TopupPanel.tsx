@@ -28,7 +28,14 @@ const QUOTE_MS = 10 * 60_000;
  * Pay from another chain: a Relay deposit on the source chain that lands as USDG in the buyer's own wallet on Robinhood
  * Chain. The buyer then checks out with USDG as usual. Kestrel never holds the funds in between.
  */
-export function TopupPanel({ sources }: { sources: TopupSource[] }) {
+export function TopupPanel({
+  sources,
+  onUsed,
+}: {
+  sources: TopupSource[];
+  /** The buyer opened the panel: the page is not left on its own any more. */
+  onUsed?: () => void;
+}) {
   const { address, chainId, isConnected } = useAccount();
   const { switchChainAsync } = useSwitchChain();
   const [open, setOpen] = useState(false);
@@ -188,7 +195,10 @@ export function TopupPanel({ sources }: { sources: TopupSource[] }) {
         <button
           type="button"
           className="k-button subtle"
-          onClick={() => setOpen((o) => !o)}
+          onClick={() => {
+            setOpen((o) => !o);
+            onUsed?.();
+          }}
           aria-expanded={open}
         >
           {open ? "Close" : "Top up"}

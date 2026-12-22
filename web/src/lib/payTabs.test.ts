@@ -23,6 +23,12 @@ const s = vi.hoisted(() => ({
   /** Runs while the page waits for the batch to be on chain. */
   wait: (async () => undefined) as () => Promise<void>,
   atomic: true,
+  /** What was sent is on chain, for a page that looks it up. */
+  mined: false,
+  /** The server does not keep the orders any more. */
+  gone: false,
+  /** The query of the page's address. */
+  query: "",
   went: [] as string[],
 }));
 vi.mock("wagmi", () => ({
@@ -52,7 +58,16 @@ vi.mock("wagmi/actions", () => ({
     await s.wait();
     return { status: "success", receipts: [receipt] };
   },
-  waitForTransactionReceipt: async () => receipt,
+  waitForTransactionReceipt: async () => {
+    await s.wait();
+    return receipt;
+  },
+  getCallsStatus: async () =>
+    s.mined ? { status: "success", receipts: [receipt] } : { status: "pending" },
+  getTransactionReceipt: async () => {
+    if (!s.mined) throw new Error("not found");
+    return receipt;
+  },
 }));
 vi.mock("./wagmi", () => ({ wagmiConfig: {}, explorerFor: () => "" }));
 vi.mock("../config", async (real) => {
@@ -67,7 +82,7 @@ vi.mock("../kestrel/live/nav", () => ({
   Link: "a",
   useNavigate: () => (to: string) => s.went.push(to),
   useParams: () => ({ id: s.orders[0]?.id }),
-  useSearchParams: () => [new URLSearchParams()],
+  useSearchParams: () => [new URLSearchParams(s.query)],
 }));
 const product = { id: "p", minUsdMicros: "1", maxUsdMicros: "900000000", feeBps: 0 };
 const catalog = {
@@ -114,6 +129,8 @@ vi.mock("./api", async (real) => ({
     checkout: async (id: string) => {
       if (s.hangs) return new Promise<Quote>(() => undefined);
       if (s.offline) throw new Error("The Kestrel API cannot be reached.");
+      const { ApiError } = await import("./api");
+      if (s.gone) throw new ApiError("No such order.", 404);
       return view(s.orders.find((o) => o.id === id) as Order);
     },
   },
@@ -139,6 +156,9 @@ beforeEach(() => {
     hangs: false,
     behind: false,
     atomic: true,
+    mined: false,
+    gone: false,
+    query: "",
   });
   s.went = [];
   s.wallet = async () => undefined;
@@ -174,9 +194,10 @@ async function tab() {
   const { CardTopupPanel } = await import("../kestrel/live/CardTopupPanel");
   const { Checkout } = await import("../kestrel/live/Checkout");
   const { Order } = await import("../kestrel/live/Order");
+  const { UnfinishedBox, UnfinishedOrder } = await import("../kestrel/live/Unfinished");
+  const { describeUnfinished } = await import("./unfinished");
   const { decodeAndSend } = await import("./pay");
-  /** The card page, with a load built and ready to sign. */
-  const load = async () => {
+  const cardPage = async () => {
     const card = {
       orderId: CARD,
       status: "fulfilled",
@@ -185,12 +206,21 @@ async function tab() {
     } as unknown as Quote;
     const p = mount(CardTopupPanel, { card }, pause);
     await p.settle();
+    return p;
+  };
+  /** The card page, with a load built and ready to sign. */
+  const load = async () => {
+    const p = await cardPage();
     await p.act(p.button("Load the card"), "onClick");
     return p;
   };
-  const checkout = async () => {
+  const checkoutPage = async () => {
     const p = mount(Checkout, undefined as never, pause);
     await p.settle();
+    return p;
+  };
+  const checkout = async () => {
+    const p = await checkoutPage();
     const field = (k: string, v: string) => p.all().find((e) => e.props[k] === v);
     await p.act(field("type", "email"), "onChange", { target: { value: "a@example.com" } });
     await p.act(field("autoComplete", "name"), "onChange", { target: { value: "Ann Bee" } });
@@ -216,7 +246,46 @@ async function tab() {
       stillValid: () => true,
       onStep: () => undefined,
     });
-  return { journal, load, checkout, orderPage, send };
+  /** A page together with the box it draws, for as long as it draws it. */
+  const withBox = async (page: Awaited<ReturnType<typeof checkoutPage>>) => {
+    type Props = Parameters<typeof UnfinishedOrder>[0];
+    let box: { props: Props; run: ReturnType<typeof mount<Props>> } | undefined;
+    const draw = async () => {
+      for (let n = 0; n < 4; n++) {
+        await page.settle();
+        const props = page.all().find((e) => e.type === UnfinishedOrder)?.props as
+          Props | undefined;
+        if (box && box.props.entry.id !== props?.entry.id) {
+          box.run.unmount();
+          box = undefined;
+        }
+        if (!props) continue;
+        if (box) Object.assign(box.props, props);
+        else {
+          const mine = { ...props };
+          box = { props: mine, run: mount(UnfinishedOrder, mine, pause) };
+        }
+        await box.run.settle();
+      }
+    };
+    await draw();
+    const inner = () =>
+      box?.run.all().find((e) => e.type === UnfinishedBox)?.props as
+        Parameters<typeof UnfinishedBox>[0] | undefined;
+    return {
+      page,
+      shown: () => !!box,
+      text: () => (box ? describeUnfinished(box.props.entry, inner()?.seen ?? null).text : ""),
+      aside: () => inner()?.aside,
+      close: () => box?.run.unmount(),
+      draw,
+      wait: async (ms: number) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await draw();
+      },
+    };
+  };
+  return { journal, load, checkout, cardPage, checkoutPage, orderPage, send, withBox };
 }
 
 type Tab = Awaited<ReturnType<typeof tab>>;
@@ -373,6 +442,314 @@ describe.each(["load", "checkout"] as const)("two tabs hold the same %s", (scree
     s.offline = false;
     await pay(p);
     expect(s.prompts).toEqual(["ord_1"]);
+  });
+});
+
+describe.each([
+  ["load", true],
+  ["load", false],
+  ["checkout", true],
+  ["checkout", false],
+] as const)("a %s payment is on chain before the server has it (batch: %s)", (screen, atomic) => {
+  const PAGE = { load: "cardPage", checkout: "checkoutPage" } as const;
+  const NEW = { load: "Load the card", checkout: "Get a quote" } as const;
+  const TO = `/order/ord_1?tx=${hash}`;
+  const CHECK = 20_000;
+  type Shown = Awaited<ReturnType<Tab["withBox"]>>;
+  const opened = async () => {
+    const t = await tab();
+    return { t, w: await t.withBox(await t[PAGE[screen]]()) };
+  };
+  /** A new payment can be started on this page. */
+  const free = (w: Shown) => {
+    const b = w.page.button(NEW[screen]);
+    return !!b && !b.props.disabled;
+  };
+  const held = (w: Shown) => {
+    expect(w.shown()).toBe(true);
+    expect(free(w)).toBe(false);
+  };
+  const pay = async () => {
+    s.atomic = atomic;
+    const p = await (await tab())[screen]();
+    await p.act(p.button(SIGN[screen]), "onClick");
+    expect(s.prompts).toEqual(["ord_1"]);
+  };
+  /** Paid, and refreshed before it was mined. */
+  const refreshed = async () => {
+    s.wait = () => new Promise(() => undefined);
+    await pay();
+    expect(s.went).toEqual([]);
+    return opened();
+  };
+  /** Paid as usual: the buyer was led to the order, and left before the server had the payment. */
+  const left = async () => {
+    await pay();
+    expect(s.went).toHaveLength(1);
+    s.went = [];
+  };
+
+  test("mined after a refresh: it stays on screen until the server has it, then leads to the order once", async () => {
+    const { t, w } = await refreshed();
+    held(w);
+    expect(w.text()).toContain("Still waiting");
+    s.mined = true;
+    for (let n = 0; n < 4; n++) {
+      await w.wait(CHECK);
+      held(w);
+      expect(w.text()).toContain("on chain and is being matched");
+    }
+    expect(s.went).toEqual([]);
+    s.orders[0]!.status = "landed";
+    await w.wait(CHECK);
+    expect(s.went).toEqual([TO]);
+    expect(t.journal.readEntry("ord_1")).toMatchObject({ settled: true });
+    await w.wait(3 * CHECK);
+    expect(s.went).toHaveLength(1);
+    expect(s.prompts).toEqual(["ord_1"]);
+  });
+
+  test("refreshed once more while it is matched: the same", async () => {
+    const { w: first } = await refreshed();
+    s.mined = true;
+    await first.wait(CHECK);
+    first.close();
+    const { w } = await opened();
+    held(w);
+    s.orders[0]!.status = "landed";
+    await w.wait(CHECK);
+    expect(s.went).toEqual([TO]);
+  });
+
+  test("the server already has it when the buyer comes back: settled, nobody is led away, the next one is paid", async () => {
+    await left();
+    s.orders[0]!.status = "fulfilled";
+    const { t, w } = await opened();
+    expect(w.shown()).toBe(false);
+    expect(free(w)).toBe(true);
+    expect(s.went).toEqual([]);
+    expect(t.journal.readEntry("ord_1")).toMatchObject({ settled: true });
+    // said once, in case the buyer never saw the order page
+    expect(w.page.text()).toContain("Your earlier payment has arrived");
+    expect(w.page.all().some((e) => e.props.to === TO)).toBe(true);
+    const next = await (await tab())[screen]();
+    expect(next.text()).not.toContain("Your earlier payment");
+    await next.act(next.button(SIGN[screen]), "onClick");
+    expect(s.prompts).toEqual(["ord_1", "ord_2"]);
+  });
+
+  test.each(["gone", "expired"])(
+    "the order is %s: not said to be unpaid, and it can be put away",
+    async (how) => {
+      await left();
+      if (how === "gone") s.gone = true;
+      else s.orders[0]!.status = "expired";
+      const { t, w } = await opened();
+      held(w);
+      expect(w.text()).toContain("before you pay again");
+      expect(w.aside()?.label).toBe("Hide this");
+      w.aside()?.onClick();
+      await w.draw();
+      expect(w.shown()).toBe(false);
+      expect(free(w)).toBe(true);
+      expect(s.went).toEqual([]);
+      expect(t.journal.readEntry("ord_1")).toMatchObject({ settled: true });
+    },
+  );
+
+  test("the API cannot be read: nothing new is offered until it can", async () => {
+    await left();
+    s.offline = true;
+    const { w } = await opened();
+    for (let n = 0; n < 3; n++) {
+      held(w);
+      expect(w.aside()).toBeUndefined();
+      await w.wait(CHECK);
+    }
+    s.offline = false;
+    await w.wait(CHECK);
+    held(w);
+    // it was read once and cannot be read now
+    s.offline = true;
+    await w.wait(CHECK);
+    held(w);
+    expect(w.aside()).toBeUndefined();
+    s.offline = false;
+    s.orders[0]!.status = "landed";
+    await w.wait(CHECK);
+    expect(s.went).toEqual([TO]);
+  });
+
+  const ARRIVED = "Your earlier payment has arrived";
+  const says = (w: Shown) => {
+    expect(w.shown()).toBe(false);
+    expect(w.page.text().match(new RegExp(ARRIVED, "g"))).toHaveLength(1);
+    expect(w.page.all().some((e) => e.props.to === TO)).toBe(true);
+  };
+
+  test("another tab's box settles it first: this tab says that it arrived", async () => {
+    const { w: one } = await refreshed();
+    // the tabs look at different times
+    await vi.advanceTimersByTimeAsync(7_000);
+    const { w: two } = await opened();
+    s.mined = true;
+    await one.wait(CHECK);
+    heard();
+    await two.draw();
+    held(two);
+    s.orders[0]!.status = "landed";
+    await one.wait(14_000);
+    expect(s.went).toEqual([TO]);
+    heard();
+    await two.draw();
+    says(two);
+    await two.wait(2 * CHECK);
+    says(two);
+    expect(s.went).toHaveLength(1);
+  });
+
+  test("its order page settles it while another tab shows the box: that tab says so", async () => {
+    await left();
+    const { w } = await opened();
+    held(w);
+    s.orders[0]!.status = "landed";
+    s.query = `tx=${hash}`;
+    await (await tab()).orderPage();
+    heard();
+    await w.draw();
+    says(w);
+    expect(s.went).toEqual([]);
+  });
+
+  test.each(["put away", "closed"])("%s in another tab: not said to have arrived", async (how) => {
+    await left();
+    const { w } = await opened();
+    held(w);
+    const { journal } = await tab();
+    if (how === "closed") journal.settleEntry("ord_1", undefined, "closed");
+    else journal.setAside("ord_1");
+    heard();
+    await w.draw();
+    expect(w.shown()).toBe(false);
+    expect(w.page.text()).not.toContain(ARRIVED);
+  });
+
+  test("the order is older than the server keeps it: settled with a word on it, and nothing is held up", async () => {
+    await left();
+    s.gone = true;
+    vi.setSystemTime(Date.now() + 3 * DAY - 60_000);
+    const { w: before } = await opened();
+    held(before);
+    before.close();
+    vi.setSystemTime(Date.now() + 2 * 60_000);
+    const { t, w } = await opened();
+    expect(w.shown()).toBe(false);
+    expect(free(w)).toBe(true);
+    expect(w.page.text()).toContain("is no longer kept here");
+    expect(w.page.text()).toContain("ord_1");
+    expect(w.page.text()).not.toContain(ARRIVED);
+    expect(t.journal.readEntry("ord_1")).toMatchObject({ settled: true, end: "unkept" });
+    expect(s.went).toEqual([]);
+  });
+
+  test("the order page says it too, unless its address already does", async () => {
+    await left();
+    const says = async () => {
+      const p = await (await tab()).orderPage();
+      const own = p.all().some((e) => e.props.onOrderPage === true);
+      return own || p.text().includes("This load payment is not finished");
+    };
+    expect(await says()).toBe(true);
+    s.query = `tx=${hash}`;
+    expect(await says()).toBe(false);
+  });
+});
+
+describe("an earlier payment is matched while the buyer is at the next one", () => {
+  const TO = `/order/ord_1?tx=${hash}`;
+  const type = (p: Page, value: string) =>
+    p.act(
+      p.all().find((e) => e.props.type === "email"),
+      "onChange",
+      { target: { value } },
+    );
+  const email = (p: Page) => p.all().find((e) => e.props.type === "email")?.props.value;
+  const arrived = (p: Page) => {
+    expect(s.went).toEqual([]);
+    expect(p.text()).toContain("Your earlier payment has arrived");
+    expect(p.all().some((e) => e.props.to === TO)).toBe(true);
+  };
+  const paid = async () => {
+    const p = await (await tab()).checkout();
+    await p.act(p.button(SIGN.checkout), "onClick");
+    expect(s.went).toEqual([TO]);
+    s.went = [];
+  };
+
+  test("the form has the second recipient: it stays, and the page says that the first arrived", async () => {
+    await paid();
+    const t = await tab();
+    const w = await t.withBox(await t.checkoutPage());
+    await type(w.page, "second@example.com");
+    await w.draw();
+    expect(w.page.button("Get a quote")?.props.disabled).toBe(true);
+    s.orders[0]!.status = "landed";
+    await w.wait(20_000);
+    arrived(w.page);
+    expect(email(w.page)).toBe("second@example.com");
+    expect(w.page.button("Get a quote")?.props.disabled).toBe(false);
+  });
+
+  test("a top-up from another chain was opened: the page is not left", async () => {
+    await paid();
+    const t = await tab();
+    const w = await t.withBox(await t.checkoutPage());
+    const panel = w.page.all().find((e) => typeof e.props.onUsed === "function");
+    (panel?.props.onUsed as () => void)();
+    await w.draw();
+    s.orders[0]!.status = "landed";
+    await w.wait(20_000);
+    arrived(w.page);
+  });
+
+  /** This tab holds the quote of a second order; the first one is paid in another tab. */
+  const second = async () => {
+    const first = await (await tab()).checkout();
+    s.orders[0]!.status = "landed";
+    const t = await tab();
+    const b = await t.checkout();
+    expect(s.orders).toHaveLength(2);
+    s.orders[0]!.status = "built";
+    const w = await t.withBox(b);
+    await first.act(first.button(SIGN.checkout), "onClick");
+    expect(s.went).toEqual([TO]);
+    s.went = [];
+    // the browser tells this tab, whose hooks were not the ones that listened last
+    heard();
+    await w.draw();
+    expect(w.shown()).toBe(true);
+    expect(b.button(SIGN.checkout)).toBeUndefined();
+    return w;
+  };
+
+  test("the page holds a quote for another order: it is held up, then offered again", async () => {
+    const w = await second();
+    s.orders[0]!.status = "landed";
+    await w.wait(20_000);
+    arrived(w.page);
+    expect(w.page.button(SIGN.checkout)?.props.disabled).toBe(false);
+    await w.page.act(w.page.button(SIGN.checkout), "onClick");
+    expect(s.prompts).toEqual(["ord_1", "ord_2"]);
+  });
+
+  test("the buyer puts the first one aside: the quote for the other order stays", async () => {
+    const w = await second();
+    expect(w.aside()?.label).toBe("Buy another card as well");
+    w.aside()?.onClick();
+    await w.draw();
+    expect(w.shown()).toBe(false);
+    expect(w.page.text()).toContain("ord_2");
+    expect(w.page.button(SIGN.checkout)?.props.disabled).toBe(false);
   });
 });
 

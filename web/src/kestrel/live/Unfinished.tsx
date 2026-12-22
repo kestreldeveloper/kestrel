@@ -10,7 +10,13 @@ import {
   decodeCheckoutBatch,
 } from "../../lib/decode";
 import { checkPayment, decodeAndSend, toCalls, walletError } from "../../lib/pay";
-import { type PayEntry, readEntry, setAside, settleEntry } from "../../lib/payJournal";
+import {
+  allConfirmed,
+  type PayEntry,
+  readEntry,
+  setAside,
+  settleEntry,
+} from "../../lib/payJournal";
 import { proveDeposit } from "../../lib/payProof";
 import { knownHashes, refreshPayment } from "../../lib/paySend";
 import { describeUnfinished, orderSeen, type OrderSeen } from "../../lib/unfinished";
@@ -21,6 +27,8 @@ import { Notice } from "./ui";
 import { WalletButton } from "./WalletButton";
 
 const CHECK_MS = 20_000;
+/** The server keeps an order this long after its quote (ORDER_TTL_SEC in the API). */
+const ORDER_KEPT_MS = 3 * 86_400_000;
 
 /** The order page, with the hashes that are known: they make it say that the payment was sent. */
 const orderPage = (id: string, hashes: string[]) =>
@@ -28,6 +36,11 @@ const orderPage = (id: string, hashes: string[]) =>
 
 /** A payment that was finished here is leading to its order: this page lives a little longer, and no box leads away. */
 let leaving = false;
+// the browser can bring this page back as it was left: it is then read afresh, or its box would never settle anything
+if (typeof window !== "undefined")
+  window.addEventListener?.("pageshow", (e) => {
+    if (e.persisted && leaving) window.location.reload();
+  });
 
 /** Instead of the pay button, for an order on screen that was paid meanwhile (here, in another tab) or closed. */
 export const takenNotice = (id: string) => (
@@ -36,6 +49,25 @@ export const takenNotice = (id: string) => (
     <Link to={`/order/${encodeURIComponent(id)}`}>See the order</Link>.
   </Notice>
 );
+
+/** Instead of their boxes, for payments that were settled while this page was open (useArrived). */
+export const settledNotices = (entries: PayEntry[]) =>
+  !leaving &&
+  entries.map((e) =>
+    e.end === "unkept" ? (
+      <Notice key={e.id} tone="warn">
+        Your earlier payment for order <span className="mono">{e.id}</span> is on chain, and that
+        order is no longer kept here. If the {e.kind === "load" ? "balance" : "card"} did not
+        arrive, contact support with this order id. A new one here is a separate payment.
+      </Notice>
+    ) : (
+      <Notice key={e.id} tone="ok">
+        Your earlier payment has arrived.{" "}
+        <Link to={orderPage(e.id, knownHashes(e))}>See that order</Link>. A new one here is a
+        separate payment.
+      </Notice>
+    ),
+  );
 
 /** The box every page shows for a payment that was started and not finished. It never offers the payment afresh. */
 export function UnfinishedBox({
@@ -129,11 +161,14 @@ export function UnfinishedOrder({
   card,
   onOrderPage = false,
   onAside,
+  stay = false,
 }: {
   entry: PayEntry;
   card?: Checkout;
   onOrderPage?: boolean;
   onAside?: () => void;
+  /** The page holds other work of the buyer: nobody is led away from it, the page says that the payment arrived. */
+  stay?: boolean;
 }) {
   const navigate = useNavigate();
   const { address, chainId } = useAccount();
@@ -145,8 +180,14 @@ export function UnfinishedOrder({
   const paying = useRef(false);
   /** The server had the whole payment while the rest was being paid from here. */
   const landed = useRef(false);
+  /** On chain when the box came on screen, and the order was not seen waiting for it since: the buyer may be back for more. */
+  const past = useRef(allConfirmed(entry));
   /** The order this box is on screen for; null once it is gone. */
   const shown = useRef<string | null>(null);
+  const staying = useRef(stay);
+  useEffect(() => {
+    staying.current = stay;
+  }, [stay]);
   const id = entry.id;
   const seen = orderSeen(order);
 
@@ -174,10 +215,17 @@ export function UnfinishedOrder({
         // button settles it when it is done
         landed.current = true;
         if (paying.current || leaving) return;
-        const leave = !onOrderPage && shown.current === id;
+        const here = !onOrderPage && shown.current === id;
         settleEntry(id);
-        if (leave) navigate(orderPage(id, hashes));
+        // the page that drew the box says that it arrived (settledNotices)
+        if (!here || past.current || staying.current) return;
+        leaving = true;
+        navigate(orderPage(id, hashes));
       }
+      // so old that the server has dropped it: nothing will ever settle it, and it must not hold up a new one
+      if (o === "gone" && !onOrderPage && e && allConfirmed(e) && Date.now() - e.at > ORDER_KEPT_MS)
+        settleEntry(id, undefined, "unkept");
+      past.current = false;
     } catch (x) {
       setError((x as Error).message);
     } finally {
@@ -282,6 +330,10 @@ export function UnfinishedOrder({
   ) : null;
 
   const load = entry.kind === "load";
+  const onChain = allConfirmed(entry);
+  const lost = onChain && seen === "closed";
+  // nothing new is offered before the order was read, nor next to a payment on chain while it cannot be read
+  const unread = seen === null || (onChain && !!error);
   return (
     <UnfinishedBox
       entry={entry}
@@ -294,19 +346,28 @@ export function UnfinishedOrder({
       continueBlocked={blocked}
       // the server keeps one load payment per card open, so another one waits until this one has closed
       aside={
-        load && seen !== "closed"
+        unread || (load && seen !== "closed")
           ? undefined
           : {
-              label: load ? "Load the card again" : "Buy another card instead",
-              warning:
-                seen === "closed"
+              label: lost
+                ? "Hide this"
+                : load
+                  ? "Load the card again"
+                  : onChain
+                    ? "Buy another card as well"
+                    : "Buy another card instead",
+              warning: lost
+                ? "Checked it? A new payment is a separate one."
+                : seen === "closed"
                   ? "This order can no longer be paid."
-                  : "A new order is a separate payment. If this one was sent as well, you pay for both, so check your wallet first.",
+                  : onChain
+                    ? "This order is paid. A new order is a separate payment, so you pay for both."
+                    : "A new order is a separate payment. If this one was sent as well, you pay for both, so check your wallet first.",
               onClick: () => {
-                if (seen === "closed") settleEntry(id);
+                if (seen === "closed") settleEntry(id, undefined, "closed");
                 else setAside(id);
                 if (onAside) onAside();
-                else if (!load) navigate("/checkout");
+                else if (!load && !lost) navigate("/checkout");
               },
             }
       }

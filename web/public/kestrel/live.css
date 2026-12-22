@@ -332,6 +332,9 @@
   gap: 16px;
   align-items: start;
 }
+.live-page .topup-head .k-button {
+  flex: none;
+}
 .live-page .topup-form {
   display: grid;
   grid-template-columns: 1fr 1fr auto;

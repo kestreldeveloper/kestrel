@@ -226,7 +226,8 @@ async function mustBeOpen(seed: PaySeed): Promise<void> {
   if (seen === null) throw new Error("The order could not be read, so your wallet was not asked.");
   // written down also when this browser never paid it, so that no page here goes on offering it. An order that closed
   // on a payment another tab sent meanwhile keeps its box, which says what to do about the money.
-  if (seen === "seen" || (o !== "gone" && !startedPayment(id))) settleEntry(id, seed);
+  if (seen === "seen") settleEntry(id, seed);
+  else if (o !== "gone" && !startedPayment(id)) settleEntry(id, seed, "closed");
   throw new PayStopped(TAKEN, "unknown");
 }
 

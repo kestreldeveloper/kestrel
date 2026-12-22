@@ -8,7 +8,7 @@ import { FeeTable } from "./FeeTable";
 import { useCatalog } from "./ProductList";
 import { TopupPanel } from "./TopupPanel";
 import { ErrorBox, Loading, Notice } from "./ui";
-import { takenNotice, UnfinishedOrder } from "./Unfinished";
+import { settledNotices, takenNotice, UnfinishedOrder } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 import { CHAIN_ID, config } from "../../config";
 import { chosenOrg, orgApi, sessionToken } from "../../lib/account";
@@ -33,9 +33,12 @@ import {
   walletError,
 } from "../../lib/pay";
 import { atLockEnd } from "../../lib/requote";
-import { blocking, useStartedPayments } from "../../lib/unfinished";
+import { blocking, useArrived, useStartedPayments } from "../../lib/unfinished";
 
 const EMAIL_RE = /^[^\s@,]{1,64}@[^\s@,]+\.[^\s@,]{2,}$/;
+
+/** The amount the form starts with, in USD. */
+const AMOUNT = "50";
 
 type Phase = "form" | "quoting" | "review" | "signing";
 
@@ -70,7 +73,7 @@ export function Checkout() {
   const { switchChain } = useSwitchChain();
 
   const [productId, setProductId] = useState(params.get("product") ?? "");
-  const [amount, setAmount] = useState("50");
+  const [amount, setAmount] = useState(AMOUNT);
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [payWith, setPayWith] = useState<PayAsset>("USDG");
@@ -107,6 +110,12 @@ export function Checkout() {
   const unfinished =
     phase === "signing" ? undefined : ((taken ? undefined : thisStarted) ?? blocking(started));
 
+  // payments whose box was on this page and that were settled since; takenNotice speaks for the quote on screen
+  const arrived = useArrived(started, unfinished ? [unfinished.id] : []).filter(
+    (e) => e.id !== quote?.orderId,
+  );
+  const [toppingUp, setToppingUp] = useState(false);
+
   const products = catalog.state === "ready" ? catalog.data.products : [];
   const payOptions: PayAsset[] =
     catalog.state === "ready" ? (catalog.data.payWith ?? ["USDG"]) : ["USDG"];
@@ -115,6 +124,14 @@ export function Checkout() {
   useEffect(() => {
     if (!productId && products.length > 0) setProductId(products[0]?.id ?? "");
   }, [products, productId]);
+
+  // work on another card: the box of an earlier payment does not lead away from it
+  const otherWork = quote
+    ? quote.orderId !== unfinished?.id
+    : !!(email || name || memo || costCenter) ||
+      amount !== AMOUNT ||
+      payWith !== "USDG" ||
+      productId !== (params.get("product") || (products[0]?.id ?? ""));
 
   const amountMicros = parseUsd(amount);
   const formErrors = useMemo(() => {
@@ -335,16 +352,24 @@ export function Checkout() {
     atLockEnd(requoted) === "expired";
   const show = (k: string) => touched && formErrors[k];
 
-  const unfinishedBox = unfinished && (
-    <UnfinishedOrder
-      key={unfinished.id}
-      entry={unfinished}
-      onAside={() => {
-        setQuote(null);
-        setPayError(null);
-        setPhase("form");
-      }}
-    />
+  const unfinishedBox = (
+    <>
+      {settledNotices(arrived)}
+      {unfinished && (
+        <UnfinishedOrder
+          key={unfinished.id}
+          entry={unfinished}
+          stay={otherWork || toppingUp}
+          onAside={() => {
+            // a quote for another order is not what was put away
+            if (quote?.orderId !== unfinished.id) return;
+            setQuote(null);
+            setPayError(null);
+            setPhase("form");
+          }}
+        />
+      )}
+    </>
   );
 
   if (catalog.state === "loading") return <Loading label="Loading the card catalogue" />;
@@ -721,7 +746,7 @@ export function Checkout() {
         </aside>
       </div>
 
-      <TopupPanel sources={catalog.data.topupSources ?? []} />
+      <TopupPanel sources={catalog.data.topupSources ?? []} onUsed={() => setToppingUp(true)} />
 
       <p className="small muted">
         Already paid? <Link to="/order">Look up your order</Link>.

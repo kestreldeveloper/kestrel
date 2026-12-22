@@ -17,13 +17,13 @@ import {
 } from "../../lib/pay";
 import { linkedLoad } from "../../lib/linkedLoad";
 import { inJournal } from "../../lib/payJournal";
-import { blocking, useStartedPayments } from "../../lib/unfinished";
+import { blocking, useArrived, useStartedPayments } from "../../lib/unfinished";
 import { useApi, useNow } from "../../lib/useApi";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
 import { FeeTable } from "./FeeTable";
 import { ErrorBox, Loading, Notice } from "./ui";
-import { takenNotice, UnfinishedOrder } from "./Unfinished";
+import { settledNotices, takenNotice, UnfinishedOrder } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 
 /**
@@ -56,7 +56,8 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
   const [step, setStep] = useState("");
   const [atomic, setAtomic] = useState<boolean | null>(null);
   // The first load is the card's face value; later loads are whatever the payer asks for (the API holds the caps).
-  const [amount, setAmount] = useState(() => (Number(card.fees.cardMicros) / 1e6).toFixed(2));
+  const faceValue = (Number(card.fees.cardMicros) / 1e6).toFixed(2);
+  const [amount, setAmount] = useState(faceValue);
   const loadMicros = parseUsd(amount);
   const now = useNow(1000);
   const lockEnded = !!leg && msLeft(leg.lockedUntil, now) <= 0;
@@ -77,6 +78,10 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
   // the load payment on screen was paid in another tab, or it closed
   const taken = !busy && !!thisStarted?.settled;
   const unfinished = busy ? undefined : ((taken ? undefined : thisStarted) ?? blocking(started));
+  // loads whose box was on this page and that were settled since; takenNotice speaks for the one on screen
+  const arrived = useArrived(started, unfinished ? [unfinished.id] : []).filter(
+    (e) => e.id !== leg?.orderId,
+  );
 
   useEffect(() => {
     setLeg(null);
@@ -215,15 +220,21 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
 
   if (unfinished)
     return (
-      <UnfinishedOrder
-        key={unfinished.id}
-        entry={unfinished}
-        card={card}
-        onAside={() => {
-          setLeg(null);
-          setPayError(null);
-        }}
-      />
+      <>
+        {settledNotices(arrived)}
+        <UnfinishedOrder
+          key={unfinished.id}
+          entry={unfinished}
+          card={card}
+          stay={leg ? leg.orderId !== unfinished.id : amount !== faceValue}
+          onAside={() => {
+            // a load payment with another id is not what was put away
+            if (leg?.orderId !== unfinished.id) return;
+            setLeg(null);
+            setPayError(null);
+          }}
+        />
+      </>
     );
   if (!busy && (linked === "looking" || linked === "failed"))
     return (
@@ -240,6 +251,7 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
   return (
     <section className="k-glass live-panel topup-leg" aria-live="polite">
       <h2>Load the card</h2>
+      {settledNotices(arrived)}
       {due ? (
         <p>
           {status === "issued"

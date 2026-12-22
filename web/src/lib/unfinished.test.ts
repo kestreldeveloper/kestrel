@@ -66,8 +66,22 @@ describe("what is offered for a payment that was started", () => {
     expect(describeUnfinished(e, "closed").canContinue).toBe(false);
     expect(describeUnfinished(e, "seen").canContinue).toBe(false);
   });
-  test("a finished payment, or one set aside, does not hold up another one", () => {
-    expect(blocking([entry([done(0), done(1), done(2)])])).toBeUndefined();
+  test("on chain, but not matched by the server yet: it still holds up another one", () => {
+    const e = entry([done(0), done(1), done(2)]);
+    expect(blocking([e])).toBe(e);
+    expect(describeUnfinished(e, "open").text).toContain("being matched to the order");
+    // no order waits for a top-up from another chain
+    expect(blocking([{ ...e, kind: "topup" }])).toBeUndefined();
+  });
+  test("on chain for an order that is gone: it is not said that nothing was paid", () => {
+    const e = entry([done(0), done(1), done(2)]);
+    const { text, canContinue } = describeUnfinished(e, "closed");
+    expect(canContinue).toBe(false);
+    expect(text).toContain("is on chain");
+    expect(text).not.toContain("no complete payment was seen");
+  });
+  test("a settled payment, or one set aside, does not hold up another one", () => {
+    expect(blocking([entry([done(0), done(1), done(2)], { settled: true })])).toBeUndefined();
     expect(blocking([entry([done(0), done(1)], { aside: true })])).toBeUndefined();
   });
   test("the worker's word on the order comes before the quote's copy", () => {

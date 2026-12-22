@@ -56,17 +56,19 @@ export function unmount() {
   slots = [];
 }
 
-/** Mounts the component afresh. `settle` renders until nothing changes; `pause` lets pending promises finish. */
+/** Mounts the component afresh, with state of its own: a page and a box of it can be run side by side. `settle` renders until nothing changes; `pause` lets pending promises finish. */
 export function mount<P>(
   component: (props: P) => unknown,
   props: P,
   pause: () => Promise<unknown>,
 ) {
-  slots = [];
+  const mine: Slot[] = [];
+  slots = mine;
   let tree: unknown;
   const settle = async () => {
     for (let n = 0; n < 40; n++) {
       dirty = false;
+      slots = mine;
       at = 0;
       effects = [];
       tree = component(props);
@@ -94,6 +96,10 @@ export function mount<P>(
           : "";
   return {
     settle,
+    unmount: () => {
+      slots = mine;
+      unmount();
+    },
     all: () => all(tree),
     text: () => textOf(tree),
     button: (label: string) =>

@@ -366,7 +366,8 @@ function api(route) {
       );
       await p.goto(url + "/dashboard");
       await p.locator(".ws-overview").waitFor();
-      assert((await p.locator("body").innerText()).includes("Example Org"));
+      // the page says "Organization" until the name has loaded
+      await p.waitForFunction(() => document.body.innerText.includes("Example Org"));
       await p.screenshot({ path: path.join(results, `dashboard-${width}.png`), fullPage: true });
       for (const [slug, marker] of [
         ["cards", "Design fee"],

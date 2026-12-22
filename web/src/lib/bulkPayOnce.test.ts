@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { BatchPayment } from "./bulk";
 import { mount } from "./testHooks";
 
@@ -11,6 +11,10 @@ const s = vi.hoisted(() => ({
   prompts: 0,
   landed: false,
   offline: false,
+  /** This workspace does not have the batch. */
+  gone: false,
+  /** The batch closed with no payment matched to it. */
+  closed: false,
   /** Holds the answers about a batch back until it resolves. */
   hold: {} as Record<string, Promise<void> | undefined>,
 }));
@@ -40,6 +44,7 @@ vi.mock("./decode", async (real) => ({
 const store = new Map<string, string>();
 const listeners = new Set<(e: unknown) => void>();
 const bulk = await import("./bulk");
+const { ApiError } = await import("./api");
 const { dropStep, readEntry, removeEntry, settleEntry } = await import("./payJournal");
 const { Bulk } = await import("../kestrel/live/Bulk");
 
@@ -60,8 +65,15 @@ Object.assign(bulk.bulkApi, {
   submitted: async () => ({}),
   get: async (_: unknown, id: string) => {
     if (s.offline) throw new Error("offline");
+    if (s.gone) throw new ApiError("No such batch.", 404);
     const landed = id === "bat_A" && s.landed;
     await s.hold[id];
+    if (s.closed)
+      return {
+        batch: view(id, "failed"),
+        rows: [{ row: 1, orderStatus: "expired" }],
+        payment: null,
+      };
     return {
       batch: view(id, landed ? "paid" : "awaiting_payment"),
       rows: [{ row: 1, orderStatus: landed ? "landed" : id === "bat_A" ? "built" : null }],
@@ -74,7 +86,14 @@ beforeEach(() => {
   vi.useFakeTimers();
   store.clear();
   listeners.clear();
-  Object.assign(s, { prompts: 0, landed: false, offline: false, hold: {} });
+  Object.assign(s, {
+    prompts: 0,
+    landed: false,
+    offline: false,
+    gone: false,
+    closed: false,
+    hold: {},
+  });
   vi.stubGlobal("window", {
     location: { href: "http://x/", search: "", pathname: "/" },
     history: { replaceState: () => undefined },
@@ -98,7 +117,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function page() {
+async function page(first: number | null = 0) {
   const p = mount(Bulk, { org: { orgId: "o", token: "t" }, canBuy: true }, () =>
     vi.advanceTimersByTimeAsync(0),
   );
@@ -109,7 +128,7 @@ async function page() {
   };
   const open = (n: number) =>
     p.act(p.all().filter((e) => e.type === "button" && e.props.children === "Open")[n], "onClick");
-  await open(0);
+  if (first !== null) await open(first);
   await wait();
   return { ...p, wait, open };
 }
@@ -216,7 +235,9 @@ test("an older answer about the batch before comes in after the new one: the pag
   goA();
   await p.wait();
   expect(p.all().some((e) => e.type === "dd" && e.props.children === "bat_B")).toBe(true);
-  expect(p.text()).not.toContain("Paid, cards being bought");
+  // A's status is on its own row of the list, not on the batch that is open
+  const facts = p.all().filter((e) => e.type === "dd");
+  expect(facts[1]?.props.children).toBe("Waiting for the payment");
   expect(p.button("Build the payment")).toBeDefined();
   expect(p.button("Sign and pay")).toBeUndefined();
   expect(s.prompts).toBe(1);
@@ -236,4 +257,85 @@ test("another batch that cannot be opened leaves the page on the one it shows", 
   await p.wait(5_001);
   expect(p.text()).toContain("Paid, cards being bought");
   expect(s.prompts).toBe(1);
+});
+
+test("on chain and the page was refreshed before the server had it: said until it has, then settled", async () => {
+  await otherTab();
+  const p = await page(null);
+  expect(p.text()).toContain("is on chain and is being matched. Do not pay for the same cards");
+  s.offline = true;
+  await p.wait(20_001);
+  expect(p.text()).toContain("is being matched");
+  s.offline = false;
+  s.landed = true;
+  await p.wait(20_001);
+  expect(readEntry("bat_A")).toMatchObject({ settled: true });
+  expect(p.text()).not.toContain("is being matched");
+  // nobody asked for the batch to be opened
+  expect(p.text()).toContain("Check a file to start a batch");
+  expect(s.prompts).toBe(1);
+});
+
+test("on chain for a batch this workspace does not have: it can be put away", async () => {
+  await otherTab();
+  s.gone = true;
+  const p = await page(null);
+  expect(p.text()).toContain("this workspace does not have that batch");
+  await p.act(p.button("Hide this"), "onClick");
+  await p.wait();
+  expect(p.text()).not.toContain("this workspace does not have that batch");
+  expect(readEntry("bat_A")).toMatchObject({ settled: true });
+});
+
+describe("a batch that was being matched has arrived", () => {
+  const row = (p: Awaited<ReturnType<typeof page>>) =>
+    p.text().slice(p.text().indexOf("Recent batches"));
+  const said = async (p: Awaited<ReturnType<typeof page>>) => {
+    expect(p.text()).toContain("The payment of batch bat_A has arrived. Open it");
+    expect(p.text()).not.toContain("is being matched");
+    expect(row(p)).toContain("bat_A…1Paid, cards being bought");
+    await p.act(p.button("Open it"), "onClick");
+    await p.wait();
+    expect(p.text()).not.toContain("has arrived");
+    expect(p.button("Sign and pay")).toBeUndefined();
+    expect(s.prompts).toBe(1);
+  };
+
+  test("seen by this page: it says so, and the list is right", async () => {
+    await otherTab();
+    const p = await page(null);
+    expect(row(p)).toContain("bat_A…1Waiting for the payment");
+    s.landed = true;
+    await p.wait(20_001);
+    await said(p);
+  });
+
+  test("seen by another tab first: the same", async () => {
+    await otherTab();
+    const p = await page(null);
+    s.landed = true;
+    settleEntry("bat_A");
+    heard();
+    await p.wait();
+    await said(p);
+  });
+});
+
+test("on chain for a batch that closed: said so, not that it is unpaid, and it can be put away", async () => {
+  await otherTab();
+  s.closed = true;
+  const p = await page(null);
+  expect(p.text()).toContain("is on chain, but the batch has closed. Contact support");
+  expect(p.text()).not.toContain("is being matched");
+  await p.open(0);
+  await p.wait();
+  const box = () => p.all().find((e) => e.props.title === "The payment of this batch");
+  expect(box()?.props.text).toContain("is on chain, but the batch has closed");
+  expect(box()?.props.text).not.toContain("no complete payment was seen");
+  await p.open(1);
+  await p.wait();
+  await p.act(p.button("Hide this"), "onClick");
+  await p.wait();
+  expect(p.text()).not.toContain("The payment of batch");
+  expect(readEntry("bat_A")).toMatchObject({ settled: true, end: "closed" });
 });

@@ -48,7 +48,11 @@ const catalog = {
 };
 vi.mock("../kestrel/live/ProductList", () => ({ useCatalog: () => catalog }));
 vi.mock("./account", () => ({ chosenOrg: () => null, sessionToken: () => null, orgApi: {} }));
-vi.mock("./unfinished", () => ({ useStartedPayments: () => [], blocking: () => undefined }));
+vi.mock("./unfinished", () => ({
+  useArrived: () => [],
+  useStartedPayments: () => [],
+  blocking: () => undefined,
+}));
 vi.mock("./api", () => ({
   ApiError: class extends Error {},
   api: {
