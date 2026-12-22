@@ -16,6 +16,7 @@ import { AppError } from '../../lib/errors';
 import { getRedis } from '../../lib/redis';
 import { type Call, DecodeRefused, decodeBulkBatch } from '../../shared/decode';
 import { assertQuoteIsSafe, depositoryAbi, QuoteRefused } from '../checkout/guard';
+import { issueClient } from '../checkout/issue-client';
 import { batchHash, checkoutSettings, invoiceMicros, kestrelFee, relayCap } from '../checkout/service';
 import { saveRecipient } from '../delivery/service';
 import { cardCountryAllowed } from '../fraud/geofence';
@@ -34,6 +35,7 @@ import { BUYER_ROLES } from '../orgs/gate';
 import { evaluatePolicy, periodStart } from '../orgs/policy';
 import { approverCount, getMember, getPolicy, linkOrgOrder, newId, spentSince } from '../orgs/repository';
 import { getProvider, ProviderError } from '../provider';
+import { dailyLimitError } from '../provider/izipay-daily';
 import { quoteInvoicePay } from '../relay/client';
 import { batchesConfigured, decryptEmail, encryptEmail } from './crypto';
 import { contentHash, emailHashOf, type RawRow, type RowReport, validateRows } from './rows';
@@ -435,6 +437,7 @@ export async function buildPayment(
       'Another order for this organization is being built. Try again in a moment.',
     );
   let hold: VelocityHold | undefined;
+  let unusedIssues: (() => Promise<void>) | undefined;
   const progress = { invoices: 0 };
   try {
     const b = await getBatchRow(input.orgId, input.batchId);
@@ -481,10 +484,20 @@ export async function buildPayment(
         email: decryptEmail(r.emailEnc as string, b.id, r.rowNo),
       })),
     });
-    const built = await buildRows(b, rows, input.buyer, progress);
+    // a Provider with a cards-per-day limit takes the whole batch or none of it, before the first invoice
+    const orderIds = rows.map(() => newId('ord'));
+    const provider = getProvider();
+    unusedIssues = await provider.holdIssues?.(
+      orderIds,
+      await issueClient({ buyer: input.buyer, ip: input.ip ?? null, orgId: input.orgId }),
+    );
+    const built = await buildRows(b, rows, orderIds, input.buyer, progress);
     return await recordPayment(b, built, { ...input, feeSafe, approvalId, hold });
   } catch (error) {
     if (hold && progress.invoices === 0) await hold.release();
+    await unusedIssues?.().catch(() => undefined);
+    const daily = dailyLimitError(error, b0.rows);
+    if (daily) throw daily;
     if (error instanceof QuoteRefused || error instanceof DecodeRefused)
       throw new AppError(
         'UPSTREAM_UNAVAILABLE',
@@ -506,6 +519,7 @@ export async function buildPayment(
 async function buildRows(
   b: BatchRow,
   rows: BatchRowRow[],
+  orderIds: string[],
   buyer: `0x${string}`,
   progress: { invoices: number },
 ): Promise<BuiltRow[]> {
@@ -513,8 +527,8 @@ async function buildRows(
   const twoStep = provider.faceValue === 'topup';
   const now = batchSettings.now();
   const out: BuiltRow[] = [];
-  for (const r of rows) {
-    const orderId = newId('ord');
+  for (const [i, r] of rows.entries()) {
+    const orderId = orderIds[i] as string;
     const productId = r.productId as string;
     const email = decryptEmail(r.emailEnc as string, b.id, r.rowNo);
     const quote = await provider.quote(productId, r.amountMicros);

@@ -16,6 +16,7 @@ import { assessCheckout, reserveCards } from '../fraud';
 import { recordBuiltOrder } from '../orders/repository';
 import { type OrgCheckout, orgCheckoutGate } from '../orgs/gate';
 import { getProvider, type Invoice, ProviderError } from '../provider';
+import { dailyLimitError } from '../provider/izipay-daily';
 import { NATIVE, quoteInvoicePay } from '../relay/client';
 import {
   buildPermit,
@@ -26,6 +27,7 @@ import {
   payWithPermitCall,
 } from './contract';
 import { assertQuoteIsSafe, depositoryAbi, QuoteRefused } from './guard';
+import { issueClient } from './issue-client';
 import {
   ethUsdPrice8,
   microsToWeiDown,
@@ -194,6 +196,10 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
   try {
     const quote = await provider.quote(req.productId, req.amountMicros);
     if (twoStep && !quote.legs) throw new ProviderError('unknown', 'invalid_response', 'NO_LEGS');
+    // a Provider with a cards-per-day limit rations it per client (provider/izipay-daily.ts)
+    const client = provider.holdIssues
+      ? await issueClient({ buyer: req.buyer, ip: req.ip ?? null, orgId: req.org?.orgId ?? null })
+      : undefined;
     invoiceAsked = true;
     const invoice = await provider.createInvoice({
       productId: req.productId,
@@ -201,6 +207,7 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
       recipientEmail: req.recipientEmail,
       cardholderName: req.cardholderName,
       idemKey: orderId,
+      ...(client ? { client } : {}),
     });
     // two-step: this payment is the issue invoice only (no Kestrel fee); the face value and the whole Kestrel fee
     // are the second payment, once the card is issued
@@ -251,7 +258,9 @@ async function buildCheckout(req: CheckoutRequest): Promise<CheckoutOrder> {
     await saveRecipient(orderId, req.recipientEmail);
     return order;
   } catch (error) {
-    if (!invoiceAsked) await hold.release();
+    // no card left for today: nothing was asked for, so the buyer's own limits are not used up
+    if (!invoiceAsked || (error instanceof ProviderError && error.code?.startsWith('DAILY_CARD_')))
+      await hold.release();
     throw buildError(error);
   }
 }
@@ -263,6 +272,8 @@ export function buildError(error: unknown): unknown {
       'UPSTREAM_UNAVAILABLE',
       'The payment route did not pass our checks. Please try again.',
     );
+  const daily = dailyLimitError(error);
+  if (daily) return daily;
   if (error instanceof ProviderError)
     return new AppError(
       error.outcome === 'rejected' ? 'VALIDATION' : 'UPSTREAM_UNAVAILABLE',

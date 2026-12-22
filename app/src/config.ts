@@ -123,6 +123,13 @@ const envSchema = z.object({
     .default('default'),
   /** izipay's cards-per-day account limit (live plan read 2026-12-21: 50); new invoices stop at it, per UTC day. */
   IZIPAY_DAILY_CARD_LIMIT: z.coerce.number().int().min(1).max(10_000).default(50),
+  /** Percent of that day one client network (IPv4 address or IPv6 /64), and one IPv6 /48, may take. */
+  IZIPAY_DAILY_SHARE_NET_PCT: z.coerce.number().int().min(1).max(100).default(10),
+  IZIPAY_DAILY_SHARE_NET48_PCT: z.coerce.number().int().min(1).max(100).default(10),
+  /** Percent of that day one organisation with a landed payment may take (instead of its network's share). */
+  IZIPAY_DAILY_SHARE_PAID_ORG_PCT: z.coerce.number().int().min(1).max(100).default(50),
+  /** Percent of that day kept for wallets and organisations that have paid before (0: none). */
+  IZIPAY_DAILY_PAID_RESERVE_PCT: z.coerce.number().int().min(0).max(90).default(20),
   /** izipay card types sold as products; online types only (mastercard_applepay is closed, kept as an option). */
   IZIPAY_CARD_TYPES: csv,
   /** izipay issue fee per online card (10 USD). */
@@ -402,7 +409,7 @@ const envSchema = z.object({
   ANCHOR_MAX_HOURS_PER_RUN: z.coerce.number().int().min(1).max(168).default(24),
   /** Alert when the oldest finished hour has waited longer than this for its anchor. */
   ANCHOR_ALERT_LAG_SEC: z.coerce.number().int().min(600).max(86_400).default(7200),
-  /** An anchor transaction still pending after this long is sent again with the same nonce and a higher gas price. */
+  /** An anchor transaction still pending after this long is alerted on and rebroadcast as signed, never re-signed. */
   ANCHOR_TX_STUCK_SEC: z.coerce.number().int().min(60).max(3600).default(600),
   /** GET /v1/receipts/{orderId}/proof requests per minute per client network. */
   RECEIPT_PROOF_RATE_PER_IP_MIN: z.coerce.number().int().min(1).max(6000).default(60),

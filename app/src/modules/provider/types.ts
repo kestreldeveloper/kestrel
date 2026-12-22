@@ -1,5 +1,6 @@
-// Spec section 2: the Provider-agnostic card interface. Kestrel never sees PAN, CVV or expiry: the Provider emails
-// credentials to the recipient and Kestrel keeps only the card id, last 4 digits and status.
+// Spec section 2: the Provider-agnostic card interface. Kestrel stores only the card id, last 4 digits and status. The
+// card number, expiry and CVV (`details`) pass through memory to the recipient's private link (modules/delivery) and are
+// never stored, cached or logged.
 
 /** `not_sent` = nothing left this process; `rejected` = the Provider refused (safe to refund); `unknown` = outcome
  * unknowable (429, 5xx, timeout): never re-key, never refund until a status read settles it. */
@@ -52,6 +53,17 @@ export type Quote = {
   legs?: { issueMicros: bigint; topupMicros: bigint };
 };
 
+/** Who asks for a card, for a Provider that caps the cards per day (izipay-daily.ts). Ids are hashed networks. */
+export type IssueClient = {
+  net: string;
+  /** The IPv6 /48; null for IPv4. */
+  net48: string | null;
+  /** The organisation, once one of its payments has landed: it has its own share, not its network's. */
+  paidOrg: string | null;
+  /** True when this wallet has paid before; asked only when the open part of the day is used up. */
+  paidBefore: () => Promise<boolean>;
+};
+
 export type InvoiceRequest = {
   productId: string;
   amountMicros: bigint;
@@ -60,6 +72,7 @@ export type InvoiceRequest = {
   memo?: string;
   design?: string;
   idemKey: string;
+  client?: IssueClient;
 };
 
 /** What the buyer's Relay deposit pays (EXACT_OUTPUT to payAddress on payChain). */
@@ -108,6 +121,11 @@ export interface CardProvider {
   catalog(): Promise<Product[]>;
   quote(productId: string, amountMicros: bigint): Promise<Quote>;
   createInvoice(req: InvoiceRequest): Promise<Invoice>;
+  /**
+   * A Provider with a cards-per-day limit: counts all these orders against it, or none (ProviderError not_sent). The
+   * returned function gives back the ones no createInvoice call has used.
+   */
+  holdIssues?(idemKeys: string[], client?: IssueClient): Promise<() => Promise<void>>;
   invoiceState(invoiceId: string): Promise<InvoiceState>;
   /** A no-op when the Provider issues on payment; idempotent on idemKey either way. */
   issue(invoiceId: string, idemKey: string): Promise<{ cardId: string }>;

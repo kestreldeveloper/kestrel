@@ -1,7 +1,7 @@
 import { config } from '../../config';
 import { decimalToUnits, microsToDecimal, record } from './domain';
 import { assertWritesAllowed, httpSettings, providerRequest } from './http';
-import { countCard } from './izipay-daily';
+import { alertDayFull, cardNotSent, countCard, type DailySettings, holdCards } from './izipay-daily';
 import {
   ident,
   normalizeCard,
@@ -71,9 +71,13 @@ export const izipaySettings = {
   issueFeeMicros: (): bigint => config.IZIPAY_ISSUE_FEE_MICROS,
   topupFeeBps: (): number => config.IZIPAY_TOPUP_FEE_BPS,
   maxCardMicros: (): bigint => config.IZIPAY_MAX_CARD_MICROS,
-  daily: () => ({
+  daily: (): DailySettings => ({
     scope: `${httpSettings.apiKey().startsWith('izpk_test_') ? 'sandbox' : 'live'}:${config.IZIPAY_ACCOUNT_REF}`,
     limit: config.IZIPAY_DAILY_CARD_LIMIT,
+    netPct: config.IZIPAY_DAILY_SHARE_NET_PCT,
+    net48Pct: config.IZIPAY_DAILY_SHARE_NET48_PCT,
+    paidOrgPct: config.IZIPAY_DAILY_SHARE_PAID_ORG_PCT,
+    paidReservePct: config.IZIPAY_DAILY_PAID_RESERVE_PCT,
   }),
 };
 
@@ -158,6 +162,10 @@ export const izipayProvider: CardProvider = {
       legs: { issueMicros: c.issue, topupMicros: c.topup },
     };
   },
+  async holdIssues(idemKeys, client) {
+    assertWritesAllowed();
+    return holdCards(idemKeys, izipaySettings.daily(), client);
+  },
   async createInvoice(req) {
     assertWritesAllowed();
     product(req.productId);
@@ -165,7 +173,8 @@ export const izipayProvider: CardProvider = {
     // the recipient is the cardholder: izipay sends the card's online-payment codes straight to them
     const email = req.recipientEmail.trim().toLowerCase();
     if (!EMAIL.test(email)) throw new ProviderError('not_sent', 'validation', 'BAD_EMAIL');
-    await countCard(req.idemKey, izipaySettings.daily());
+    const daily = izipaySettings.daily();
+    await countCard(req.idemKey, daily, Date.now(), req.client);
     const data = record(
       await providerRequest(
         'POST',
@@ -177,7 +186,13 @@ export const izipayProvider: CardProvider = {
           pay_currency: PAY_CURRENCY_BSC,
         }),
         req.idemKey,
-      ),
+      ).catch(async (e: unknown) => {
+        // only a request that never left this server gives its slot back; a failed give-back just keeps it counted
+        if (e instanceof ProviderError && e.outcome === 'not_sent')
+          await cardNotSent(req.idemKey, daily).catch(() => undefined);
+        if (e instanceof ProviderError && e.code === 'DAILY_LIMIT_REACHED') alertDayFull(daily);
+        throw e;
+      }),
     );
     const card = normalizeCard(data);
     if (!card.cardId) throw new ProviderError('unknown', 'invalid_response');

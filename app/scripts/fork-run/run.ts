@@ -413,6 +413,8 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
           PROVIDER_API_KEY: 'izpk_test_fork_run_only',
           PROVIDER_API_SECRET: 'izps_fork_run_only',
           IZIPAY_DAILY_CARD_LIMIT: '100',
+          // every card of the run comes from one address
+          IZIPAY_DAILY_SHARE_NET_PCT: '100',
           // the run makes a minute's worth of izipay calls in seconds (eight cards plus two top-ups): room for them
           PROVIDER_RATE_PER_MIN: '240',
         }

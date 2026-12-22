@@ -28,7 +28,7 @@ import { advanceOrder, orderDeps } from '../orders/advance';
 import type { ReceiptView } from '../orders/landed';
 import { updateCardStatus } from '../orders/repository';
 import { closeOrdersQueue } from '../orders/worker';
-import { getProvider } from '../provider';
+import { getProvider, ProviderError } from '../provider';
 import { mockControl, mockProvider, twoStepMockProvider } from '../provider/mock';
 import { type RelayQuote, RelayQuoteResponse, relayDeps } from '../relay/client';
 import { webhookKeySettings } from '../webhooks/crypto';
@@ -487,7 +487,8 @@ describe('bulk batches', () => {
       Object.assign(mockProvider, twoStepMockProvider);
     });
     afterEach(() => {
-      for (const k of ['faceValue', 'topupInvoice', 'topupState'] as const) delete mockProvider[k];
+      for (const k of ['faceValue', 'topupInvoice', 'topupState', 'holdIssues'] as const)
+        delete mockProvider[k];
       Object.assign(mockProvider, single);
     });
     /** Relay asks `overMicros` above what the invoice receives. */
@@ -542,6 +543,26 @@ describe('bulk batches', () => {
       expect(pay.body.rows[0].providerFeeMicros).toBe('10000000');
       const again = await get(`/v1/orgs/${orgId}/batches/${batchId}`, token);
       expect(again.text).toContain('"providerFeeMicros":"10000000"');
+    });
+
+    test("not enough of the Provider's cards left today: refused whole, before any invoice", async () => {
+      relayAsks(40_000n);
+      let invoices = 0;
+      const create = twoStepMockProvider.createInvoice;
+      Object.assign(mockProvider, {
+        holdIssues: async () => {
+          throw new ProviderError('not_sent', 'rate', 'DAILY_CARD_LIMIT');
+        },
+        createInvoice: async (r: Parameters<typeof create>[0]) => {
+          invoices++;
+          return create(r);
+        },
+      });
+      const { pay } = await payOne();
+      expect(pay.status).toBe(503);
+      expect(pay.body.error).toMatchObject({ code: 'NO_CAPACITY' });
+      expect(pay.body.error.message).toContain('sold out for today');
+      expect(invoices).toBe(0);
     });
 
     test('an issue invoice above the quoted issue fee is refused', async () => {
