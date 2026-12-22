@@ -10,6 +10,7 @@ const s = vi.hoisted(() => ({
   status: "failed",
   orderStatus: "expired",
   gets: 0,
+  proved: [] as unknown[],
 }));
 const entry = {
   id: "bat_1",
@@ -44,6 +45,9 @@ vi.mock("./payJournal", async (real) => ({
   removeEntry: (id: string) => s.removed.push(id),
   settleEntry: (id: string) => s.settled.push(id),
 }));
+vi.mock("./payProof", () => ({
+  proveDeposit: async (...a: unknown[]) => void s.proved.push(a),
+}));
 vi.mock("./bulk", async (real) => ({
   ...(await real<object>()),
   verifyBulk: () => ({ lines: [], totalOut: 0n }),
@@ -69,6 +73,7 @@ beforeEach(() => {
   s.removed = [];
   s.settled = [];
   s.gets = 0;
+  s.proved = [];
 });
 
 async function opened(status: BatchStatus, orderStatus: string) {
@@ -117,6 +122,18 @@ describe("a batch payment that was started", () => {
     const p = await opened("awaiting_payment", "built");
     expect(p.canContinue).toBe(true);
     expect(s.removed).toEqual([]);
+  });
+
+  test("checking it looks for the deposit on chain, unless the batch has closed", async () => {
+    for (const [status, order, calls] of [
+      ["awaiting_payment", "built", [["bat_1", []]]],
+      ["failed", "expired", []],
+    ] as const) {
+      s.proved = [];
+      const p = await opened(status, order);
+      await p.act(p.box, "onCheck");
+      expect(s.proved).toEqual(calls);
+    }
   });
 
   test("a paid batch is still followed after its record is settled", async () => {

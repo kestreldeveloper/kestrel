@@ -26,6 +26,7 @@ import type { DecodedBatch } from "../../lib/decode";
 import { usdg } from "../../lib/money";
 import { NO_FEE_SAFE, walletError } from "../../lib/pay";
 import { allConfirmed, settleEntry } from "../../lib/payJournal";
+import { proveDeposit } from "../../lib/payProof";
 import { inTime, refreshPayment } from "../../lib/paySend";
 import { useStartedPayments } from "../../lib/unfinished";
 
@@ -269,6 +270,8 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
   const check = (batchId: string) =>
     run("check", async () => {
       await refreshPayment(batchId);
+      if (seen === "open" && payment?.batchId === batchId)
+        await proveDeposit(batchId, payment.calls);
       const h = bulkHashes(batchId);
       if (h) await bulkApi.submitted(org, batchId, h.txHash, h.feeTxHash).catch(() => undefined);
       await refresh(batchId);

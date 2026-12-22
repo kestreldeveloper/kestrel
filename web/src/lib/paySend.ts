@@ -27,6 +27,7 @@ import {
   type StepKind,
   stepOf,
 } from "./payJournal";
+import { feeSeen } from "./payRest";
 import { wagmiConfig } from "./wagmi";
 
 // Asks the wallet for a payment and waits for it, writing every step to the journal first (payJournal.ts). Each way it
@@ -62,6 +63,11 @@ export const UNKNOWN_ANSWER =
 
 export const TAKEN =
   "This order already has a payment or has closed, so your wallet was not asked. Do not pay for it again.";
+
+export const REST_MAYBE =
+  "Your wallet has sent something since the deposit that may be the rest of this payment, so it was not asked again. Check the status. If the order stays open, contact support with this order id.";
+export const REST_UNKNOWN =
+  "The chain could not be read for the rest of this payment, so your wallet was not asked. Try again in a moment.";
 
 /** How long the order may take to be read again before the wallet is asked. */
 export const READ_MS = 10_000;
@@ -227,20 +233,25 @@ async function mustBeOpen(seed: PaySeed): Promise<void> {
 /**
  * Opens one wallet prompt. Every payment of this site goes through here, so this is where a second payment of the same
  * order is stopped: not when it is settled, not when the server says it is no longer open, not when this call was asked
- * for before. `check` (the decode and the price lock) runs after the order was read, with nothing awaited between it,
- * the record in the journal and the prompt. `step` is what the page says while the prompt is open, and only then.
+ * for before. The order is read again for the rest of a payment as well (the fee): another browser of the same wallet
+ * may have paid it, and this journal does not know. `before` is what else has to be looked up. `check` (the decode and
+ * the price lock) runs after that, with nothing awaited between it, the record in the journal and the prompt. `step` is what the page says while the prompt is open, and only then.
  */
 export async function ask<T>(
   seed: PaySeed,
   i: number,
-  o: { step: string; onStep: (s: string) => void; check: () => void; prompt: () => Promise<T> },
+  o: {
+    step: string;
+    onStep: (s: string) => void;
+    before?: () => Promise<void>;
+    check: () => void;
+    prompt: () => Promise<T>;
+  },
 ): Promise<T> {
   refuseSettled(seed.id);
-  // once a payment has left the wallet only the journal decides: the rest of it (the fee) is still owed
-  if (!startedPayment(seed.id)) {
-    o.onStep("Checking the order");
-    await mustBeOpen(seed);
-  }
+  o.onStep("Checking the order");
+  await mustBeOpen(seed);
+  await o.before?.();
   refuseSettled(seed.id);
   o.check();
   o.onStep(o.step);
@@ -313,6 +324,14 @@ async function readReceipt(hash: Hex, chainId: number): Promise<Receipt | null> 
   }
 }
 
+/** The rest of a payment whose deposit was found on chain is only asked for when the chain shows that it is missing. */
+async function restIsOwed(seed: PaySeed, i: number, calls: Call[]): Promise<void> {
+  const e = readEntry(seed.id);
+  if (!e?.steps.some((s) => s.found)) return;
+  const fee = await inTime(feeSeen(e, i, calls));
+  if (fee !== "no") throw new PayStopped(fee === "maybe" ? REST_MAYBE : REST_UNKNOWN, "partly");
+}
+
 /** Sends the calls one at a time, from the first one that was not sent yet. Returns every hash, in call order. */
 export async function sendOneByOne(o: {
   seed: PaySeed;
@@ -338,6 +357,7 @@ export async function sendOneByOne(o: {
       hash = await ask(seed, i, {
         step: `Confirm transaction ${i + 1} of ${calls.length} in your wallet`,
         onStep: o.onStep,
+        before: () => restIsOwed(seed, i, calls),
         check: () => o.check(i, startedPayment(seed.id) !== null),
         prompt: () =>
           sendTransaction(wagmiConfig, {

@@ -10,7 +10,8 @@ import {
   decodeCheckoutBatch,
 } from "../../lib/decode";
 import { checkPayment, decodeAndSend, toCalls, walletError } from "../../lib/pay";
-import { type PayEntry, setAside, settleEntry } from "../../lib/payJournal";
+import { type PayEntry, readEntry, setAside, settleEntry } from "../../lib/payJournal";
+import { proveDeposit } from "../../lib/payProof";
 import { knownHashes, refreshPayment } from "../../lib/paySend";
 import { describeUnfinished, orderSeen, type OrderSeen } from "../../lib/unfinished";
 import { explorerFor } from "../../lib/wagmi";
@@ -20,6 +21,13 @@ import { Notice } from "./ui";
 import { WalletButton } from "./WalletButton";
 
 const CHECK_MS = 20_000;
+
+/** The order page, with the hashes that are known: they make it say that the payment was sent. */
+const orderPage = (id: string, hashes: string[]) =>
+  `/order/${encodeURIComponent(id)}${hashes.length > 0 ? `?${new URLSearchParams({ tx: hashes.join(",") })}` : ""}`;
+
+/** A payment that was finished here is leading to its order: this page lives a little longer, and no box leads away. */
+let leaving = false;
 
 /** Instead of the pay button, for an order on screen that was paid meanwhile (here, in another tab) or closed. */
 export const takenNotice = (id: string) => (
@@ -133,6 +141,12 @@ export function UnfinishedOrder({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState<string | null>(null);
   const working = useRef(false);
+  /** The rest is being paid from here: that leads to the order itself. */
+  const paying = useRef(false);
+  /** The server had the whole payment while the rest was being paid from here. */
+  const landed = useRef(false);
+  /** The order this box is on screen for; null once it is gone. */
+  const shown = useRef<string | null>(null);
   const id = entry.id;
   const seen = orderSeen(order);
 
@@ -140,7 +154,7 @@ export function UnfinishedOrder({
     if (working.current) return;
     working.current = true;
     try {
-      const e = await refreshPayment(id);
+      let e = await refreshPayment(id);
       let o: Checkout | "gone";
       try {
         o = await api.checkout(id);
@@ -150,13 +164,19 @@ export function UnfinishedOrder({
       }
       setOrder(o);
       setError(null);
+      if (o !== "gone" && orderSeen(o) === "open") e = await proveDeposit(id, o.calls);
       const hashes = knownHashes(e);
       if (orderSeen(o) === "open" && hashes.length > 0)
         await api.submitted(id, hashes).catch(() => undefined);
       if (orderSeen(o) === "seen") {
-        // the server has the payment: from here on the order page tells the rest
+        // the server has the payment: from here on the order page tells the rest. Whoever is paying meanwhile (the page
+        // that took this box away, or its own button) goes there itself. A settled payment has no box, so its own
+        // button settles it when it is done
+        landed.current = true;
+        if (paying.current || leaving) return;
+        const leave = !onOrderPage && shown.current === id;
         settleEntry(id);
-        if (!onOrderPage) navigate(`/order/${encodeURIComponent(id)}`);
+        if (leave) navigate(orderPage(id, hashes));
       }
     } catch (x) {
       setError((x as Error).message);
@@ -166,10 +186,14 @@ export function UnfinishedOrder({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- navigate is a plain function
   }, [id, onOrderPage]);
   useEffect(() => {
+    shown.current = id;
     void check();
     const t = setInterval(() => void check(), CHECK_MS);
-    return () => clearInterval(t);
-  }, [check]);
+    return () => {
+      shown.current = null;
+      clearInterval(t);
+    };
+  }, [check, id]);
 
   const allowed = useMemo(
     (): Allowed => ({
@@ -201,6 +225,7 @@ export function UnfinishedOrder({
   async function resume() {
     if (!order || order === "gone" || !address || !decode || !("ok" in decode)) return;
     working.current = true;
+    paying.current = true;
     setError(null);
     setBusy("Opening your wallet");
     const report = (hashes: string[]) => api.submitted(id, hashes).catch(() => undefined);
@@ -219,10 +244,17 @@ export function UnfinishedOrder({
         onStep: setBusy,
         onHashes: (hashes) => void report(hashes),
       });
-      navigate(
-        `/order/${encodeURIComponent(id)}?${new URLSearchParams({ tx: res.hashes.join(",") })}`,
-      );
+      leaving = true;
+      navigate(orderPage(id, res.hashes));
     } catch (e) {
+      paying.current = false;
+      // the server has the payment, whatever became of the wallet's answer: there is nothing to say here any more
+      if (landed.current || readEntry(id)?.settled) {
+        settleEntry(id);
+        leaving = true;
+        navigate(orderPage(id, knownHashes(readEntry(id))));
+        return;
+      }
       setError(e instanceof DecodeRefused ? e.message : walletError(e));
     } finally {
       working.current = false;

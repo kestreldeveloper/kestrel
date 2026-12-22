@@ -26,6 +26,8 @@ export type PayStep = {
   hash?: `0x${string}`;
   /** The wallet's id for a batch (EIP-5792). */
   batchId?: string;
+  /** Found on chain, not heard from the wallet: another browser may have made it, and may be paying the rest. */
+  found?: true;
 };
 export type PayEntry = {
   /** The order, batch or top-up id. */
@@ -343,6 +345,7 @@ const holds = (s: PayStep, was: Held): boolean =>
  * Writes a step. Another tab may have changed the entry since this one last looked, and what it wrote of a payment that
  * may have been sent is never lost:
  * a looked-up result (`was`: the hash or batch id it is about) only counts for the step that still holds it;
+ * the wallet's answer about a transaction that was found on chain before it came (payProof.ts) says nothing new;
  * an approval or permit answered late leaves the other tab's payment alone;
  * a second payment that did leave the wallet is written next to the first, as an entry nothing more is asked for.
  */
@@ -357,11 +360,13 @@ export function setStep(seed: PaySeed, step: PayStep, was?: Held): void {
   }
   if (now && was !== undefined && !holds(now, was)) return;
   if (now && was === undefined && now.state !== "prompted") {
+    if (moves && step.hash && step.hash.toLowerCase() === now.hash?.toLowerCase()) return;
     if (moves) return writeEntry(both(old as PayEntry, seed, step));
     if (now.state === "confirmed") return;
   }
   const e: PayEntry = same ? old : { ...seed, steps: [], at: Date.now() };
-  writeEntry({ ...e, steps: [...e.steps.filter((s) => s.i !== step.i), step] });
+  const next = now?.found && now.hash === step.hash ? { ...step, found: now.found } : step;
+  writeEntry({ ...e, steps: [...e.steps.filter((s) => s.i !== step.i), next] });
 }
 
 /** Two payments of one id: every step and hash of both is kept, and neither is continued or offered again. */

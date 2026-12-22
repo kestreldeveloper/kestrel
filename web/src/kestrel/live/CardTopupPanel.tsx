@@ -202,11 +202,13 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
       }
       const qs = new URLSearchParams({ tx: res.hashes.join(",") });
       if (note) qs.set("note", note);
+      // still busy: this page lives until the next one is there, and the box of an unfinished payment, drawn meanwhile,
+      // would lead away from it
       navigate(`/order/${encodeURIComponent(leg.orderId)}?${qs}`);
     } catch (e) {
       setPayError(e instanceof DecodeRefused ? e.message : walletError(e));
-    } finally {
       setBusy(false);
+    } finally {
       setStep("");
     }
   }

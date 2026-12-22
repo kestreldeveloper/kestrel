@@ -301,6 +301,29 @@ describe.each(["load", "checkout"] as const)("two tabs hold the same %s", (scree
     expect(s.went.at(-1)).toContain("/order/ord_1");
   });
 
+  test.each([true, false])(
+    "paid and landed at once: nothing leads away from the order (batch: %s)",
+    async (atomic) => {
+      s.atomic = atomic;
+      const p = await (await tab())[screen]();
+      s.wait = async () => void (s.orders[0]!.status = "landed");
+      await pay(p);
+      s.orders[0]!.status = "landed";
+      heard();
+      await p.settle();
+      // the box is another component, which the hooks of the tests do not run: when the page draws it, run it here
+      const { UnfinishedOrder } = await import("../kestrel/live/Unfinished");
+      const box = p.all().find((e) => e.type === UnfinishedOrder);
+      if (box) {
+        const { mount } = await import("./testHooks");
+        await mount(UnfinishedOrder, box.props as never, pause).settle();
+      }
+      expect(box).toBeUndefined();
+      expect(s.went).toHaveLength(1);
+      expect(s.went[0]).toContain("/order/ord_1?tx=");
+    },
+  );
+
   test("paid on another device, with no record here: the order is read again first", async () => {
     const p = await (await tab())[screen]();
     s.orders[0]!.status = "landed";

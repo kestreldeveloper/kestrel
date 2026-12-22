@@ -50,6 +50,12 @@ export const hooks = (real: object) => {
   return { ...real, useState, useMemo: memo, useEffect, useRef, useCallback };
 };
 
+/** Takes the mounted component off the page: its effects are cleaned up. */
+export function unmount() {
+  for (const { off } of slots) if (typeof off === "function") off();
+  slots = [];
+}
+
 /** Mounts the component afresh. `settle` renders until nothing changes; `pause` lets pending promises finish. */
 export function mount<P>(
   component: (props: P) => unknown,
