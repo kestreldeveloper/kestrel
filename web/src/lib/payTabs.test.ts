@@ -25,6 +25,8 @@ const s = vi.hoisted(() => ({
   atomic: true,
   /** What was sent is on chain, for a page that looks it up. */
   mined: false,
+  /** The wallet takes the question about a batch and never answers. */
+  silent: false,
   /** The server does not keep the orders any more. */
   gone: false,
   /** The query of the page's address. */
@@ -63,7 +65,11 @@ vi.mock("wagmi/actions", () => ({
     return receipt;
   },
   getCallsStatus: async () =>
-    s.mined ? { status: "success", receipts: [receipt] } : { status: "pending" },
+    s.silent
+      ? new Promise(() => undefined)
+      : s.mined
+        ? { status: "success", receipts: [receipt] }
+        : { status: "pending" },
   getTransactionReceipt: async () => {
     if (!s.mined) throw new Error("not found");
     return receipt;
@@ -157,6 +163,7 @@ beforeEach(() => {
     behind: false,
     atomic: true,
     mined: false,
+    silent: false,
     gone: false,
     query: "",
   });
@@ -863,5 +870,36 @@ describe("settled records", () => {
     expect(t.journal.readEntry("ord_1")).toMatchObject({ settled: true });
     await expect(t.send("ord_1", "order")).rejects.toThrow("already has a payment");
     expect(s.prompts).toHaveLength(1);
+  });
+});
+
+describe("the wallet never answers after a refresh", () => {
+  /** A batch that was signed on /checkout, and the page opened afresh with a silent wallet. */
+  const back = async (status: string) => {
+    s.wait = () => new Promise(() => undefined);
+    const p = await (await tab()).checkout();
+    await p.act(p.button("Pay and sign"), "onClick");
+    s.silent = true;
+    const t = await tab();
+    const w = await t.withBox(await t.checkoutPage());
+    (s.orders[0] as Order).status = status;
+    await w.wait(40_001);
+    return { t, w };
+  };
+
+  test("the server has the payment: the page leads to the order", async () => {
+    const { t, w } = await back("landed");
+    expect(t.journal.readEntry("ord_1")?.settled).toBeTruthy();
+    expect(s.went.at(-1)).toContain("/order/ord_1");
+    expect(s.prompts).toEqual(["ord_1"]);
+    w.close();
+  });
+
+  test.each(["built", "expired"])("the order is %s: another card can be bought", async (status) => {
+    const { w } = await back(status);
+    expect(w.shown()).toBe(true);
+    expect(w.aside()?.label).toBe("Buy another card instead");
+    expect(s.prompts).toEqual(["ord_1"]);
+    w.close();
   });
 });

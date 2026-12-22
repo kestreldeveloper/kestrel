@@ -501,11 +501,12 @@ export async function refreshPayment(id: string): Promise<PayEntry | null> {
         settleBatch(
           e,
           s.batchId,
-          await getCallsStatus(wagmiConfig, { id: s.batchId, connector }),
+          await inTime(getCallsStatus(wagmiConfig, { id: s.batchId, connector })),
           () => undefined,
         );
       } catch {
-        // the journal already says what is known; a wallet that does not answer changes nothing
+        // the journal already says what is known; a wallet that does not answer (in time) changes nothing, and must
+        // not hold up the word of the server
       }
     } else if (s.hash) {
       const r = await readReceipt(s.hash, e.chainId);
