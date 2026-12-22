@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- A site build with `SITE_LAUNCHED=1` stops when `VITE_FEE_SAFE` is missing or not an address; previews and local builds are unchanged
 - CSV exports from the workspace open formula-like text as text
 - Each approval request in the workspace names the wallet that will pay
 - Spend policy: `POST /v1/orgs/{id}/policy` takes an optional `expectedVersion` and answers 409 instead of overwriting a policy that changed since it was read. The workspace sends it, shows the allowed products and regions, and offers no form (and claims nothing about approvals) while the policy cannot be read

@@ -33,9 +33,22 @@ export type SiteEnv = {
   SITE_LAUNCHED?: string | undefined;
   VITE_API_URL?: string | undefined;
   VITE_WC_PROJECT_ID?: string | undefined;
+  VITE_FEE_SAFE?: string | undefined;
 };
 
 export const launched = (env: SiteEnv) => env.SITE_LAUNCHED === "1";
+
+/**
+ * A launched site without the fee Safe looks fine and refuses every checkout (src/config.ts, src/lib/decode.ts), so
+ * that build stops here. Previews and local builds go on without it.
+ */
+export function checkLaunchBuild(env: SiteEnv): void {
+  if (launched(env) && !/^0x[0-9a-fA-F]{40}$/.test(env.VITE_FEE_SAFE?.trim() ?? ""))
+    throw new Error(
+      "SITE_LAUNCHED=1 needs VITE_FEE_SAFE, the fee Safe address on Robinhood Chain (0x and 40 hex characters). " +
+        "Without it the site refuses every checkout. Set it in the build environment, or unset SITE_LAUNCHED for a preview.",
+    );
+}
 
 function origin(url: string): string {
   try {

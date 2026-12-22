@@ -278,7 +278,7 @@ The browser keeps the session token in sessionStorage for the tab only. The samp
 Settings (Vercel project, root directory `web`, framework TanStack Start; `web/vercel.json` pins the install and build
 commands). Environment variables, all read at build time:
 - `VITE_API_URL`: API origin, default `https://api.get-kestrel.com`; it is also the only API host in the CSP.
-- `VITE_FEE_SAFE`: the fee Safe address; empty refuses every checkout.
+- `VITE_FEE_SAFE`: the fee Safe address; empty refuses every checkout, so a build with `SITE_LAUNCHED=1` fails without it.
 - `VITE_WC_PROJECT_ID`: WalletConnect project id (optional; adds WalletConnect hosts to the CSP).
 - `SITE_LAUNCHED`: leave unset until launch. Unset, every response carries `X-Robots-Tag: noindex, nofollow` and
   `/robots.txt` disallows everything; `SITE_LAUNCHED=1` and a redeploy lifts both.

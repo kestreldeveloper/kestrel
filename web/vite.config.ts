@@ -4,7 +4,7 @@ import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { nitro } from "nitro/vite";
-import { siteHeaders } from "./site-headers";
+import { checkLaunchBuild, siteHeaders } from "./site-headers";
 
 export default defineConfig(({ command, mode }) => {
   // VITE_* from .env files and the process; SITE_LAUNCHED only from the process (the Vercel project environment).
@@ -12,6 +12,7 @@ export default defineConfig(({ command, mode }) => {
     ...loadEnv(mode, process.cwd(), "VITE_"),
     SITE_LAUNCHED: process.env["SITE_LAUNCHED"],
   };
+  if (command === "build") checkLaunchBuild(env);
   return {
     plugins: [
       tailwindcss(),
