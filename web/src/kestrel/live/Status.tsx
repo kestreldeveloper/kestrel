@@ -14,6 +14,7 @@ function timed<T>(fn: () => Promise<T>) {
 }
 
 export function Status() {
+  // a failed check is a failed check here, even while the last good answer is still known
   const health = useApi(timed(api.health), [], 30_000);
   const catalog = useApi(timed(api.catalog), [], 60_000);
   const block = useBlockNumber({ chainId: CHAIN_ID, query: { refetchInterval: 15_000 } });
@@ -21,7 +22,7 @@ export function Status() {
   const rows: Row[] = [
     health.state === "loading"
       ? { name: "Kestrel API", state: "checking", detail: "Checking" }
-      : health.state === "error"
+      : health.error
         ? { name: "Kestrel API", state: "down", detail: health.error.message }
         : health.data.v.ok
           ? {
@@ -34,7 +35,7 @@ export function Status() {
           : { name: "Kestrel API", state: "down", detail: "The API reports it is not healthy" },
     catalog.state === "loading"
       ? { name: "Card catalogue", state: "checking", detail: "Checking" }
-      : catalog.state === "error"
+      : catalog.error
         ? { name: "Card catalogue", state: "down", detail: catalog.error.message }
         : {
             name: "Card catalogue",

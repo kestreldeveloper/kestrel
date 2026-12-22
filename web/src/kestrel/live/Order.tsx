@@ -112,6 +112,12 @@ export function Order() {
         ))}
       {order.state === "ready" && (
         <>
+          {order.error && (
+            <Notice tone="warn">
+              This page could not refresh: {order.error.message} It shows the last known state and
+              keeps trying.
+            </Notice>
+          )}
           <dl className="facts order-facts">
             <div>
               <dt>Status</dt>
