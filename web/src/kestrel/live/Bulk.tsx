@@ -22,7 +22,7 @@ import {
 } from "../../lib/bulk";
 import type { DecodedBatch } from "../../lib/decode";
 import { usdg } from "../../lib/money";
-import { walletError } from "../../lib/pay";
+import { NO_FEE_SAFE, walletError } from "../../lib/pay";
 import { allConfirmed, removeEntry } from "../../lib/payJournal";
 import { refreshPayment } from "../../lib/paySend";
 import { useStartedPayments } from "../../lib/unfinished";
@@ -218,7 +218,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
 
   const pay = (batchId: string, p: BatchPayment, from: `0x${string}`) =>
     run("pay", async () => {
-      if (!allowed) throw new Error("The fee Safe is not configured on this site.");
+      if (!allowed) throw new Error(NO_FEE_SAFE);
       const atomic = await supportsAtomic(from, CHAIN_ID);
       const sent = await sendBulk({
         account: from,
@@ -252,6 +252,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
         </p>
       </div>
 
+      {!config.feeSafe && <Notice tone="error">{NO_FEE_SAFE}.</Notice>}
       {error && <ErrorBox error={error} />}
       {note && <Notice tone="ok">{note}</Notice>}
       {elsewhere.map((e) => (
@@ -382,7 +383,9 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                 <button
                   type="button"
                   className="k-button live-block"
-                  disabled={!canBuy || !isConnected || wrongChain || !address || busy !== null}
+                  disabled={
+                    !canBuy || !isConnected || wrongChain || !address || !allowed || busy !== null
+                  }
                   onClick={() =>
                     void run("build", async () => {
                       if (!address) return;

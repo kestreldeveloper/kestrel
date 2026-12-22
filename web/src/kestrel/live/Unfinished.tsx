@@ -9,7 +9,7 @@ import {
   DecodeRefused,
   decodeCheckoutBatch,
 } from "../../lib/decode";
-import { decodeAndSend, toCalls, walletError } from "../../lib/pay";
+import { checkPayment, decodeAndSend, toCalls, walletError } from "../../lib/pay";
 import { type PayEntry, removeEntry, setAside } from "../../lib/payJournal";
 import { knownHashes, refreshPayment } from "../../lib/paySend";
 import { describeUnfinished, orderSeen, type OrderSeen } from "../../lib/unfinished";
@@ -177,19 +177,17 @@ export function UnfinishedOrder({
   );
   const decode = useMemo((): { ok: DecodedBatch } | { refused: string } | null => {
     if (!order || order === "gone" || !address) return null;
-    try {
-      if (entry.kind === "load") {
+    const load = entry.kind === "load";
+    const cardLater = !load && order.topupRequired === true;
+    return checkPayment({ feeSafe: config.feeSafe, fees: order.fees, cardLater }, () => {
+      if (load) {
         if (!card) throw new DecodeRefused("the card of this load is not known");
         const asked = entry.amount === undefined ? undefined : BigInt(entry.amount);
-        return { ok: decodeCardTopup(order, card, allowed, asked) };
+        return decodeCardTopup(order, card, allowed, asked);
       }
       const { unit, total } = shownTotal(order);
-      return { ok: decodeCheckoutBatch(toCalls(order.calls), allowed, total, unit) };
-    } catch (e) {
-      return {
-        refused: e instanceof DecodeRefused ? e.message : "the payment could not be read",
-      };
-    }
+      return decodeCheckoutBatch(toCalls(order.calls), allowed, total, unit);
+    });
   }, [order, address, allowed, card, entry]);
 
   async function resume() {

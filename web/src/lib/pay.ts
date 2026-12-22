@@ -70,6 +70,28 @@ export function payRefusal(o: { feeSafe: string | undefined; fees?: Fees; cardLa
 }
 
 /**
+ * What a page shows and acts on: the decoded lines, or why the wallet will not be asked. `read` is the decode of the
+ * exact calls; it only counts when the site has a fee Safe and the fee lines shown add up to the total.
+ */
+export function checkPayment(
+  o: Parameters<typeof payRefusal>[0],
+  read: () => DecodedBatch,
+): { ok: DecodedBatch } | { refused: string } {
+  const refused = payRefusal(o);
+  if (refused) return { refused };
+  try {
+    return { ok: read() };
+  } catch (e) {
+    return {
+      refused:
+        e instanceof DecodeRefused
+          ? e.message
+          : 'Will not ask for a signature: the payment could not be read.',
+    };
+  }
+}
+
+/**
  * Decode, then send. The decode runs again right here, on the exact calls handed to the wallet, and again before every
  * single prompt in the one-by-one path, so nothing reaches the wallet that the screen did not show.
  * `stillValid` is checked before each prompt (price lock); returning false stops before the next prompt. Once the

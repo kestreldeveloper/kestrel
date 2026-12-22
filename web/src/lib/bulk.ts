@@ -1,7 +1,7 @@
 import { config } from '../config';
 import { type ApiCall, ApiError } from './api';
-import { type Allowed, amountFromWire, type DecodedBatch, decodeBulkBatch } from './decode';
-import { supportsAtomic, toCalls } from './pay';
+import { type Allowed, amountFromWire, type DecodedBatch, DecodeRefused, decodeBulkBatch } from './decode';
+import { payRefusal, supportsAtomic, toCalls } from './pay';
 import { readEntry } from './payJournal';
 import { knownHashes, PayStopped, seedFor, sendBatch, sendOneByOne, startedPayment } from './paySend';
 
@@ -134,6 +134,8 @@ export const bulkApi = {
 
 /** The decode check this site runs on a bulk payment: every deposit against its row, the fee against the sum. */
 export function verifyBulk(p: BatchPayment, allowed: Allowed): DecodedBatch {
+  const refused = payRefusal({ feeSafe: allowed.feeSafe });
+  if (refused) throw new DecodeRefused(refused);
   // every amount parses strictly (SDK-01, L-5): a negative, hex or padded string is a refusal, never a number
   return decodeBulkBatch(toCalls(p.calls), allowed, amountFromWire(p.total, 'the total shown'), {
     rows: p.rows.map((r) => ({ depositId: r.depositId, amount: amountFromWire(r.amountIn, 'a row amount') })),

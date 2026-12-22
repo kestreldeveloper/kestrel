@@ -22,6 +22,8 @@ import {
 } from "../../lib/decode";
 import { describeFee, eth, ethWithUsd, holdsLess, parseUsd, usd, usdg } from "../../lib/money";
 import {
+  NO_FEE_SAFE,
+  checkPayment,
   decodeAndSend,
   decodeContract,
   paymentHashes,
@@ -213,25 +215,17 @@ export function Checkout() {
   // decode before sign: run on the exact calls the API returned, for the wallet that is connected now
   const decode = useMemo((): { ok: DecodedBatch } | { refused: string } | null => {
     if (!quote || !address) return null;
-    try {
+    const cardLater = quote.topupRequired === true;
+    return checkPayment({ feeSafe: config.feeSafe, fees: quote.fees, cardLater }, () => {
       const { unit, total } = shownTotalOf(quote);
       if (contractPath && quote.contract) {
         // contract mode checks the order's Relay id against the quote's deposit id; refuse a quote without one
         if (quote.depositId === undefined)
           throw new DecodeRefused("no deposit id to check the deposit against");
-        return { ok: decodeContract(quote.contract, allowedFor(address, quote), total).decoded };
+        return decodeContract(quote.contract, allowedFor(address, quote), total).decoded;
       }
-      return {
-        ok: decodeCheckoutBatch(toCalls(quote.calls), allowedFor(address, quote), total, unit),
-      };
-    } catch (e) {
-      return {
-        refused:
-          e instanceof DecodeRefused
-            ? e.message
-            : "Will not ask for a signature: the payment could not be read.",
-      };
-    }
+      return decodeCheckoutBatch(toCalls(quote.calls), allowedFor(address, quote), total, unit);
+    });
   }, [quote, address, contractPath]);
 
   // re-quote once when the 15-minute lock ends while the buyer is still reviewing
@@ -319,6 +313,7 @@ export function Checkout() {
     isConnected &&
     !wrongChain &&
     phase === "form" &&
+    !!config.feeSafe &&
     !unfinished;
   const show = (k: string) => touched && formErrors[k];
 
@@ -385,6 +380,7 @@ export function Checkout() {
         </p>
       </div>
 
+      {!config.feeSafe && <Notice tone="error">{NO_FEE_SAFE}.</Notice>}
       {unfinishedBox}
 
       <div className="checkout-grid">
@@ -547,7 +543,7 @@ export function Checkout() {
             <button
               type="submit"
               className="k-button live-block"
-              disabled={!isConnected || wrongChain || !!unfinished}
+              disabled={!isConnected || wrongChain || !config.feeSafe || !!unfinished}
             >
               Get a quote
             </button>
@@ -586,7 +582,11 @@ export function Checkout() {
                   The previous price lock ended, so this is a new quote. Check the figures again.
                 </Notice>
               )}
-              <LockCountdown until={quote.lockedUntil} asset={unit} />
+              <LockCountdown
+                until={quote.lockedUntil}
+                asset={unit}
+                ended={phase === "review" && !unfinished ? "Getting a new quote." : undefined}
+              />
               <FeeTable
                 fees={quote.fees}
                 caption="Fees in USD"
@@ -646,7 +646,6 @@ export function Checkout() {
                 <Notice tone="error">
                   <strong>{decode.refused}.</strong> The payment returned by the server does not
                   match what this site expects, so your wallet will not be asked to sign it.
-                  {!config.feeSafe && " This site has no fee Safe address configured."}
                 </Notice>
               )}
               {short && (

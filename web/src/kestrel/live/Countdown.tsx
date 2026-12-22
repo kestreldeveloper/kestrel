@@ -9,7 +9,16 @@ export function fmtClock(ms: number) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-export function LockCountdown({ until, asset }: { until: string; asset: "USDG" | "ETH" }) {
+export function LockCountdown({
+  until,
+  asset,
+  ended,
+}: {
+  until: string;
+  asset: "USDG" | "ETH";
+  /** What the page does once the lock has ended. Say it only where the page really does it. */
+  ended?: string;
+}) {
   const now = useNow(1000);
   const left = msLeft(until, now);
   return (
@@ -20,7 +29,7 @@ export function LockCountdown({ until, asset }: { until: string; asset: "USDG" |
           <strong className="mono">{fmtClock(left)}</strong>
         </>
       ) : (
-        "Price lock ended. Getting a new quote."
+        <>Price lock ended.{ended && ` ${ended}`}</>
       )}
     </p>
   );

@@ -7,8 +7,16 @@ import { ApiError, api, type Checkout } from "../../lib/api";
 import { decodeCardTopup, shownTotal } from "../../lib/cardTopup";
 import { type DecodedBatch, DecodeRefused } from "../../lib/decode";
 import { ethWithUsd, holdsLess, parseUsd, usd, usdg } from "../../lib/money";
-import { decodeAndSend, paymentHashes, supportsAtomic, walletError } from "../../lib/pay";
+import {
+  checkPayment,
+  decodeAndSend,
+  NO_FEE_SAFE,
+  paymentHashes,
+  supportsAtomic,
+  walletError,
+} from "../../lib/pay";
 import { blocking, useStartedPayments } from "../../lib/unfinished";
+import { useNow } from "../../lib/useApi";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
 import { FeeTable } from "./FeeTable";
@@ -29,6 +37,10 @@ const OPEN_LOAD: ReadonlySet<string> = new Set([
   "review",
 ]);
 
+/** The API keeps one load payment per card open, so a new one cannot be built the moment the lock ends. */
+export const LOAD_LOCK_ENDED =
+  "This load payment can no longer be signed. You can start a new one as soon as it has closed.";
+
 export function CardTopupPanel({ card }: { card: Checkout }) {
   const navigate = useNavigate();
   const { address, chainId, isConnected } = useAccount();
@@ -44,6 +56,8 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
   // The first load is the card's face value; later loads are whatever the payer asks for (the API holds the caps).
   const [amount, setAmount] = useState(() => (Number(card.fees.cardMicros) / 1e6).toFixed(2));
   const loadMicros = parseUsd(amount);
+  const now = useNow(1000);
+  const lockEnded = !!leg && msLeft(leg.lockedUntil, now) <= 0;
   // a load of this card that was started and not finished is checked and continued, never offered again as a new one
   const started = useStartedPayments("load").filter(
     (e) => e.card === card.orderId || e.mode === "unknown",
@@ -65,28 +79,19 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
 
   const decode = useMemo((): { ok: DecodedBatch } | { refused: string } | null => {
     if (!leg || !address) return null;
-    try {
-      return {
-        ok: decodeCardTopup(
-          leg,
-          card,
-          {
-            buyer: address,
-            usdg: config.usdg,
-            depositories: config.relayDepositories,
-            feeSafe: config.feeSafe ?? "",
-          },
-          asked ?? undefined,
-        ),
-      };
-    } catch (e) {
-      return {
-        refused:
-          e instanceof DecodeRefused
-            ? e.message
-            : "Will not ask for a signature: the payment could not be read.",
-      };
-    }
+    return checkPayment({ feeSafe: config.feeSafe, fees: leg.fees }, () =>
+      decodeCardTopup(
+        leg,
+        card,
+        {
+          buyer: address,
+          usdg: config.usdg,
+          depositories: config.relayDepositories,
+          feeSafe: config.feeSafe ?? "",
+        },
+        asked ?? undefined,
+      ),
+    );
   }, [leg, card, address, asked]);
 
   const asset = leg?.pay?.asset ?? "USDG";
@@ -234,6 +239,7 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
       {due && isConnected && chainId !== CHAIN_ID && (
         <Notice tone="warn">Switch your wallet to Robinhood Chain to load the card.</Notice>
       )}
+      {due && !config.feeSafe && <Notice tone="error">{NO_FEE_SAFE}.</Notice>}
       {error && <ErrorBox error={error} />}
       {due && isConnected && !leg && (
         <label>
@@ -250,7 +256,7 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
         <button
           type="button"
           className="k-button"
-          disabled={busy || chainId !== CHAIN_ID}
+          disabled={busy || chainId !== CHAIN_ID || !config.feeSafe}
           onClick={() => void build()}
         >
           {busy ? "Building the payment…" : "Load the card"}
@@ -258,7 +264,16 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
       )}
       {leg && (
         <>
-          <LockCountdown until={leg.lockedUntil} asset={leg.pay?.asset ?? "USDG"} />
+          <LockCountdown
+            until={leg.lockedUntil}
+            asset={leg.pay?.asset ?? "USDG"}
+            ended={LOAD_LOCK_ENDED}
+          />
+          {lockEnded && !busy && (
+            <button type="button" className="k-button subtle" onClick={() => setLeg(null)}>
+              Start a new load payment
+            </button>
+          )}
           <FeeTable fees={leg.fees} caption="Load payment, in USD" />
           {leg.pay && (
             <p className="pay-line">
@@ -290,7 +305,9 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
           <button
             type="button"
             className="k-button"
-            disabled={busy || !decode || !("ok" in decode) || chainId !== CHAIN_ID || short}
+            disabled={
+              busy || !decode || !("ok" in decode) || chainId !== CHAIN_ID || short || lockEnded
+            }
             onClick={() => void pay()}
           >
             {busy ? "Waiting for your wallet…" : "Load the card and sign"}
