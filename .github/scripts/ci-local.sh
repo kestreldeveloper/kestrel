@@ -85,7 +85,7 @@ for j in $JOBS; do
   if "job_$j" >"$logdir/$j.log" 2>&1; then
     echo "ci-local: $j ok"
   else
-    echo "ci-local: $j FAILED (see $logdir/$j.log)"; tail -15 "$logdir/$j.log"; failed=1
+    echo "ci-local: $j FAILED (see $logdir/$j.log)"; grep -aE "^ *(\(fail\)|✗|FAIL)" "$logdir/$j.log" | head -20; tail -15 "$logdir/$j.log"; failed=1
     if [ "$failfast" -eq 1 ]; then echo "ci-local: --fail-fast, stopping after $j"; break; fi
   fi
 done
