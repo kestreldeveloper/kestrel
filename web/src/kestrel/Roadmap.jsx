@@ -39,7 +39,7 @@ const milestones = [
     icon: Route,
     title: "More ways to fund a card",
     text: "Pay with ETH on Robinhood Chain or bridge USDC or USDT from Base, Arbitrum, Ethereum or BNB Chain through Relay.",
-    details: ["Bridge fees shown before signing", "Receipts recorded on Robinhood Chain"],
+    details: ["Bridge fees shown before signing", "Payments settled on Robinhood Chain"],
     link: "/docs#providers",
     action: "Review provider requirements",
   },
@@ -48,7 +48,7 @@ const milestones = [
     icon: ShieldCheck,
     title: "Who can spend and approve",
     text: "Set a limit for each card and a budget for the team. Route larger requests to the right approvers before anyone signs.",
-    details: ["Passkey accounts and Safe approvals", "An exportable ledger by cost center"],
+    details: ["Passkey and wallet approvals", "An exportable ledger by cost center"],
     link: "/dashboard/approvals",
     action: "Explore team controls",
   },
@@ -66,7 +66,7 @@ const milestones = [
     icon: Code2,
     title: "Payouts inside your app",
     text: "Create an order through the API and send it to your organization for signature. Signed webhooks report what happens after payment.",
-    details: ["Sandbox requests and API documentation"],
+    details: ["A testnet sandbox and API documentation"],
     link: "/docs#api",
     action: "Explore API contracts",
   },
@@ -87,7 +87,7 @@ const milestones = [
     details: ["Provider-supported card inventory", "HTTP 402 checkout for agents"],
     phase: "Phase 2",
     link: "/dashboard/pools",
-    action: "Preview card pools",
+    action: "See card pools",
   },
   {
     name: "Enterprise",
@@ -179,7 +179,7 @@ function Illustration({ index }) {
             <span>USDG</span>Robinhood Chain
           </div>
           <div className="km-receipt">
-            <ReceiptText size={15} /> Onchain receipt <Check size={15} />
+            <ReceiptText size={15} /> Payment receipt <Check size={15} />
           </div>
         </div>
       );
@@ -214,7 +214,7 @@ function Illustration({ index }) {
       );
     case 4:
       return (
-        <Sheet icon={Code2} title="POST /v1/cards" tag="Sandbox">
+        <Sheet icon={Code2} title="POST /v1/checkout/quote" tag="API">
           <div className="km-events">
             {["Order created", "Signature received", "Payment confirmed", "card.delivered"].map(
               (event, i) => (

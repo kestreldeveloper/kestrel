@@ -58,6 +58,13 @@ const FALSE = [
   /provider emails (?:the )?(?:card|recipient)/i,
   /must never pass through Kestrel/,
   /do not add up/i,
+  /No account authentication, wallet signature/,
+  /fictional names/i,
+  /simulate delivery/i,
+  /planned (?:checkout|quote|API|product)/i,
+  /\/v1\/cards\b/,
+  /non-reloadable/i,
+  /ID \+ email|order ID and recipient email/i,
 ];
 
 const order = (status, extra = {}) => ({

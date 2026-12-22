@@ -5,7 +5,7 @@ import contracts from "../../config/contracts.json";
 const KESTREL_NOTES: Record<string, string> = {
   KestrelCheckout:
     "Wallet checkout: Permit2 witness = order hash; fee, Relay deposit and receipt in one transaction.",
-  ReceiptAnchor: "Hourly Merkle root of all checkout receipts.",
+  ReceiptAnchor: "For an hourly Merkle root of all checkout receipts.",
 };
 const EXTERNAL_NOTES: Record<string, string> = {
   USDG: "Global Dollar, 6 decimals. The asset checkouts pay in.",

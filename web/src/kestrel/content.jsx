@@ -24,8 +24,11 @@ import {
 } from "./components.jsx";
 import { money, toCSV } from "./workspace.js";
 import { LEGAL_CONTACT, LEGAL_UPDATED, privacy as privacyPolicy, terms } from "./legal";
+import { config } from "../config";
 import { Docs } from "./Docs.jsx";
 import { Developers } from "./Developers.jsx";
+// The workspace the guides link to is the live one; a build with the sample workspace (VITE_DEMO=1) says so instead.
+const cta = (live, sample) => (config.demo ? sample : live);
 const guides = {
   "provider-and-issuer": {
     label: "Platform essentials",
@@ -46,10 +49,10 @@ const guides = {
       ],
       [
         "Follow the right support path.",
-        "For a live order, look up the status with the order ID and recipient email. Support staff cannot see the card credentials.",
+        "Look up an order’s status with its order ID, and quote that ID when you ask for help. Support staff cannot see the card credentials.",
       ],
     ],
-    cta: "Explore card records",
+    cta: cta("Open your cards", "Explore card records"),
     href: "/dashboard/cards",
   },
   "first-payout": {
@@ -67,7 +70,7 @@ const guides = {
       ],
       [
         "03 · Review funding",
-        "The planned checkout accepts USDG or ETH on Robinhood Chain. Relay swaps ETH into USDG, or bridges USDC or USDT from Base, Arbitrum, Ethereum or BNB Chain into USDG. The quote locks the price for 15 minutes. Review the card value, provider fee, Relay fee, Kestrel fee, total and maximum charge.",
+        "Checkout accepts USDG or ETH on Robinhood Chain. Relay swaps ETH into USDG, or bridges USDC or USDT from Base, Arbitrum, Ethereum or BNB Chain into USDG. The quote locks the price for 15 minutes. Review the card value, provider fee, Relay fee, Kestrel fee, total and maximum charge.",
       ],
       [
         "04 · Follow fulfilment",
@@ -78,7 +81,7 @@ const guides = {
         "Settled payments are final. Only paid, unfulfilled orders qualify for a refund. The paying wallet receives USDG on Robinhood Chain. For a failed bridge, Relay returns funds directly to the payer.",
       ],
     ],
-    cta: "Create a sample payout",
+    cta: cta("Create a payout", "Create a sample payout"),
     href: "/dashboard/cards",
   },
   "bulk-payouts": {
@@ -92,7 +95,7 @@ const guides = {
       ],
       [
         "Validate before reviewing",
-        "Check for duplicate emails, malformed rows, missing names and amounts outside policy. Live batches must also pass product and region checks. The provider’s limits and the gas required for a single operation determine how many rows fit.",
+        "Kestrel checks each row for the product, amount, email, region and your policy, and flags a repeat of the same card for the same recipient. A file holds at most 200 cards.",
       ],
       [
         "Approve the batch as a whole",
@@ -100,10 +103,10 @@ const guides = {
       ],
       [
         "Recover one row at a time",
-        "Each recipient has a separate status. Retry only the affected row. If the provider fails to deliver after payment, the row goes to review. Refunds for unfulfilled rows return to the paying wallet in USDG on Robinhood Chain. Keep the batch report alongside the ledger to reconcile each outcome.",
+        "Each recipient has a separate status. If the provider fails to deliver after payment, the row goes to review. Refunds for unfulfilled rows return to the paying wallet in USDG on Robinhood Chain. Keep the batch report alongside the ledger to reconcile each outcome.",
       ],
     ],
-    cta: "Prepare a sample batch",
+    cta: cta("Prepare a batch", "Prepare a sample batch"),
     href: "/dashboard/bulk",
   },
   "team-approvals": {
@@ -113,22 +116,22 @@ const guides = {
     parts: [
       [
         "Give each member a role",
-        "Owners manage the organization, buyers prepare orders, approvers review requests and viewers read records. Live teams would add members by passkey or wallet, with optional email notices. API access has a separate scope and server-side checks.",
+        "Owners manage the organization, buyers prepare orders, approvers review requests and viewers read records. Members join by invite and sign in with a passkey or a wallet. API keys have their own scopes and go through the same policy checks.",
       ],
       [
         "Set rules before the request",
-        "Set a per-card cap, a budget for each period and an approval threshold. Live policies can also restrict products and regions or require a memo and cost center. The provider’s limits still apply.",
+        "Set a per-card cap, a budget for each period and an approval threshold. A policy can also restrict products and regions or require a memo and cost center. The provider’s limits still apply.",
       ],
       [
         "Approve before funding",
-        " In the planned checkout, an organization uses a passkey smart account or a Safe on Robinhood Chain. Its policy sets how many approvers must sign. Funding follows approval.",
+        "The policy sets how many approvers must sign, and above which amount. Each one signs with their own passkey or wallet. The buyer pays after that.",
       ],
       [
         "Keep the decision trail",
-        "The audit log should identify who requested, approved, rejected, paid or retried an order. Finance can match these actions to cost centers, ledger exports and monthly statements.",
+        "Each request keeps the approvals it received. The audit log records who changed members, roles, API keys and the policy. Finance can match orders to cost centers and ledger exports.",
       ],
     ],
-    cta: "Review sample approvals",
+    cta: cta("Open approvals", "Review sample approvals"),
     href: "/dashboard/approvals",
   },
   "card-rules": {
@@ -142,7 +145,7 @@ const guides = {
       ],
       [
         "Limits, expiry, and fees",
-        "Check the amount permitted per card and per period, expiry and fees. A program might cap spend at $1,000 in seven days, for example. The provider sets the actual limit. Standard cards are non-reloadable and exclude ATM withdrawals and cash-out.",
+        "Check the amount permitted per card and per period, expiry and fees. A program might cap spend at $1,000 in seven days, for example. The provider sets the actual limit. ATM withdrawals and cash-out are excluded. The wallet that paid for a card can load it again, within the card’s range and daily limits.",
       ],
       [
         "Cardholder and onboarding requirements",
@@ -167,18 +170,18 @@ const guides = {
       ],
       [
         "Track payment and issuance separately",
-        "The provider may still be preparing a card after payment clears. In the planned API, order.paid marks payment and card.delivered marks delivery. Keep the provider’s card ID alongside the internal order ID so finance can match both events.",
+        "The provider may still be preparing a card after payment clears. In the API, order.paid marks payment and card.delivered marks delivery. Keep the provider’s card ID alongside the internal order ID so finance can match both events.",
       ],
       [
         "Reconcile all sides",
-        "The proposed double-entry ledger records USDG paid, the original asset and chain, USD value, Kestrel markup, provider cost, Relay fees and refunds. Each day, finance can compare these entries with provider invoices and checkout receipts on Robinhood Chain.",
+        "The double-entry ledger records each payment with its asset and chain, the USD value, the Kestrel fee, the provider cost, Relay fees and refunds. Kestrel compares these entries with provider invoices and order receipts every day.",
       ],
       [
         "Export for the next step",
-        "Download CSV for a spreadsheet or JSON for your own tools. Monthly statements, audit logs and OpenTelemetry exports are also planned for organizations.",
+        "Download CSV for a spreadsheet or JSON for your own tools. Monthly statements and OpenTelemetry exports are planned and not available yet.",
       ],
     ],
-    cta: "Export a sample ledger",
+    cta: cta("Open the ledger", "Export a sample ledger"),
     href: "/dashboard/ledger",
   },
 };
@@ -203,7 +206,9 @@ function Article({ slug }) {
         <a className="text-link" href="/blog">
           <ArrowLeft size={14} /> Back to journal
         </a>
-        <div className="article-byline">Kestrel guide · Product brief · Preview</div>
+        <div className="article-byline">
+          {cta("Kestrel guide", "Kestrel guide · Sample workspace")}
+        </div>
         {data.parts.map(([t, p]) => (
           <section key={t}>
             <h2>{t}</h2>
@@ -212,7 +217,14 @@ function Article({ slug }) {
         ))}
         <div className="article-cta k-glass">
           <h3>See the workflow for yourself.</h3>
-          <p>Explore the interactive workspace using sample data.</p>
+          {config.demo ? (
+            <p>Explore the interactive workspace using sample data.</p>
+          ) : (
+            <p>
+              The workspace places real orders. Developers can test first in the{" "}
+              <a href="/developers#sandbox">sandbox</a>, where no money moves.
+            </p>
+          )}
           <Button href={data.href}>
             {data.cta} <ArrowUpRight size={15} />
           </Button>
@@ -327,7 +339,7 @@ function CaseDetail() {
           </p>
         </section>
         <Button href="/dashboard/bulk">
-          Run the sample in the workspace <ArrowUpRight size={15} />
+          {cta("Open bulk payouts", "Run the sample in the workspace")} <ArrowUpRight size={15} />
         </Button>
       </article>
     </>

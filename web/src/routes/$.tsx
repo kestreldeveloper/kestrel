@@ -7,8 +7,7 @@ export const Route = createFileRoute("/$")({
       { title: "Kestrel | Prepaid cards, paid in crypto" },
       {
         name: "description",
-        content:
-          "Kestrel pages: pricing, journal, documentation, early access, and the sandbox workspace.",
+        content: "Kestrel pages: pricing, journal, documentation, early access, and the workspace.",
       },
       { property: "og:title", content: "Kestrel" },
       {

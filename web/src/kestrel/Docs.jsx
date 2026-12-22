@@ -9,6 +9,7 @@ import {
   CreditCard,
   FileSpreadsheet,
   FlaskConical,
+  Flag,
   Globe,
   LifeBuoy,
   ListChecks,
@@ -21,8 +22,13 @@ import {
 } from "lucide-react";
 import { Button, CopyButton } from "./components.jsx";
 import { sampleCSV } from "./workspace.js";
+import { config, isConfiguredAddress } from "../config";
 
+// The guide describes the live product. The parts about the sample workspace (fictional data kept in the browser) are
+// shown only by a build that has it (VITE_DEMO=1).
 const topics = [
+  ...(config.demo ? [] : [["start", "Get started", Flag]]),
+
   ["sandbox", "Sandbox", FlaskConical],
   ["workflows", "Payout methods", ArrowDownUp],
   ["providers", "Cards & eligibility", CreditCard],
@@ -202,10 +208,11 @@ export function Sample({ name, text }) {
 
 const request = JSON.stringify(
   {
-    productId: "product_sample",
-    amount: 250,
+    buyer: "YOUR_PAYING_ADDRESS",
+    productId: "PRODUCT_ID_FROM_CATALOG",
+    amountUsd: "250.00",
     recipientEmail: "alex@example.com",
-    cardholderName: "Alex Lee",
+    payWith: "USDG",
     costCenter: "Studio",
     memo: "September project",
   },
@@ -213,10 +220,93 @@ const request = JSON.stringify(
   2,
 );
 
+/** The columns of the live upload (app/src/modules/batches/rows.ts). */
+const batchCSV = [
+  "product,amount,recipient_email,memo,cost_center,region",
+  "visa_online,250,alex@example.com,September project,Studio,",
+  "visa_online,250,jamie@example.com,September project,Studio,",
+  "visa_online,250,sam@example.com,September project,Studio,",
+].join("\n");
+
+// Paths the API serves (docs.test.ts checks them against its OpenAPI description).
 const routes = [
   ["GET", "/v1/catalog", "Browse products, eligibility and provider rules"],
+  ["POST", "/v1/orgs/{id}/checkout/quote", "Build a card order for your organization to sign"],
+  ["GET", "/v1/checkout/{id}", "Follow an order by its ID"],
   ["GET", "/v1/ledger", "Retrieve organization ledger entries"],
 ];
+
+function SampleWorkspace() {
+  return (
+    <Topic id="sandbox" title="Try a sample payout">
+      <p>
+        This workspace runs in your browser. Try a single card, review a CSV, switch roles, explore
+        sample inventory or export a ledger. Use fictional names and email addresses.
+      </p>
+      <ol className="kd-steps">
+        <li>
+          Open <a href="/dashboard/cards">Cards</a> and choose <strong>New payout</strong>. Enter a
+          sample recipient and a $250 card value.
+        </li>
+        <li>
+          Review the quote and simulate delivery. With the default policy, a $500 payout goes to{" "}
+          <a href="/dashboard/approvals">Approvals</a> first.
+        </li>
+        <li>
+          Open the payout for details, then check the <a href="/dashboard/ledger">ledger</a>. Reset
+          sample records in <a href="/dashboard/settings">Settings</a>.
+        </li>
+      </ol>
+      <aside className="kd-note">
+        <strong>Preview only</strong>Changes stay in local storage. No account authentication,
+        wallet signature, payment, card issuance or email delivery takes place. The rest of this
+        guide describes the live product.
+      </aside>
+    </Topic>
+  );
+}
+
+function GetStarted() {
+  return (
+    <>
+      <Topic id="start" title="Send your first card">
+        <p>
+          The workspace places real orders. Your wallet signs a payment, the provider issues the
+          card and the recipient gets an email. Use real details, and check the recipient’s address
+          before you pay.
+        </p>
+        <ol className="kd-steps">
+          <li>
+            Open the <a href="/dashboard">workspace</a> and sign in with a passkey or a wallet.
+            Create an organization, or join one with an invite.
+          </li>
+          <li>
+            Choose <strong>New payout</strong>, then a card, an amount and a recipient. If your
+            policy asks for approval, the request waits in{" "}
+            <a href="/dashboard/approvals">Approvals</a>.
+          </li>
+          <li>
+            Review the quote and sign the payment in your wallet. If the order page then asks for a
+            second payment, that one loads the card.
+          </li>
+          <li>
+            Follow the order on its own page and find the record in the{" "}
+            <a href="/dashboard/ledger">ledger</a>.
+          </li>
+        </ol>
+      </Topic>
+
+      <Topic id="sandbox" title="Test without paying">
+        <p>
+          The workspace has no test mode. Developers can use the{" "}
+          <a href="/developers#sandbox">sandbox</a> instead: a separate API on Robinhood Chain
+          testnet with a mock card provider and its own keys. No money moves there and no card is
+          real.
+        </p>
+      </Topic>
+    </>
+  );
+}
 
 export function Docs() {
   return (
@@ -233,43 +323,19 @@ export function Docs() {
           </p>
         </div>
         <Button href="/dashboard">
-          Open the sandbox <ArrowUpRight size={16} />
+          {config.demo ? "Open the sandbox" : "Open workspace"} <ArrowUpRight size={16} />
         </Button>
       </header>
       <div className="kd-layout">
         <Contents />
         <article className="kd-body">
-          <Topic id="sandbox" title="Try a sample payout">
-            <p>
-              This workspace runs in your browser. Try a single card, review a CSV, switch roles,
-              explore sample inventory or export a ledger. Use fictional names and email addresses.
-            </p>
-            <ol className="kd-steps">
-              <li>
-                Open <a href="/dashboard/cards">Cards</a> and choose <strong>New payout</strong>.
-                Enter a sample recipient and a $250 card value.
-              </li>
-              <li>
-                Review the quote and simulate delivery. With the default policy, a $500 payout goes
-                to <a href="/dashboard/approvals">Approvals</a> first.
-              </li>
-              <li>
-                Open the payout for details, then check the <a href="/dashboard/ledger">ledger</a>.
-                Reset sample records in <a href="/dashboard/settings">Settings</a>.
-              </li>
-            </ol>
-            <aside className="kd-note">
-              <strong>Preview only</strong>Changes stay in local storage. No account authentication,
-              wallet signature, payment, card issuance or email delivery takes place. The rest of
-              this guide describes the planned product.
-            </aside>
-          </Topic>
+          {config.demo ? <SampleWorkspace /> : <GetStarted />}
 
           <Topic id="workflows" title="Choose a payout method">
             <p>
-              Kestrel is designed for companies, agencies, creators and DAOs that pay people with
-              virtual prepaid cards. A recipient needs an email address and a cardholder name. They
-              can receive a card without a bank account.
+              Kestrel is for companies, agencies, creators and DAOs that pay people with virtual
+              prepaid cards. A recipient needs an email address and a cardholder name. They can
+              receive a card without a bank account.
             </p>
             <div className="kd-options">
               {[
@@ -298,9 +364,8 @@ export function Docs() {
             <h3>Before choosing a card</h3>
             <p>
               Select a network the provider offers, a supported region and the face value. Check the
-              product rules before <a href="#checkout">funding the order</a>. The catalogue and API
-              must show the provider’s exact terms, including fees, expiry, limits and prohibited
-              uses.
+              product rules before <a href="#checkout">funding the order</a>. The provider sets the
+              fees, expiry, limits and prohibited uses.
             </p>
             <Facts
               rows={[
@@ -310,7 +375,7 @@ export function Docs() {
                 ],
                 [
                   "Card use",
-                  "Standard cards are non-reloadable, with no ATM withdrawals or cash-out. Some programs also exclude subscriptions or money transfers.",
+                  "No ATM withdrawals or cash-out. The wallet that paid for a card can load it again from its order page, within the card’s range and daily limits. Some programs also exclude subscriptions or money transfers.",
                 ],
                 [
                   "Identity",
@@ -319,10 +384,9 @@ export function Docs() {
               ]}
             />
             <p>
-              Kestrel tracks the provider card ID, status and last four digits. The plan requires
-              encryption of recipient details and retention of order records for as long as the
-              provider requires. Recipient emails are scheduled for deletion after a retention
-              window unless the organization keeps a roster. The exact window is still open.
+              Kestrel tracks the provider card ID, status and last four digits. Recipient emails are
+              encrypted while they wait to be used and deleted after that. The{" "}
+              <a href="/privacy">Privacy Policy</a> says when.
             </p>
             <a className="kd-more" href="/blog/card-rules">
               Read the card rules guide <ArrowUpRight size={14} />
@@ -353,29 +417,38 @@ export function Docs() {
             />
             <h3>Signing options</h3>
             <p>
-              Organizations use a passkey smart account by default. A single ERC-4337 v0.7 operation
-              groups the exact USDG approval, Relay deposit, fee transfer and receipt. If that
-              operation reverts, none of those transfers take effect. Gas sponsorship is subject to
-              daily limits per account and across the service.
+              The site checks every destination and amount before it asks for a signature, and
+              refuses any call that does not match the total shown. For USDG, a wallet that supports
+              EIP-5792 (<code>wallet_sendCalls</code>) signs the exact approval, the Relay deposit
+              and the fee as one batch. If the batch fails, none of them takes effect.
             </p>
             <p>
-              Individual wallets pay their own ETH gas. The planned <code>KestrelCheckout</code>{" "}
-              contract supports an order-bound Permit2 signature or USDG’s EIP-2612 permit.
-              Compatible wallets can group calls through EIP-5792 using{" "}
-              <code>wallet_sendCalls</code>. The console checks destinations and amounts before
-              asking for a signature. Checkout rejects any call that exceeds the displayed total.
+              {config.checkout ? (
+                <>
+                  Other wallets can use the <code>KestrelCheckout</code> contract: one permit
+                  signature and one transaction.
+                </>
+              ) : (
+                <>
+                  Other wallets send those transactions one after another. The{" "}
+                  <code>KestrelCheckout</code> contract, which will need one permit signature and
+                  one transaction, is not deployed yet.
+                </>
+              )}{" "}
+              An ETH payment is two transactions, the deposit and the fee. Your wallet pays the
+              network gas in ETH.
             </p>
             <p className="kd-small">
               Robinhood Chain is an Arbitrum Orbit L2. Mainnet ID <code>4663</code> and testnet ID{" "}
-              <code>46630</code>. Organization accounts, contracts and receipts use this network.
-              There is no Kestrel token.
+              <code>46630</code>. Every payment to Kestrel settles on this network. There is no
+              Kestrel token.
             </p>
           </Topic>
 
           <Topic id="fees" title="Read the quote before signing">
             <p>
-              The planned quote shows the face value, provider fee, Relay routing or bridge fee,
-              Kestrel fee, total due and maximum payable. The provider invoice and prepared payment
+              The quote shows the face value, provider fee, Relay routing or bridge fee, Kestrel
+              fee, total due and maximum payable. The provider invoice and prepared payment
               determine those amounts.
             </p>
             <Facts
@@ -407,6 +480,7 @@ export function Docs() {
                 ],
                 ["bridged", "Relay confirms that the route succeeded."],
                 ["paid", "The provider confirms payment of its invoice."],
+                ["issued", "The card exists with a zero balance until the payment that loads it."],
                 ["fulfilled", "The provider completes issuance and delivery."],
                 ["expired", "The payment window has closed."],
                 ["review", "A payment or fulfilment issue needs investigation. Do not pay again."],
@@ -419,13 +493,23 @@ export function Docs() {
               depends on the provider.
             </p>
             <p>
-              The <code>CheckoutReceipt</code> event records the order hash, Relay request ID,
-              amount in and fee. Every hour, <code>ReceiptAnchor</code> records a Merkle root for
-              the receipts on Robinhood Chain.
+              Kestrel stores a receipt for each order that lands: its transaction, amount and fee.{" "}
+              {isConfiguredAddress(config.kestrel.ReceiptAnchor) ? (
+                <>
+                  Every hour, the <code>ReceiptAnchor</code> contract records a Merkle root of the
+                  receipts on Robinhood Chain.
+                </>
+              ) : (
+                <>
+                  The <code>ReceiptAnchor</code> contract, which will record a Merkle root of them
+                  on Robinhood Chain every hour, is not deployed yet.
+                </>
+              )}
             </p>
             <p className="kd-small">
-              The integration assumes only about ten minutes of state history on the public RPC. The
-              planned indexer records receipts continuously for later lookup.
+              The public RPC keeps only about ten minutes of state history, so receipts are stored
+              as they arrive. The <a href="/contracts">contracts page</a> lists the deployed
+              addresses.
             </p>
           </Topic>
 
@@ -452,16 +536,16 @@ export function Docs() {
               Keep the support ID and do not pay a second time.
             </aside>
             <p>
-              For a live support request, use the order ID and recipient email to check status.
-              Support cannot see the card credentials.
+              Look up an order by its order ID on the <a href="/order">order page</a>, and quote
+              that ID when you ask for help. An email address does not find an order. Support cannot
+              see the card credentials.
             </p>
           </Topic>
 
           <Topic id="teams" title="Set roles and approval rules">
             <p>
-              An organization uses a Kernel v3.1 passkey smart account or Safe multisig on Robinhood
-              Chain. Members join by passkey or wallet. An email address is optional for member
-              notices.
+              Members join by invite and sign in with a passkey or a wallet. Owners confirm each
+              change to members, policy, API keys and webhooks with a fresh signature.
             </p>
             <Facts
               rows={[
@@ -481,29 +565,48 @@ export function Docs() {
               request, including batches.
             </p>
             <p>
-              For example, two of three approvers could sign with passkeys. Approval comes before
-              checkout. The audit log records who took each action.
+              For example, a policy can ask for two approvals above $500. Each approver signs with
+              their own passkey or wallet, before anything is paid. The audit log records who
+              changed members, keys and policy.
             </p>
             <a className="kd-more" href="/dashboard/team">
-              Preview team roles <ArrowUpRight size={14} />
+              {config.demo ? "Preview team roles" : "Manage team roles"} <ArrowUpRight size={14} />
             </a>
           </Topic>
 
           <Topic id="bulk" title="Prepare a batch">
-            <p>
-              The browser demo accepts a CSV with <code>email</code>, <code>name</code> and{" "}
-              <code>amount</code>. Optional columns include <code>costCenter</code> (or{" "}
-              <code>cost_center</code>), <code>memo</code> and <code>design</code>. The demo accepts
-              up to 500 recipients per batch.
-            </p>
-            <Sample name="Sample CSV" text={sampleCSV} />
-            <p>These three $250 payouts total $750 before fees.</p>
+            {config.demo ? (
+              <>
+                <p>
+                  The browser demo accepts a CSV with <code>email</code>, <code>name</code> and{" "}
+                  <code>amount</code>. Optional columns include <code>costCenter</code> (or{" "}
+                  <code>cost_center</code>), <code>memo</code> and <code>design</code>. The demo
+                  accepts up to 500 recipients per batch.
+                </p>
+                <Sample name="Sample CSV" text={sampleCSV} />
+                <p>These three $250 payouts total $750 before fees.</p>
+              </>
+            ) : (
+              <>
+                <p>
+                  Upload a CSV with <code>product</code>, <code>amount</code> and{" "}
+                  <code>recipient_email</code>. The columns <code>memo</code>,{" "}
+                  <code>cost_center</code> and <code>region</code> are optional. A file holds at
+                  most 200 cards. Product ids come from the catalog.
+                </p>
+                <Sample name="Batch CSV" text={batchCSV} />
+                <p>These three $250 cards total $750 before fees.</p>
+              </>
+            )}
             <h3>From validation to reporting</h3>
             <ol className="kd-steps">
-              <li>Check duplicate recipients, names, region and limits.</li>
               <li>
-                Review the invoices for each row, or one combined invoice where supported. Batch
-                size depends on provider limits and the gas required for one operation.
+                Kestrel checks each row: product, amount, email, region, your policy, and repeats of
+                the same card for the same recipient.
+              </li>
+              <li>
+                Review the total. If your policy asks for approval, approvers sign for the whole
+                batch. Then the buyer pays it from a wallet.
               </li>
               <li>
                 Use the batch report and webhooks to reconcile results. A paid row that fails enters{" "}
@@ -511,32 +614,31 @@ export function Docs() {
               </li>
             </ol>
             <a className="kd-more" href="/dashboard/bulk">
-              Validate a sample CSV <ArrowUpRight size={14} />
+              {config.demo ? "Validate a sample CSV" : "Upload a batch"} <ArrowUpRight size={14} />
             </a>
           </Topic>
 
           <Topic id="ledger" title="Reconcile payouts and statements">
             <p>
-              The planned double-entry ledger records the USDG payment, original asset and chain,
-              USD value, provider cost, Kestrel markup, Relay fee and any refunds. Finance can group
-              entries by cost center and match invoices to receipts.
+              The double-entry ledger records each payment with its asset and chain, the USD value,
+              the provider cost, the Kestrel fee, the Relay fee and any refunds. Entries carry the
+              cost center.
             </p>
             <p>
-              Daily reconciliation compares the ledger, provider invoices and onchain receipts. The
-              plan includes monthly statements and exports in CSV, JSON and OpenTelemetry (OTel)
-              formats.
+              Kestrel compares the ledger, provider invoices and receipts every day. Read a
+              statement for any period up to a year as JSON or CSV with <code>GET /v1/ledger</code>,
+              or export your orders from the workspace.
             </p>
             <p>
-              Planned templates cover contractor pay, affiliate commissions, creator rewards, event
-              per diems, bounty prizes and community grants. Accounts payable teams can reuse a memo
-              and cost center for recurring invoices.
+              Payout templates, monthly statements and OpenTelemetry exports are planned and not
+              available yet.
             </p>
           </Topic>
 
           <Topic id="api" title="REST API v1">
             <p>
-              An order returns an unsigned operation or checkout link for the organization to sign
-              after policy checks. Kestrel never signs on the organization’s behalf.
+              An order returns an unsigned payment for your organization to sign, after the policy
+              checks. Kestrel never signs on the organization’s behalf.
             </p>
             <div className="kd-routes">
               {routes.map(([method, path, description]) => (
@@ -549,15 +651,16 @@ export function Docs() {
             </div>
             <h3>Request one card</h3>
             <p>Requests are subject to limits per key, organization and IP address.</p>
-            <Sample name="POST /v1/cards" text={request} />
+            <Sample name="POST /v1/orgs/{id}/checkout/quote" text={request} />
             <p className="kd-small">
-              Illustrative request body. Product IDs, authentication, exact schemas and errors are
-              subject to confirmation. Card listing and spending notifications are proposed
-              additions. The v1 contract has no listing route or spending webhook yet.
+              Product ids come from <code>GET /v1/catalog</code>. The{" "}
+              <a href="/developers#create-order">developers page</a> covers keys, the answer, errors
+              and the check to run before signing. There is no spending webhook yet.
             </p>
             <p>
-              The developer plan includes OpenAPI 3.1, TypeScript and Python SDKs in the repository,
-              and a mock provider on Robinhood Chain testnet.
+              The API serves its OpenAPI 3.1 description. TypeScript and Python SDKs are in the
+              repository, and a <a href="/developers#sandbox">sandbox</a> with a mock provider runs
+              on Robinhood Chain testnet.
             </p>
           </Topic>
 
@@ -579,34 +682,33 @@ export function Docs() {
               ]}
             />
             <p>
-              Event records need an ID, timestamp, schema version and organization context. Keep
-              full card details out of payloads and logs. Retry handling and replay history are part
-              of the planned service.
+              Each event has an ID, type, creation time and data. No payload holds a card number. A
+              failed delivery is tried again, up to 8 attempts over about 24 hours.
             </p>
-            <Button href="/dashboard/developers" subtle>
-              Inspect a sample event <ArrowUpRight size={15} />
+            <Button href={config.demo ? "/dashboard/developers" : "/developers#webhooks"} subtle>
+              {config.demo ? "Inspect a sample event" : "Read the webhook reference"}{" "}
+              <ArrowUpRight size={15} />
             </Button>
           </Topic>
 
-          <Topic id="launch" title="What’s planned for release">
+          <Topic id="launch" title="What’s available and what comes later">
             <p>
-              The proposed first release covers virtual cards, USDG and ETH checkout, Relay funding,
-              passkeys and Safe approvals, CSV batches, REST endpoints, webhooks, ledger exports,
-              order review and a status page.
+              Kestrel covers virtual cards, USDG and ETH checkout, Relay funding, passkey and wallet
+              approvals, CSV batches, REST endpoints, webhooks, ledger exports, order review and a
+              status page.
             </p>
             <p>
-              Live purchases depend on provider agreements, verified product rules, functioning
-              payments and refund handling. Country checks must block a purchase if the country is
-              unknown. Screening covers the paying wallet and any bridge origin addresses. Spending
-              and batch checks, partial-failure and duplicate-request tests, and verification of the
-              checkout contracts are also required.
+              An order is refused when the buyer’s country is blocked or unknown, or when the paying
+              wallet is on the sanctions list. New orders can also pause when the provider or Relay
+              is unavailable.
             </p>
             <h3>Reserved for later releases</h3>
             <Facts
               rows={[
                 [
                   "Card pools",
-                  "Phase 2 requires provider support for issued but unassigned cards or a prepaid balance held by the provider in the organization’s name. The workspace shows sample inventory only.",
+                  "Phase 2 requires provider support for issued but unassigned cards or a prepaid balance held by the provider in the organization’s name." +
+                    (config.demo ? " The workspace shows sample inventory only." : ""),
                 ],
                 [
                   "Agent checkout",

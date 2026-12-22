@@ -82,18 +82,18 @@ function Request() {
     <div className="kf-terminal">
       <div className="kf-request">
         <Braces size={16} />
-        <b>POST</b> /v1/cards
+        <b>POST</b> /v1/checkout/quote
         <span />
       </div>
       <div className="kf-json">
         <div>{"{"}</div>
         <div>
           {" "}
-          "amount": <b>250</b>,
+          "productId": <em>"visa_online"</em>,
         </div>
         <div>
           {" "}
-          "cardholderName": <em>"Alex Lee"</em>,
+          "amountUsd": <em>"250.00"</em>,
         </div>
         <div> "recipientEmail":</div>
         <div>

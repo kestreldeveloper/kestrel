@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The guides, plans and documentation describe the live workspace: real orders, order lookup by order ID, cards that can be loaded again, API routes that exist, and receipt anchoring only once its contract has an address. Sample text appears only in a `VITE_DEMO=1` build, and testers are sent to the developer sandbox
 - A site build with `SITE_LAUNCHED=1` stops when `VITE_FEE_SAFE` is missing or not an address; previews and local builds are unchanged
 - CSV exports from the workspace open formula-like text as text
 - Each approval request in the workspace names the wallet that will pay
