@@ -14,7 +14,7 @@ import { Queue } from 'bullmq';
 import { sql } from 'drizzle-orm';
 import postgres from 'postgres';
 import { config } from '../../config';
-import { closeDb, getDb } from '../../db/client';
+import { closeDb, dbSettings, getDb } from '../../db/client';
 import { runMigrations } from '../../db/migrate';
 import { webhookDeliveries, webhookEndpoints } from '../../db/schema';
 import { queueSettings } from '../../lib/queue';
@@ -48,6 +48,7 @@ function rng(seed: number) {
 }
 
 const saved = {
+  connectTimeoutS: dbSettings.connectTimeoutS,
   settings: { ...orderSettings },
   deps: { ...orderDeps },
   money: { ...moneyDeps },
@@ -85,6 +86,8 @@ async function clearKeys() {
 }
 
 beforeAll(async () => {
+  await closeDb();
+  dbSettings.connectTimeoutS = 0.5; // on the compressed clock, like the sweep and the retries
   await runMigrations(config.DATABASE_URL);
 });
 afterAll(async () => {
@@ -107,6 +110,7 @@ afterAll(async () => {
   pauser.disconnect();
   await closeRedis();
   await closeDb();
+  dbSettings.connectTimeoutS = saved.connectTimeoutS;
 }, 30_000);
 
 type Stats = {
