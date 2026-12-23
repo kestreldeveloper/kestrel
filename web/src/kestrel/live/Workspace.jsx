@@ -50,6 +50,7 @@ import {
   sessionToken,
   withStepUp,
 } from "../../lib/account";
+import { cardInfo, cardName } from "../../lib/cardInfo";
 import { bulkApi, STATUS_TEXT } from "../../lib/bulk";
 import { POLICY_LOADING, approvalRule, policyBody, readPolicy } from "../../lib/policy";
 
@@ -91,8 +92,7 @@ const STATUS = {
   review: ["Under review", "red"],
 };
 const statusLabel = (s) => STATUS[s]?.[0] ?? s;
-const productLabel = (id) =>
-  ({ visa_online: "Visa virtual", mastercard_online: "Mastercard virtual" })[id] ?? id;
+const productLabel = (id) => (cardInfo(id) ? cardName(id) : id);
 const errorText = (e) => {
   const m = e?.shortMessage || e?.message || String(e);
   return /reject|denied|cancel|NotAllowedError|AbortError/i.test(e?.name + m)

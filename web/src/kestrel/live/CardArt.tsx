@@ -1,10 +1,8 @@
+import { networkName } from "../../lib/cardInfo";
 import { usd } from "../../lib/money";
 
 /** What the figures on an opened card are. */
 export type Figures = { number: string; expiry: string; cvv: string };
-
-export const networkName = (network: string) =>
-  /mastercard/i.test(network) ? "Mastercard" : /visa/i.test(network) ? "Visa" : network;
 
 /**
  * The Kestrel card, drawn. Without figures it shows dots and is decoration only (a screen reader skips it); the page

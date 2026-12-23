@@ -52,6 +52,7 @@ import {
   sampleCSV,
   ledgerRows,
   toCSV,
+  catalog,
 } from "./workspace.js";
 const routes = [
   ["overview", "Overview", LayoutGrid],
@@ -840,6 +841,8 @@ export default function Dashboard() {
 }
 
 function CreatePayout({ policy, cards, pool, onClose, onCreate }) {
+  const [product, setProduct] = useState(pool ? catalog[0] : null);
+  const [expanded, setExpanded] = useState(null);
   const [data, setData] = useState({
     name: "",
     email: "",
@@ -848,7 +851,7 @@ function CreatePayout({ policy, cards, pool, onClose, onCreate }) {
     memo: "",
   });
   const [error, setError] = useState("");
-  const [step, setStep] = useState(1);
+  const [step, setStep] = useState(pool ? 1 : 0);
   const [busy, setBusy] = useState(false);
   const [expires, setExpires] = useState(0);
   const [seconds, setSeconds] = useState(900);
@@ -862,18 +865,97 @@ function CreatePayout({ policy, cards, pool, onClose, onCreate }) {
   }, [step, expires]);
   const edit = (key, value) => setData((s) => ({ ...s, [key]: value }));
   const fee = Math.round(Number(data.amount) * 0.03 * 100) / 100;
+  const stepTitle =
+    step === 0
+      ? "Choose a card"
+      : step === 1
+        ? pool
+          ? "Assign a pool card"
+          : "Create a prepaid payout"
+        : "Review your sample quote";
   return (
-    <Dialog
-      title={
-        step === 1
-          ? pool
-            ? "Assign a pool card"
-            : "Create a prepaid payout"
-          : "Review your sample quote"
-      }
-      onClose={onClose}
-    >
-      {step === 1 ? (
+    <Dialog title={stepTitle} onClose={onClose}>
+      {step === 0 ? (
+        <div className="k-form catalog-picker">
+          <p className="notice">Issued instantly · charged to your account balance.</p>
+          <div className="catalog-list">
+            {catalog.map((p) => {
+              const selected = product?.id === p.id;
+              return (
+                <div
+                  key={p.id}
+                  className={`catalog-card ${selected ? "selected" : ""}`}
+                  onClick={() => setProduct(p)}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={selected}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setProduct(p);
+                    }
+                  }}
+                >
+                  <div className="catalog-network-icon">
+                    {p.network === "Visa" ? (
+                      <span className="visa-badge">VISA</span>
+                    ) : (
+                      <svg
+                        viewBox="0 0 36 24"
+                        width="36"
+                        height="24"
+                        fill="none"
+                        xmlns="http://www.w3.org/2000/svg"
+                      >
+                        <circle cx="13" cy="12" r="10" fill="#EB001B" />
+                        <circle cx="23" cy="12" r="10" fill="#F79E1B" />
+                        <path d="M18 4.6a10 10 0 0 1 0 14.8 10 10 0 0 1 0-14.8z" fill="#FF5F00" />
+                      </svg>
+                    )}
+                  </div>
+                  <div className="catalog-card-body">
+                    <div className="catalog-card-title">
+                      <strong>{p.label}</strong>
+                      <span className="catalog-bin">BIN {p.bin}</span>
+                      {p.tag && <span className="catalog-tag">{p.tag}</span>}
+                    </div>
+                    <p className="catalog-desc">{p.description}</p>
+                  </div>
+                  <div className="catalog-card-price">${p.min}</div>
+                  <div className={`catalog-radio ${selected ? "checked" : ""}`} />
+                </div>
+              );
+            })}
+          </div>
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="form-actions">
+            <Button subtle type="button" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button
+              disabled={!product}
+              onClick={() => {
+                if (!product) {
+                  setError("Select a card type to continue.");
+                  return;
+                }
+                setError("");
+                setData((d) => ({
+                  ...d,
+                  amount: Math.max(product.min, Math.min(d.amount, product.max)),
+                }));
+                setStep(1);
+              }}
+            >
+              Continue <ArrowRight size={15} />
+            </Button>
+          </div>
+        </div>
+      ) : step === 1 ? (
         <form
           className="k-form"
           onSubmit={(e) => {
@@ -887,9 +969,25 @@ function CreatePayout({ policy, cards, pool, onClose, onCreate }) {
             }
           }}
         >
+          {product && (
+            <div
+              className="selected-product-banner"
+              onClick={() => {
+                if (!pool) setStep(0);
+              }}
+              role={pool ? undefined : "button"}
+              tabIndex={pool ? undefined : 0}
+            >
+              <div className={`catalog-network-badge small ${product.network.toLowerCase()}`}>
+                {product.network}
+              </div>
+              <span>{product.label}</span>
+              <span className="catalog-bin">{product.bin}</span>
+              {!pool && <span className="change-link">Change</span>}
+            </div>
+          )}
           <p className="notice">
-            Virtual prepaid · US sample program. Use fictional recipient details. This sandbox saves
-            them in your browser.
+            Use fictional recipient details. This sandbox saves them in your browser.
           </p>
           <div className="field-grid">
             <Field label="Cardholder name">
@@ -912,12 +1010,12 @@ function CreatePayout({ policy, cards, pool, onClose, onCreate }) {
             </Field>
           </div>
           <div className="field-grid">
-            <Field label="Card value (USD)">
+            <Field label={`Card value (USD) · $${product?.min || 25}–$${product?.max || 1000}`}>
               <input
                 type="number"
                 required
-                min="25"
-                max="1000"
+                min={product?.min || 25}
+                max={product?.max || 1000}
                 step="0.01"
                 value={data.amount}
                 disabled={!!pool}
@@ -947,8 +1045,8 @@ function CreatePayout({ policy, cards, pool, onClose, onCreate }) {
             </p>
           )}
           <div className="form-actions">
-            <Button subtle type="button" onClick={onClose}>
-              Cancel
+            <Button subtle type="button" onClick={() => (pool ? onClose() : setStep(0))}>
+              {pool ? "Cancel" : "Back"}
             </Button>
             <Button type="submit">
               Review payout <ArrowRight size={15} />
@@ -957,7 +1055,19 @@ function CreatePayout({ policy, cards, pool, onClose, onCreate }) {
         </form>
       ) : (
         <div className="k-form">
-          <PaymentCard name={data.name.toUpperCase()} amount={data.amount} />
+          <PaymentCard
+            name={data.name.toUpperCase()}
+            amount={data.amount}
+            variant={product?.network === "Mastercard" ? 1 : 0}
+          />
+          {product && (
+            <div className="quote-product-tag">
+              <span className={`catalog-network-badge small ${product.network.toLowerCase()}`}>
+                {product.network}
+              </span>
+              {product.label} · BIN {product.bin}
+            </div>
+          )}
           <div className="quote-timer">
             <Clock size={14} />
             {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")} remaining · sample
@@ -972,6 +1082,7 @@ function CreatePayout({ policy, cards, pool, onClose, onCreate }) {
               ["Kestrel fee (sample 3%)", money(fee)],
               ["Sample subtotal", money(Number(data.amount) + fee)],
               ["Maximum payable", "Requires a live quote"],
+              ["Card product", product?.label || "Virtual prepaid · US"],
               ["Funding asset / network", "USDG / Robinhood Chain · sample"],
               [
                 "Approval",

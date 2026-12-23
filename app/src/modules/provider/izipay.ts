@@ -49,6 +49,8 @@ const CARD_TYPES: Record<string, { network: 'visa' | 'mastercard'; applePay: boo
   mastercard_online: { network: 'mastercard', applePay: false },
   visa_online: { network: 'visa', applePay: false },
   mastercard_5556: { network: 'mastercard', applePay: false },
+  mastercard_537882: { network: 'mastercard', applePay: false },
+  mastercard_532604: { network: 'mastercard', applePay: false },
   mastercard_applepay: { network: 'mastercard', applePay: true },
 };
 const DEFAULT_TYPES = ['mastercard_online', 'visa_online'];
@@ -200,6 +202,10 @@ export const izipayProvider: CardProvider = {
     if (card.clientRef !== null && card.clientRef !== req.idemKey)
       throw new ProviderError('unknown', 'invalid_response', 'CARD_REF_MISMATCH');
     refuseBalanceFunded(data, card.issue === 'issued' || card.issue === 'paid');
+    // izipay reads some type names as another card: never let a buyer pay for a brand they did not pick
+    const brand = str(data.brand)?.toLowerCase();
+    if (brand && brand !== CARD_TYPES[req.productId]?.network)
+      throw new ProviderError('rejected', 'validation', 'WRONG_CARD_BRAND');
     const inv = normalizeInvoice(data);
     // no invoice, or one with no expiry, is never shown as payable
     if (!inv?.expiresAt) throw new ProviderError('unknown', 'invalid_response', 'NO_INVOICE');

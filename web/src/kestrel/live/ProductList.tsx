@@ -1,5 +1,6 @@
 import { Link } from "./nav";
 import { api, type Catalog } from "../../lib/api";
+import { cardName } from "../../lib/cardInfo";
 import { describeFee, usd } from "../../lib/money";
 import { useApi } from "../../lib/useApi";
 import { ErrorBox, Loading } from "./ui";
@@ -22,7 +23,7 @@ export function ProductList({ catalog }: { catalog: ReturnType<typeof useCatalog
     <table className="products">
       <thead>
         <tr>
-          <th scope="col">Network</th>
+          <th scope="col">Card</th>
           <th scope="col">Region</th>
           <th scope="col">Amount</th>
           <th scope="col">Provider fee</th>
@@ -36,7 +37,7 @@ export function ProductList({ catalog }: { catalog: ReturnType<typeof useCatalog
       <tbody>
         {products.map((p) => (
           <tr key={p.id}>
-            <td data-label="Network">{p.network}</td>
+            <td data-label="Card">{cardName(p.id, p.network)}</td>
             <td data-label="Region">{p.region}</td>
             <td data-label="Amount" className="num">
               {usd(p.minUsdMicros)} – {usd(p.maxUsdMicros)}

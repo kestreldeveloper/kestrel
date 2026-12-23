@@ -224,6 +224,44 @@ describe('izipay adapter against the recorded-response mock', () => {
     expect(ProductId.safeParse('visa online').success).toBe(false);
     expect(ProductId.safeParse('../visa_online').success).toBe(false);
   });
+  test('all five online cards can be switched on; each is priced alike and asked for by its own name', async () => {
+    const all = [
+      'mastercard_online',
+      'visa_online',
+      'mastercard_5556',
+      'mastercard_537882',
+      'mastercard_532604',
+    ];
+    izipaySettings.cardTypes = () => all;
+    try {
+      const catalog = await izipayProvider.catalog();
+      expect(catalog.map((p) => p.id)).toEqual(all);
+      expect(new Set(catalog.map((p) => p.feeFlatMicros)).size).toBe(1);
+      izipaySettings.cardTypes = () => ['visa_online'];
+      await rejects(izipayProvider.quote('mastercard_537882', usd(50)), 'rejected', 'UNKNOWN_PRODUCT');
+    } finally {
+      izipaySettings.cardTypes = savedIzi.cardTypes;
+    }
+  });
+  test('an invoice for a brand the buyer did not pick is refused before anything is paid', async () => {
+    const answer = (brand: string) =>
+      ok({
+        card_id: 'card_test_b',
+        issue_status: 'pending_payment',
+        brand,
+        payment: {
+          payment_id: 'pay_b',
+          pay_address: '0x1234567890abcdef1234567890abcdef12345678',
+          pay_amount: '10',
+          pay_currency: 'usdtbsc',
+          expires_at: '2030-01-01T00:00:00Z',
+        },
+      });
+    useFetch(() => answer('mastercard'));
+    await rejects(izipayProvider.createInvoice(req(idem(), 'visa_online')), 'rejected', 'WRONG_CARD_BRAND');
+    useFetch(() => answer('Visa'));
+    expect((await izipayProvider.createInvoice(req(idem(), 'visa_online'))).invoiceId).toBe('card_test_b');
+  });
   test('the request is signed once per call and carries the recipient email, the order key and usdtbsc', async () => {
     useFetch(() =>
       ok(

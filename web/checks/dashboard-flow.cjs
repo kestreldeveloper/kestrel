@@ -149,9 +149,13 @@ async function check(browser, width) {
   };
   const checkCreate = async (amount, name, recipient) => {
     await btn(p, "New payout").click();
+    assert(await btn(dialog, "Continue").isDisabled(), "a card is picked first");
+    await btn(dialog, /US online card/).click();
+    await checkFits("card picker");
+    await btn(dialog, "Continue").click();
     await dialog.getByLabel("Cardholder name").fill(name);
     await dialog.getByLabel("Recipient email").fill(recipient);
-    await dialog.getByLabel("Card value (USD)").fill(String(amount));
+    await dialog.getByLabel(/^Card value \(USD\)/).fill(String(amount));
     await checkFits("create form");
     await btn(dialog, "Review payout").click();
     await dialog.getByText(recipient, { exact: true }).waitFor();

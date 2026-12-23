@@ -1,6 +1,7 @@
 import type { Checkout, Product } from "../../lib/api";
+import { cardInfo, cardSummary, networkName } from "../../lib/cardInfo";
 import { describeFee, usd } from "../../lib/money";
-import { CardArt, networkName } from "./CardArt";
+import { CardArt } from "./CardArt";
 
 const AMOUNTS = ["25", "50", "100", "250"];
 
@@ -16,25 +17,49 @@ export function CardPicker({
 }) {
   return (
     <div className="pick-row" role="radiogroup" aria-label="Card">
-      {products.map((p) => (
-        <label key={p.id} className="pick">
-          <input
-            type="radio"
-            name="card"
-            id={`card-${p.id}`}
-            checked={p.id === chosen}
-            onChange={() => onChoose(p.id)}
-          />
-          <span className="pick-art" aria-hidden="true">
-            {networkName(p.network) === "Visa" ? "VISA" : networkName(p.network)}
-          </span>
-          <span className="pick-text">
-            <strong>{networkName(p.network)}</strong>
-            <small>Virtual prepaid, {p.region === "GLOBAL" ? "global" : p.region}</small>
-          </span>
-        </label>
-      ))}
+      {products.map((p) => {
+        const info = cardInfo(p.id);
+        return (
+          <label key={p.id} className="pick">
+            <input
+              type="radio"
+              name="card"
+              id={`card-${p.id}`}
+              checked={p.id === chosen}
+              onChange={() => onChoose(p.id)}
+            />
+            <NetworkMark network={p.network} />
+            <span className="pick-text">
+              <span className="pick-title">
+                <strong>{info?.label ?? networkName(p.network)}</strong>
+                {info && <span className="pick-bin">BIN {info.bin}</span>}
+                {info?.tag && <span className="pick-tag">{info.tag}</span>}
+              </span>
+              <small>{cardSummary(p)}</small>
+            </span>
+            <span className="pick-from">From {usd(p.minUsdMicros)}</span>
+            <span className="pick-dot" aria-hidden="true" />
+          </label>
+        );
+      })}
     </div>
+  );
+}
+
+function NetworkMark({ network }: { network: string }) {
+  const name = networkName(network);
+  if (name === "Mastercard")
+    return (
+      <svg className="pick-mark" viewBox="0 0 36 24" role="img" aria-label="Mastercard">
+        <circle cx="13" cy="12" r="10" fill="#EB001B" />
+        <circle cx="23" cy="12" r="10" fill="#F79E1B" />
+        <path d="M18 3.34a10 10 0 0 1 0 17.32 10 10 0 0 1 0-17.32z" fill="#FF5F00" />
+      </svg>
+    );
+  return (
+    <span className={`pick-mark${name === "Visa" ? " visa" : ""}`}>
+      {name === "Visa" ? "VISA" : name}
+    </span>
   );
 }
 
@@ -63,6 +88,7 @@ export function CardTerms({ product }: { product: Product }) {
       </dl>
       <p className="small muted">
         Card terms (limits, regions, prohibited uses such as ATM or cash) are the Provider&apos;s.
+        The first digits can differ when the Provider has run out of a range.
       </p>
     </>
   );

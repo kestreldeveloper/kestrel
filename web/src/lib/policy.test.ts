@@ -135,7 +135,7 @@ describe("the workspace", () => {
 
   it("shows the limits it has, the allowed products and regions included", () => {
     const t = text(settings(ready));
-    expect(t).toContain("Allowed card products Visa virtual");
+    expect(t).toContain("Allowed card products Visa, US online card (4746)");
     expect(t).toContain("Allowed card regions US, CA");
     expect(settings(ready)).toContain('value="250.00"');
     expect(text(settings(none))).toContain("Allowed card products Any product");

@@ -1,3 +1,56 @@
+export const catalog = [
+  {
+    id: "prod_mc_online_5378",
+    network: "Mastercard",
+    bin: "5378",
+    label: "Online card",
+    description: "Ads and any online payment worldwide. No Apple Pay.",
+    min: 10,
+    max: 1000,
+    notes: "Non-reloadable. Issued instantly.",
+  },
+  {
+    id: "prod_mc_online_537882",
+    network: "Mastercard",
+    bin: "537882",
+    label: "Mastercard Online",
+    description: "Online payments and subscriptions. No Apple Pay.",
+    min: 10,
+    max: 1000,
+    notes: "Non-reloadable. Issued instantly.",
+  },
+  {
+    id: "prod_mc_online_532604",
+    network: "Mastercard",
+    bin: "532604",
+    label: "Mastercard Online",
+    description: "Online payments and subscriptions. No Apple Pay.",
+    min: 10,
+    max: 1000,
+    notes: "Non-reloadable. Issued instantly.",
+  },
+  {
+    id: "prod_mc_ai_ads",
+    network: "Mastercard",
+    bin: "5556",
+    label: "AI and ads card",
+    description: "US Mastercard, only for AI subscriptions and ads. No Apple Pay.",
+    min: 10,
+    max: 1000,
+    notes: "Non-reloadable. Issued instantly.",
+  },
+  {
+    id: "prod_visa_us_online",
+    network: "Visa",
+    bin: "4746",
+    label: "US online card",
+    tag: "Best for AI",
+    description: "Made for AI subscriptions, ads and US online payments. No Apple Pay.",
+    min: 10,
+    max: 1000,
+    notes: "Non-reloadable. Issued instantly.",
+  },
+];
 export const STORAGE_KEY = "kestrel-workspace-v1";
 export const sampleCSV =
   "email,name,amount,costCenter,memo\nalex@example.com,Alex Lee,250,Studio,September project\njamie@example.com,Jamie Chen,250,Studio,September project\nsam@example.com,Sam Rivera,250,Studio,September project";
