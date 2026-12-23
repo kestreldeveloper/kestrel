@@ -11,6 +11,7 @@ import {
   type Address,
   createPublicClient,
   createWalletClient,
+  custom,
   type Hex,
   http,
   keccak256,
@@ -104,6 +105,7 @@ function deps(over: Partial<AnchorDeps> = {}, settings: Partial<AnchorDeps['sett
       stuckSec: 300,
       receiptTimeoutMs: 3000,
       verifyPerRun: 6,
+      unconfirmedHours: 6,
       ...settings,
     },
     ...over,
@@ -133,6 +135,24 @@ function withSend(
 }
 const realSend = (args: { method: string; params: unknown }) =>
   (pub as unknown as AnchorClient).request(args as never);
+
+/** The real client, on a node that has dropped the safe block's state: the public node answers that some of the time. */
+function droppedSafe(): AnchorClient {
+  const node = createPublicClient({
+    chain: foundry,
+    transport: custom({
+      request: async ({ method, params }) => {
+        if (method === 'eth_call' && (params as unknown[])[1] === 'safe')
+          throw Object.assign(new Error('historical state 8b2e is not available'), { code: -32000 });
+        return rpc(method, params as unknown[]);
+      },
+    }),
+  });
+  return {
+    ...(pub as unknown as AnchorClient),
+    readContract: node.readContract as AnchorClient['readContract'],
+  };
+}
 
 const statusOf = async (h: number) => (await getHour(h))?.status;
 
@@ -217,10 +237,11 @@ describe('anchor job on anvil', () => {
 
   test('anchors finished hours in order, one transaction each, capped per run; anchored only once safe', async () => {
     await setTime((H0 + 3) * 3600 + LAG + 5); // H0, H0+1, H0+2 are due
-    const r = await runAnchorJob(deps({}, { maxHoursPerRun: 2 }));
-    expect(r.state).toBe('ok');
-    expect(hours(r)).toEqual([H0, H0 + 1]);
-    expect(new Set(r.mined.map((a) => a.txHash)).size).toBe(2);
+    const first = await runAnchorJob(deps({}, { maxHoursPerRun: 1 }));
+    // a node without the safe block's state does not hold an hour up
+    const second = await runAnchorJob(deps({ client: droppedSafe() }, { maxHoursPerRun: 1 }));
+    expect([first.state, second.state]).toEqual(['ok', 'ok']);
+    expect([hours(first), hours(second)]).toEqual([[H0], [H0 + 1]]);
     expect(await nextHour()).toBe(H0 + 2);
     // mined, but the safe block does not hold them yet: still sealed, the proof says not anchored
     expect(await statusOf(H0)).toBe('sealed');
@@ -234,6 +255,31 @@ describe('anchor job on anvil', () => {
     expect(await rootOf(H0 + 1)).toBe(ZERO_ROOT);
     expect(await getLeaf(orders.unlanded as string)).toBeNull();
     expect(alerts).toEqual([]);
+  });
+
+  test('a node that no longer has the safe block: nothing is confirmed or reported, until hours go by', async () => {
+    const client = droppedSafe();
+    const r = await runAnchorJob(deps({ client }, { maxHoursPerRun: 0 }));
+    expect(r.state).toBe('ok');
+    expect(r.confirmed).toEqual([]);
+    expect(await statusOf(H0)).toBe('sealed'); // on chain, but never called anchored without the safe block
+    expect(alerts).toEqual([]);
+    // hours later it is still not confirmed: that is worth a message
+    await runAnchorJob(deps({ client }, { maxHoursPerRun: 0, unconfirmedHours: 1 }));
+    expect(alerts.map((a) => a.key)).toEqual(['receipts:anchor-unconfirmed']);
+    alerts.length = 0;
+    // any other failure of the same read still ends the run with the warning
+    const real = pub as unknown as AnchorClient;
+    const down = {
+      ...real,
+      readContract: (async (a: { blockTag?: string }) => {
+        if (a.blockTag === 'safe') throw new Error('connection reset');
+        return real.readContract(a as never);
+      }) as unknown as AnchorClient['readContract'],
+    };
+    expect((await runAnchorJob(deps({ client: down }, { maxHoursPerRun: 0 }))).state).toBe('error');
+    expect(alerts.map((a) => a.key)).toEqual(['receipts:anchor-failed']);
+    alerts.length = 0;
   });
 
   test('a receipt that lands late in an hour already sealed goes into the next sealed hour, never left out', async () => {

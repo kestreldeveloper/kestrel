@@ -1428,6 +1428,7 @@ async function phaseAnchor(d: { ownerSafe: Address; checkout: Address; anchor: A
         stuckSec: 300,
         receiptTimeoutMs: 30_000,
         verifyPerRun: 50,
+        unconfirmedHours: 6,
       },
     });
     for (const m of r.mined)

@@ -26,6 +26,7 @@ export function anchorSettings(): AnchorSettings {
     stuckSec: config.ANCHOR_TX_STUCK_SEC,
     receiptTimeoutMs: 90_000,
     verifyPerRun: 6,
+    unconfirmedHours: 6,
   };
 }
 

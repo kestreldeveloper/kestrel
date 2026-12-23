@@ -77,6 +77,8 @@ export type AnchorSettings = {
   receiptTimeoutMs: number;
   /** Anchored hours read back from the chain per run (least recently checked first, within the last week). */
   verifyPerRun: number;
+  /** Hours on chain this long without being confirmed at the safe block are alerted. */
+  unconfirmedHours: number;
 };
 
 export type AnchorDeps = {
@@ -118,6 +120,10 @@ export function revertName(e: unknown): string | null {
   return null;
 }
 
+/** The public node keeps state for 6,000 to 9,000 blocks and the safe block trails by about 7,000: some reads fail. */
+const isDroppedState = (e: unknown) =>
+  e instanceof BaseError && /historical state .*not available|missing trie node/i.test(e.details ?? '');
+
 class Halt extends Error {}
 
 export async function runAnchorOnce(deps: AnchorDeps): Promise<AnchorRun> {
@@ -146,10 +152,16 @@ async function anchorPass(deps: AnchorDeps): Promise<AnchorRun> {
   const rootOf = async (h: number, tag: BlockTag = 'latest') =>
     ((await read<Hex>('rootOf', [BigInt(h)], tag)) as string).toLowerCase() as Hex;
 
+  // state the node has dropped is not a failed run: nothing is confirmed in this one, the next asks again
+  const safe = <T>(p: Promise<T>) =>
+    p.catch((e: unknown) => {
+      if (isDroppedState(e)) return null;
+      throw e;
+    });
   const [nextBig, safeNextBig, anchorer, block] = await Promise.all([
     read<bigint>('nextHour'),
     // right after the deploy the safe block predates the contract (no code there): nothing is safe yet
-    read<bigint>('nextHour', [], 'safe').catch((e: unknown) => {
+    safe(read<bigint>('nextHour', [], 'safe')).catch((e: unknown) => {
       if (e instanceof BaseError && e.walk((x) => x instanceof ContractFunctionZeroDataError)) return 0n;
       throw e;
     }),
@@ -157,7 +169,7 @@ async function anchorPass(deps: AnchorDeps): Promise<AnchorRun> {
     client.getBlock({ blockTag: 'latest' }),
   ]);
   let next = Number(nextBig);
-  const safeNext = Number(safeNextBig);
+  const safeNext = Number(safeNextBig ?? 0n);
   const nowSec = Math.floor(deps.now() / 1000);
   const chainSec = Number(block.timestamp);
   const mined: AnchorRun['mined'] = [];
@@ -186,12 +198,21 @@ async function anchorPass(deps: AnchorDeps): Promise<AnchorRun> {
 
   // sealed rows the chain has passed: anchored once the safe block holds the same root; a different root at the head
   // is a mismatch at once (sending stops, the safe direction); otherwise wait for the safe block
+  let late = false;
   for (const row of await sealedBelow(next, 50)) {
     const head = await rootOf(row.hour);
     if (!same(head, row.root)) await mismatch(row, head);
-    else if (row.hour < safeNext && same(await rootOf(row.hour, 'safe'), row.root)) {
+    else if (row.hour < safeNext && same((await safe(rootOf(row.hour, 'safe'))) ?? '', row.root)) {
       await setStatus(row.hour, 'anchored', head);
       confirmed.push(row.hour);
+    } else if (nowSec >= (row.hour + 1 + s.unconfirmedHours) * HOUR_SEC && !late) {
+      late = true;
+      await deps.alert(
+        'receipts:anchor-unconfirmed',
+        'warning',
+        `Receipt hour ${row.hour} is on chain but not confirmed at the safe block for over ${s.unconfirmedHours} h.`,
+        { hour: row.hour },
+      );
     }
   }
   for (const row of await anchoredToVerify(next - VERIFY_WINDOW_HOURS, s.verifyPerRun)) {
