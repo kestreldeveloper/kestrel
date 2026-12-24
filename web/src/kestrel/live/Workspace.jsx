@@ -100,14 +100,19 @@ const errorText = (e) => {
     : m;
 };
 
+/** No payment of these was seen: what they carry is a quoted total. */
+const UNPAID = new Set(["quoted", "built", "expired"]);
+
 /** An API order as a row of the shared components (Activity chart, search). */
-function asCard(o) {
+export function asCard(o) {
   return {
     id: o.orderId,
     name: o.memo || productLabel(o.productId),
     email: statusLabel(o.status),
     amount: microsToUsd(o.amountMicros),
-    total: microsToUsd(o.totalMicros),
+    total: UNPAID.has(o.status)
+      ? 0
+      : microsToUsd((BigInt(o.totalMicros) + BigInt(o.loadPaidMicros ?? 0)).toString()),
     costCenter: o.costCenter || "",
     status: o.status,
     created: o.createdAt,
@@ -1015,7 +1020,7 @@ export function ApprovalsScreen({
 
 // ---------------------------------------------------------------- ledger
 
-function ledgerRow(c) {
+export function ledgerRow(c) {
   const o = c.raw;
   return {
     orderId: o.orderId,
@@ -1046,7 +1051,8 @@ function LedgerScreen({ orgId, cards }) {
     <>
       <div className="workspace-toolbar">
         <p className="notice">
-          Every order of this organization, newest first. Face value and the total paid are in USD.
+          Every order of this organization, newest first. Face value and the total paid, load
+          payments included, are in USD.
         </p>
         <Button subtle onClick={() => download("kestrel-ledger.csv", toCSV(rows), "text/csv")}>
           <Download size={14} /> CSV

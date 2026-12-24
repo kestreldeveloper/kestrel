@@ -9,7 +9,7 @@ import { decodeCardTopup } from "./cardTopup";
 const { BUYER, SAFE, s } = vi.hoisted(() => ({
   BUYER: "0x1111111111111111111111111111111111111111",
   SAFE: "0x00000000000000000000000000000000000fee05",
-  s: { order: {} as object },
+  s: { order: {} as object, catalog: {} as object },
 }));
 vi.mock("../config", async (real) => {
   const c = await real<typeof import("../config")>();
@@ -29,7 +29,10 @@ vi.mock("./useApi", async (real) => ({
 vi.mock("../kestrel/live/ProductList", () => ({
   useCatalog: () => ({
     state: "ready",
-    data: { products: [{ id: "visa_online", rules: "Online use only." }] },
+    data: {
+      products: [{ id: "visa_online", rules: "Online use only.", ...s.catalog }],
+      ...s.catalog,
+    },
   }),
 }));
 const { Order } = await import("../kestrel/live/Order");
@@ -72,7 +75,10 @@ const buttons = (html: string) =>
     .filter((label) => /pay|load|sign|continue|buy/i.test(label));
 
 beforeEach(() => {
-  vi.stubGlobal("window", { location: { search: "", pathname: "/order/ord_1", href: "" } });
+  s.catalog = {};
+  vi.stubGlobal("window", {
+    location: { search: "", pathname: "/order/ord_1", href: "", origin: "https://site.test" },
+  });
 });
 
 describe("an order without its quote", () => {
@@ -117,5 +123,63 @@ describe("an order without its quote", () => {
     const allowed = { buyer: BUYER, usdg: SAFE, depositories: [], feeSafe: SAFE };
     expect(() => decodeCardTopup(leg, card, allowed)).toThrow("no deposit id");
     expect(() => decodeCardTopup({ ...leg, depositId: "0x1" }, card, allowed)).toThrow();
+  });
+});
+
+describe("what the buyer is told", () => {
+  const SAVE = "Save this link: you need it to load the card";
+
+  test("expired: it never says that nothing was charged", () => {
+    const html = page(stored("expired"));
+    expect(html).not.toMatch(/nothing was charged/i);
+    expect(html).toContain("No payment was seen before the price lock ended");
+    expect(html).toContain("do not pay again: contact support with this order id");
+  });
+
+  test("paid and not loaded: the link to keep, until the card is loaded", () => {
+    for (const status of ["landed", "issued", "review"]) {
+      const html = page(stored(status));
+      expect(html).toContain(SAVE);
+      expect(html).toContain("https://site.test/order/ord_1");
+    }
+    for (const status of ["built", "fulfilled", "refunded", "expired"])
+      expect(page(stored(status))).not.toContain(SAVE);
+  });
+
+  test("a finished load payment points to the card's own order", () => {
+    const load = { ...stored("fulfilled"), leg: "topup" as const, parentOrderId: "ord_card" };
+    const html = page(load);
+    expect(html).not.toContain("on this page");
+    expect(html).toContain("open the card&#x27;s own order");
+    expect(html).toContain('href="/order/ord_card"');
+    expect(html).not.toContain(SAVE);
+  });
+
+  test("the load panel: USDG on Robinhood Chain, and about how much", () => {
+    const open = { due: true, available: true };
+    expect(page(stored("issued", open))).toContain("Loading is paid in USDG on Robinhood Chain");
+    // $50 for a card with a $10 issue fee and a $0.10 flat load fee; the Kestrel fee was in the first payment
+    s.catalog = { kestrelFeeBps: 150, feeBps: 0, feeFlatMicros: "10100000" };
+    expect(page(stored("issued", open))).toMatch(/needs about 50\.10? USDG plus the bridge fee/);
+    // a later load pays the Kestrel fee itself
+    expect(page(stored("fulfilled", { available: true, credited: 1 }))).toMatch(
+      /needs about 50\.85 USDG plus the bridge fee/,
+    );
+  });
+
+  test("a load that is on its way asks for no more money, and a later one shows one figure", () => {
+    s.catalog = { kestrelFeeBps: 150, feeBps: 0, feeFlatMicros: "10100000" };
+    const topupEstimate = { providerMicros: "50100000", kestrelFeeMicros: "750000" };
+    const show = (status: string, topup: Partial<Load>) =>
+      page({ ...stored(status, topup), topupEstimate });
+    const first = show("issued", { due: true, available: true });
+    expect(first).toContain("Expected: about");
+    expect(first).toContain("wallet needs");
+    const sent = show("issued", { latest: { orderId: "ord_2", status: "landed" } });
+    expect(sent).toContain("This page updates on its own");
+    expect(sent).not.toMatch(/Expected: about|wallet needs/);
+    const again = show("fulfilled", { available: true, credited: 1 });
+    expect(again).toContain("wallet needs");
+    expect(again).not.toContain("Expected: about");
   });
 });

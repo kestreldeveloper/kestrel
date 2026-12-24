@@ -8,7 +8,8 @@ import { type RowState, rowViews } from './service';
 // The batch status rolls up from its rows' orders and cards. Called after every move of a batch order (orders
 // repository), after a card status change, and by the orders sweep. When every row is terminal the batch is final
 // (completed, partial or failed) and batch.completed is emitted exactly once: completed_at is set by a conditional
-// update, and only the caller that set it emits.
+// update, and only the caller that set it emits. A final batch whose payment is found after its rows expired
+// (orders/late.ts) reads `delivering` while a row is in review, and is final again after it; nothing is emitted again.
 
 const TERMINAL: ReadonlySet<RowState> = new Set(['delivered', 'failed', 'invalid']);
 
@@ -33,7 +34,16 @@ export async function rollupBatch(batchId: string): Promise<BatchStatus | null> 
   const views = await rowViews(batchId);
   const next = rollupStatus(views.map((v) => v.status));
   if (!next) return b.status;
-  if (b.completedAt) return b.status; // final: nothing moves a completed batch back
+  if (b.completedAt) {
+    // final: only a row in review opens it again, and only a batch opened so closes again
+    const reopened = b.status === 'delivering';
+    if (!reopened && !views.some((v) => v.status === 'review')) return b.status;
+    await db
+      .update(batches)
+      .set({ status: next.status, ok: next.ok, failed: next.failed, updatedAt: new Date() })
+      .where(and(eq(batches.id, batchId), eq(batches.status, b.status)));
+    return next.status;
+  }
   const final = next.status === 'completed' || next.status === 'partial' || next.status === 'failed';
   const now = new Date();
   if (!final) {

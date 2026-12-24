@@ -234,6 +234,7 @@ export function checkoutRoutes(app: Hono<Env>): void {
         maxUsdMicros: p.maxUsdMicros.toString(),
         feeBps: p.feeBps,
         feeFlatMicros: p.feeFlatMicros.toString(),
+        loadFeeFlatMicros: p.loadFeeFlatMicros?.toString(),
         applePay: p.applePay,
         expiryMonths: p.expiryMonths,
         rules: p.rules,

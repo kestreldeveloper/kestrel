@@ -10,6 +10,8 @@ export type Product = {
   maxUsdMicros: string;
   feeBps: number;
   feeFlatMicros: string;
+  /** The part of feeFlatMicros every load pays; the rest is charged once, at the issue. An older API does not send it. */
+  loadFeeFlatMicros?: string;
   applePay: boolean;
   expiryMonths: number;
   /** The Provider's rules and bank fees, shown as they are. An older API does not send them. */
@@ -108,13 +110,16 @@ export type CheckoutContract = {
 
 export type Health = { ok: boolean; chainId?: number; version?: string };
 
+/** Said wherever the API answers that it takes no orders (code CLOSED): only routes that start an order answer so. */
+export const ORDERS_CLOSED = 'Kestrel is not taking orders right now. Nothing was charged.';
+
 export class ApiError extends Error {
   constructor(
     message: string,
     public readonly status: number,
     public readonly code?: string,
   ) {
-    super(message);
+    super(code === 'CLOSED' ? ORDERS_CLOSED : message);
     this.name = 'ApiError';
   }
 }

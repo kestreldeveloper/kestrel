@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { CopyButton } from "../components.jsx";
 import { Link, useNavigate, useParams, useSearchParams } from "./nav";
 import { OrderHero } from "./BuyParts";
 import { CardTopupPanel } from "./CardTopupPanel";
@@ -21,9 +22,16 @@ const STATUS_TEXT: Record<string, string> = {
   issued: "Card issued with a zero balance. Load it with a second payment on this page.",
   fulfilled: "Card issued and loaded. It can be loaded again on this page.",
   refunded: "Refunded in USDG on Robinhood Chain to the paying wallet.",
-  expired: "The price lock ended before payment. Nothing was charged.",
+  expired:
+    "No payment was seen before the price lock ended. If you paid, do not pay again: contact support with this order id.",
   review: "Under review. Do not pay again. Contact support with this order id.",
 };
+
+/** A finished load payment: the card is loaded again from the card's own order, which this page links to. */
+const LOAD_DONE =
+  "The money is on the card. To load the card again, open the card's own order, linked below.";
+
+const orderLink = (id: string) => `${window.location.origin}/order/${encodeURIComponent(id)}`;
 
 /** For an order that is not paid and whose quote is gone, or that is paid with its batch. */
 const NOT_PAYABLE = "No payment seen yet. It cannot be paid on this page.";
@@ -81,6 +89,13 @@ export function Order() {
   useEffect(() => {
     if (seen) settleEntry(id);
   }, [seen, id]);
+  const status = order.data?.progress?.status ?? order.data?.status ?? "";
+  // paid, or just sent, and the balance is still to be paid: only this page can load the card
+  const toLoad =
+    order.data?.topupRequired === true &&
+    order.data.leg !== "topup" &&
+    (seen || txs.length > 0) &&
+    !["fulfilled", "refunded", "expired"].includes(status);
 
   return (
     <div className="page narrow">
@@ -122,26 +137,33 @@ export function Order() {
               keeps trying.
             </Notice>
           )}
+          {toLoad && (
+            <Notice>
+              <p>
+                <strong>Save this link: you need it to load the card.</strong>
+              </p>
+              <p className="mono addr">{orderLink(id)}</p>
+              <CopyButton value={orderLink(id)} label="Copy link" />
+            </Notice>
+          )}
           <OrderHero order={order.data} />
           {order.data.topupRequired &&
             order.data.leg !== "topup" &&
-            !["refunded", "expired"].includes(order.data.progress?.status ?? order.data.status) && (
-              <CardTopupPanel card={order.data} />
-            )}
+            !["refunded", "expired"].includes(status) && <CardTopupPanel card={order.data} />}
           <dl className="facts order-facts">
             <div>
               <dt>Status</dt>
               <dd>
                 {/* progress is the order record the worker moves; the top-level status is the quote's copy */}
-                <strong>{order.data.progress?.status ?? order.data.status}</strong>
+                <strong>{status}</strong>
                 <span className="muted">
                   {" "}
                   ·{" "}
-                  {order.data.quoteExpired &&
-                  (order.data.progress?.status ?? order.data.status) === "built"
+                  {order.data.quoteExpired && status === "built"
                     ? NOT_PAYABLE
-                    : (STATUS_TEXT[order.data.progress?.status ?? order.data.status] ??
-                      "In progress.")}
+                    : order.data.leg === "topup" && status === "fulfilled"
+                      ? LOAD_DONE
+                      : (STATUS_TEXT[status] ?? "In progress.")}
                 </span>
               </dd>
             </div>
@@ -190,7 +212,7 @@ export function Order() {
               </div>
             )}
           </dl>
-          {(order.data.progress?.status ?? order.data.status) === "built" &&
+          {status === "built" &&
             txs.length === 0 &&
             !order.data.quoteExpired &&
             msLeft(order.data.lockedUntil, now) > 0 && (

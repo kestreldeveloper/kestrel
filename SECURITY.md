@@ -120,8 +120,10 @@ the owner, who can also replace the anchorer at any time); it cannot backfill, s
   payments revert (no funds are lost by the contract, which holds none). A USDG upgrade can change behaviour; the
   balance checks in `pay` revert if a transfer ever delivers less than asked.
 - **Sequencer.** Robinhood Chain has a single sequencer and no L2 sequencer uptime feed on 4663. These contracts read
-  no price feed, so a sequencer outage only delays payments; deadlines in orders are short (15 minutes) and a late
-  order is refused rather than paid.
+  no price feed, so a sequencer outage only delays payments. KestrelCheckout refuses an order past its deadline (15
+  minutes), but a payment sent as plain wallet calls has no deadline on chain: it can be mined after its order
+  expired. The worker finds such a payment for 7 days and a person refunds it ("Payments mined after the order
+  expired", below).
 - **Receipts are not proof of a Kestrel order on their own.** Anyone can call `recordReceipt` with any values
   (`payer` is always the caller), and one transaction can emit several receipts. The backend treats an order as paid
   only when ALL of these hold for a `CheckoutReceipt`:
@@ -328,6 +330,24 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
   `PAYMENT_SCAN_GRACE_SEC`, it searches `eth_getLogs` over the last `PAYMENT_SCAN_BLOCKS` blocks for the order's
   deposit id from the payer (and, for USDG, the fee transfer). The audit row records whether hints or the search found
   the payment. While the search fails the order is never expired.
+- **Payments mined after the order expired** (`app/src/modules/orders/late.ts`). For 7 days after the invoice of an
+  expired order (a card, a bulk row or a card load), a job every 5 minutes reads the Relay deposit events of the blocks
+  since its last run, once for all these orders and the open ones, and looks for their deposit ids. It stays about 2
+  minutes behind the head. An open order's hit is kept until the order lands or expires, so a payment the usual search
+  missed (an RPC outage of a few minutes) is not lost. Its place is kept in Redis and moves only after a range was read, so an RPC failure or a restart skips nothing
+  (an alert follows after an hour of failures, and a range that fails is asked for in smaller pieces); with the place lost it starts again before the oldest of these orders.
+  A hash reported for an expired order is read at once, also after the 7 days. A hit (the order's id, buyer, whole amount and own asset) only says where to look: the same
+  matcher as for any payment decides (deposit id, exact amount, token, depository, the buyer's own funds, no log
+  claimed by another order), and anything else leaves the order expired. A match claims its logs, writes its ledger
+  entries and moves the order to review as `paid_after_expiry`, with one critical alert that names the order and the
+  transaction. The worker never issues or loads a card for it, because the Provider invoice is over. The refund rules
+  below apply unchanged: Relay's own refund is recorded when it is found, and an owner refund is refused after it and
+  while the route is open. A deposit whose fee was not found is taken in without the fee (the alert says so; only the
+  deposit can be refunded; for a single order an attach can add the fee). A payment that was found and is still undecided
+  after an hour (its receipt cannot be read, for example) is alerted too. A bulk batch that had closed reads `delivering`
+  again while a row is in review; `batch.completed` is not sent a second time. When another load of the same card is open, the alert comes at once and the
+  order moves to review when that load has ended (one open load per card is a database index). **Limit:** a payment
+  first mined more than 7 days after the expiry is seen only when its hash is reported or the owner attaches it.
 - **No refund or owner exit without proof.** `refundPlan`, `scripts/refund-review.ts` and `recordOwnerRefund` refuse an
   order with no claimed deposit, one already refunded, and one whose Provider invoice is paid or unreadable; the
   amount is at most what the claims prove (the fee only with a claimed fee). They also refuse while the Relay route is
@@ -360,8 +380,8 @@ How the API decides that an on-chain payment belongs to an order (`app/src/modul
 - **Owner attach.** A payment the worker could not tie to an order (an ETH fee nobody reported: the order goes to
   review as `deposit_without_fee`) is attached with
   `bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <hash>] --reason "<text>"`, which runs the same
-  matcher, funding rule and claims, and moves review to landed. A KestrelCheckout payment attaches too: the attach
-  rebuilds the stored order hash and checks the `CheckoutReceipt` as the worker does (audit MON-L1).
+  matcher, funding rule and claims, and moves review to landed (an expired order: to review, as above). A
+  KestrelCheckout payment attaches too: the attach rebuilds the stored order hash and checks the `CheckoutReceipt` as the worker does (audit MON-L1).
 - **A paid card counts on the order's buyer** (reviews r2-money-01, r3-money-01). A landed payment proves the buyer's
   own funds moved: the deposit is funded by the buyer (above) and the fee comes from the buyer (a USDG Transfer from
   the buyer, `msg.sender == payer` in KestrelCheckout, or an ETH fee transaction from the buyer), so a stranger

@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
-import { CardTerms, estimate, orderSteps } from "../kestrel/live/BuyParts";
+import { CardTerms, estimate, loadEstimate, orderSteps } from "../kestrel/live/BuyParts";
 import { siteUrl, SOCIAL_CARD } from "../config";
 import type { Product } from "./api";
 import { expiryText } from "./cardInfo";
@@ -32,6 +32,28 @@ test("the estimate is within a cent of what the two quotes ask", () => {
     expect(over >= -10_000n && over <= 10_000n).toBe(true);
   }
   expect(estimate(visa, 150, 5_000_001n).kestrel).toBe(75_001n);
+});
+
+test("a load is estimated right whatever the issue invoice was", () => {
+  const product = { ...visa, loadFeeFlatMicros: "100000" };
+  for (const providerFeeMicros of ["10000000", "10100000"])
+    for (let usd = 5n; usd <= 1000n; usd += 5n) {
+      const amount = usd * 1_000_000n;
+      const load = (((amount + 100_000n) * 10_000n + 97_499_999n) / 97_500_000n) * 10_000n;
+      const paid = {
+        providerFeeMicros,
+        kestrelFeeMicros: estimate(visa, 150, amount).kestrel.toString(),
+      };
+      const over = loadEstimate(product, 150, amount, paid) - load;
+      expect(over >= -10_000n && over <= 10_000n).toBe(true);
+    }
+  // an API that does not say what a load pays
+  expect(
+    loadEstimate({ ...visa, feeBps: 0 }, 150, 50_000_000n, {
+      providerFeeMicros: "10000000",
+      kestrelFeeMicros: "750000",
+    }),
+  ).toBe(50_100_000n);
 });
 
 test("an order's steps follow its status, and an order off the usual path has none", () => {

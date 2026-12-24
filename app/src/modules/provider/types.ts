@@ -32,6 +32,8 @@ export type Product = {
   /** Provider fee in bps of the face value, plus a flat fee. */
   feeBps: number;
   feeFlatMicros: bigint;
+  /** Two-step Providers only: the part of feeFlatMicros that every load pays (the rest is the issue invoice). */
+  loadFeeFlatMicros?: bigint;
   applePay: boolean;
   expiryMonths: number;
   /** Shown verbatim on card pages and in API answers. */

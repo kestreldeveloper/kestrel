@@ -81,7 +81,8 @@ card order plus one top-up order per payment onto it, all on the normal order ma
    counts, the first ones too, except expired and refunded ones; the first top-up itself is never refused by them (its
    amount was checked on the velocity windows with the card). A refusal says what is left ("You can top up 20 USD more
    today."). While orders are closed (wind-down) a repeat top-up is refused; a first top-up still completes its card.
-6. Expiry and refunds follow the first payment: an unpaid top-up expires with its price lock or invoice; a top-up whose
+6. Expiry and refunds follow the first payment: an unpaid top-up expires with its price lock or invoice (paid later, it
+   goes to review as `paid_after_expiry` for a refund, like a card order or a bulk row; `SECURITY.md`); a top-up whose
    Relay order fails or refunds is refunded in USDG on Robinhood Chain to the paying wallet, and its Kestrel fee stays
    as credit on the card for the next top-up; a top-up izipay does not show as credited 30 minutes after
    bridging goes to review (`topup_not_credited`) with a critical alert for the team; the worker looks again every

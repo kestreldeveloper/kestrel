@@ -22,7 +22,7 @@ import { saveRecipient } from '../delivery/service';
 import { cardCountryAllowed } from '../fraud/geofence';
 import { isSanctioned } from '../fraud/sanctions';
 import { emailCardsToday, reserveCards, type VelocityHold, velocitySettings } from '../fraud/velocity';
-import { addHints, hintBudget, liveHints } from '../orders/payments';
+import { addHints, hintBudget, liveHints, setHintState } from '../orders/payments';
 import { insertBatchOrder } from '../orders/repository';
 import {
   batchSubjectHash,
@@ -139,11 +139,22 @@ export async function createBatch(
       .from(batches)
       .where(and(eq(batches.orgId, input.orgId), eq(batches.csvHash, csvHash)))
       .for('update');
-    if (existing && existing.status !== 'building')
+    if (existing && existing.status !== 'building') {
+      const [paid] = await tx
+        .select({ id: orders.id })
+        .from(orders)
+        .where(and(eq(orders.batchId, existing.id), eq(orders.status, 'review')))
+        .limit(1);
+      if (paid)
+        throw new AppError(
+          'CONFLICT',
+          `These rows were already uploaded as batch ${existing.id}. A payment for it was received and is being checked by a person. Do not order these cards again: contact support with this batch id.`,
+        );
       throw new AppError(
         'CONFLICT',
-        `These rows were already uploaded as batch ${existing.id} (${existing.status.replace('_', ' ')}). Change the file to order again.`,
+        `These rows were already uploaded as batch ${existing.id} (${existing.status.replace('_', ' ')}). If that batch can no longer be paid, change any memo in the file: that makes it a new file, and you can upload it again. If it is already paid, do not order it again unless you want the cards twice.`,
       );
+    }
     const id = existing?.id ?? newId('bat');
     const values = {
       rows: rows.length,
@@ -870,25 +881,33 @@ export async function submitBatchPayment(
   );
   const duplicate = hashes.every((h) => before.has(h));
   const waiting = await getDb()
-    .select({ id: orders.id })
+    .select({ status: orders.status })
     .from(orders)
-    .where(and(eq(orders.batchId, b.id), eq(orders.status, 'built')));
+    .where(and(eq(orders.batchId, b.id), inArray(orders.status, ['built', 'expired'])));
+  // rows that expired: the payment may have been mined since, so a hash is read again (orders/late.ts)
+  const late = waiting.some((o) => o.status === 'expired');
   // MON-L3: the member who created the batch has reserved hint slots and its own budget
   const own = b.createdBy ?? null;
   if (
-    duplicate ||
+    (duplicate && !late) ||
     waiting.length === 0 ||
     !(await hintBudget(`batch:${b.id}`, source, !!own && own === source))
   )
     return { batchId: b.id, txHashes: hashes, duplicate, stored: false, orderIds: ids };
   const kept = new Set(await addHints({ batchId: b.id }, hashes, { source, own }));
   if (!hashes.every((h) => kept.has(h)))
-    return { batchId: b.id, txHashes: hashes, duplicate: false, stored: false, orderIds: ids };
+    return { batchId: b.id, txHashes: hashes, duplicate, stored: false, orderIds: ids };
+  if (late)
+    await setHintState(
+      { batchId: b.id },
+      hashes.filter((h) => !before.has(h)),
+      'new',
+    );
   await getDb()
     .update(batches)
     .set({ paySubmittedAt: b.paySubmittedAt ?? new Date(), updatedAt: new Date() })
     .where(eq(batches.id, b.id));
-  return { batchId: b.id, txHashes: hashes, duplicate: false, stored: true, orderIds: ids };
+  return { batchId: b.id, txHashes: hashes, duplicate, stored: true, orderIds: ids };
 }
 
 export async function listBatches(orgId: string, opts: { limit: number; before: Date | null }) {

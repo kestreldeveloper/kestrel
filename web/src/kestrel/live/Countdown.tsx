@@ -1,6 +1,6 @@
 import { useNow } from "../../lib/useApi";
 
-export function msLeft(until: string, now: number) {
+export function msLeft(until: string | number, now: number) {
   return Math.max(0, new Date(until).getTime() - now);
 }
 
@@ -14,7 +14,7 @@ export function LockCountdown({
   asset,
   ended,
 }: {
-  until: string;
+  until: string | number;
   asset: "USDG" | "ETH";
   /** What the page does once the lock has ended. Say it only where the page really does it. */
   ended?: string;

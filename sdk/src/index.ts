@@ -59,6 +59,8 @@ export type Product = {
   maxUsdMicros: string;
   feeBps: number;
   feeFlatMicros: string;
+  /** The part of feeFlatMicros every load pays; the rest is charged once, at the issue. Absent for one-step cards and older API versions. */
+  loadFeeFlatMicros?: string;
   applePay: boolean;
   /** Usual months to expiry, not confirmed for Mastercard: the date on the card is the one that counts. */
   expiryMonths: number;

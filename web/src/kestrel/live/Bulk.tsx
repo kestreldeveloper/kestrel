@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAccount } from "wagmi";
-import { CardRules } from "./BuyParts";
+import { CardRules, loadEstimate } from "./BuyParts";
+import { LockCountdown, msLeft } from "./Countdown";
 import { Link } from "./nav";
 import { useCatalog } from "./ProductList";
 import { ErrorBox, Loading, Notice } from "./ui";
 import { UnfinishedBox } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 import { CHAIN_ID, config } from "../../config";
-import { ApiError } from "../../lib/api";
+import { ApiError, type Catalog } from "../../lib/api";
 import { DAILY_LIMITS, LIMITS, LOAD_WHERE, TWO_PAYMENTS } from "../../lib/batchFacts";
 import {
   BATCH_TAKEN,
@@ -22,7 +23,7 @@ import {
   type RowReport,
   type RowView,
   rowText,
-  SAMPLE_CSV,
+  sampleCsv,
   STATUS_TEXT,
   sendBulk,
   supportsAtomic,
@@ -37,11 +38,14 @@ import { allConfirmed, settleEntry } from "../../lib/payJournal";
 import { proveDeposit } from "../../lib/payProof";
 import { inTime, refreshPayment } from "../../lib/paySend";
 import { useArrived, useStartedPayments } from "../../lib/unfinished";
+import { useNow } from "../../lib/useApi";
 
 const FINAL = new Set(["completed", "partial", "failed"]);
 const FOLLOW_MS = 20_000;
 const CLOSED_BATCH =
   "This batch closed and no complete payment was seen for it. If your wallet still holds the payment, reject it there: do not sign it any more. If money left your wallet for it, contact support with this batch id.";
+const NEW_BATCH =
+  "To order these cards, change a memo in the file and check it again: that makes a new batch.";
 const CLOSED_PAID =
   "The payment of this batch is on chain, but the batch has closed, so this page cannot follow it. Do not pay for the same cards again before you have contacted support with this batch id.";
 
@@ -93,7 +97,9 @@ function RowsTable({ rows }: { rows: RowView[] }) {
         <tbody>
           {rows.map((r) => (
             <tr key={r.row}>
-              <td className="num">{r.row}</td>
+              <td className="num" data-label="Row">
+                {r.row}
+              </td>
               <td>{r.productId ?? "-"}</td>
               <td className="num">{r.amountUsd} USD</td>
               <td
@@ -103,11 +109,18 @@ function RowsTable({ rows }: { rows: RowView[] }) {
               >
                 {r.status === "invalid" && r.reason ? r.reason : rowText(r)}
               </td>
-              <td className="mono">{r.last4 ?? "-"}</td>
-              <td className="mono">{r.supportId ?? "-"}</td>
-              <td>
+              <td className="mono" data-label="Last 4">
+                {r.last4 ?? "-"}
+              </td>
+              <td className="mono" data-label="Support id">
+                {r.supportId ?? "-"}
+              </td>
+              <td className="row-order">
                 {r.orderId && (r.orderStatus === "issued" || r.orderStatus === "fulfilled") ? (
-                  <Link to={`/order/${encodeURIComponent(r.orderId)}`}>
+                  <Link
+                    className={r.orderStatus === "issued" ? "k-button" : "k-button subtle"}
+                    to={`/order/${encodeURIComponent(r.orderId)}`}
+                  >
                     {r.orderStatus === "issued" ? "Load this card" : "See the order"}
                   </Link>
                 ) : (
@@ -122,12 +135,22 @@ function RowsTable({ rows }: { rows: RowView[] }) {
   );
 }
 
-function PaymentLines({ decoded, payment }: { decoded: DecodedBatch; payment: BatchPayment }) {
+function PaymentLines({
+  decoded,
+  payment,
+  toSign,
+}: {
+  decoded: DecodedBatch;
+  payment: BatchPayment;
+  /** The wallet has not been asked for it yet. */
+  toSign: boolean;
+}) {
   const labels = bulkLineLabels(decoded, payment);
   return (
     <table className="decoded">
       <caption>
-        What your wallet will be asked to sign, decoded by this site, one line per call
+        {toSign ? "What your wallet will be asked to sign" : "The payment of this batch"}, decoded
+        by this site, one line per call
       </caption>
       <tbody>
         {decoded.lines.map((l, i) => (
@@ -143,6 +166,37 @@ function PaymentLines({ decoded, payment }: { decoded: DecodedBatch; payment: Ba
         </tr>
       </tbody>
     </table>
+  );
+}
+
+/** What the cards of a built payment still cost once they are issued, as far as the catalogue tells. */
+function LoadCosts({ payment, catalog }: { payment: BatchPayment; catalog: Catalog }) {
+  const { kestrelFeeBps, products } = catalog;
+  let loads = 0n;
+  const unknown = new Set<string>();
+  for (const r of payment.rows) {
+    const p = products.find((x) => x.id === r.productId);
+    if (p && kestrelFeeBps !== undefined)
+      loads += loadEstimate(p, kestrelFeeBps, BigInt(r.amountMicros), r);
+    else unknown.add(r.productId);
+  }
+  if (unknown.size > 0)
+    return (
+      <Notice tone="warn">
+        The second payments cannot be estimated: the card catalogue has no fees for{" "}
+        {[...unknown].join(", ")}. They come on top of the total above.
+      </Notice>
+    );
+  const one = payment.rows.length === 1;
+  return (
+    <Notice>
+      Estimate: loading {one ? "the card" : `all ${payment.rows.length} cards`} later takes about{" "}
+      <strong className="mono">{usdg(loads)}</strong> in{" "}
+      {one ? "a second payment" : "second payments"}, plus the bridge fee
+      {one ? "" : " of each"}. Both payments together: about{" "}
+      <strong className="mono">{usdg(BigInt(payment.total) + loads)}</strong>, plus{" "}
+      {one ? "that bridge fee" : "those bridge fees"}.
+    </Notice>
   );
 }
 
@@ -174,6 +228,9 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
   const { address, chainId, isConnected } = useAccount();
   const catalog = useCatalog();
   const products = catalog.state === "ready" ? catalog.data.products : [];
+  const sample = sampleCsv(products);
+  const now = useNow();
+  const lockEnded = !!payment && msLeft(payment.lockedUntil, now) <= 0;
 
   const allowed = useMemo(
     () =>
@@ -274,10 +331,12 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
 
   // live status while the cards are on their way
   useEffect(() => {
-    if (!org || !batch || (seen !== "seen" && !unfinished) || FINAL.has(batch.status)) return;
+    // a payment that can no longer be signed: the batch closes by itself some time later
+    const wait = seen === "seen" || !!unfinished || lockEnded;
+    if (!org || !batch || !wait || FINAL.has(batch.status)) return;
     const t = setInterval(() => void refresh(batch.batchId).catch(() => undefined), 5000);
     return () => clearInterval(t);
-  }, [org, batch, refresh, unfinished, seen]);
+  }, [org, batch, refresh, unfinished, seen, lockEnded]);
 
   useEffect(() => {
     if (!follow) return;
@@ -303,6 +362,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
     ...new Set(rows.flatMap((r) => (r.status !== "invalid" && r.productId) || [])),
   ];
   const wrongChain = isConnected && chainId !== CHAIN_ID;
+  const toSign = !!canPay && seen === "open" && !unfinished;
 
   const pay = (batchId: string, p: BatchPayment, from: `0x${string}`) =>
     run("pay", async () => {
@@ -343,6 +403,18 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
           Columns: product, amount (USD), recipient_email, and optionally memo, cost_center and
           region. At most {LIMITS.batchRows} rows and 256 KB per file. {DAILY_LIMITS}
         </p>
+        {products.length > 0 && (
+          <>
+            <p className="muted">What to write as the product:</p>
+            <ul className="plain small">
+              {products.map((p) => (
+                <li key={p.id}>
+                  <span className="mono">{p.id}</span> for {cardName(p.id, p.network)}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </div>
 
       {!config.feeSafe && <Notice tone="error">{NO_FEE_SAFE}.</Notice>}
@@ -426,7 +498,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
               rows={8}
               value={csv}
               onChange={(e) => setCsv(e.target.value)}
-              placeholder={SAMPLE_CSV}
+              placeholder={sample}
               spellCheck={false}
             />
           </label>
@@ -438,7 +510,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
             >
               {busy === "upload" ? "Checking rows…" : "Check rows"}
             </button>
-            <button type="button" className="k-button subtle" onClick={() => setCsv(SAMPLE_CSV)}>
+            <button type="button" className="k-button subtle" onClick={() => setCsv(sample)}>
               Use the example
             </button>
           </div>
@@ -522,7 +594,13 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                 <Notice tone="warn">Fix the rows the report marks and check the file again.</Notice>
               )}
 
-              {canPay && !payment && !unfinished && !isConnected && <WalletButton />}
+              {payment && toSign && !lockEnded && !isConnected && (
+                <p>
+                  The payment is built. To see it and sign it, connect the wallet it was built for:{" "}
+                  <span className="mono">{payment.payer}</span>
+                </p>
+              )}
+              {canPay && !unfinished && !isConnected && !lockEnded && <WalletButton />}
               {canPay && !payment && !unfinished && (
                 <button
                   type="button"
@@ -541,6 +619,9 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                       if (!address) return;
                       const atomic = await supportsAtomic(address, CHAIN_ID);
                       setBuilt(await bulkApi.pay(org, batch.batchId, address, atomic));
+                      // the rows have their orders now; the payment is good even if this answer is not, so it
+                      // is not waited for: the price lock is running
+                      void refresh(batch.batchId).catch(() => undefined);
                     })
                   }
                 >
@@ -555,18 +636,35 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
               )}
               {payment && decoded && !(decoded instanceof Error) && (
                 <>
-                  <PaymentLines decoded={decoded} payment={payment} />
-                  {canPay && seen === "open" && !unfinished && address && (
-                    <button
-                      type="button"
-                      className="k-button live-block"
-                      disabled={busy !== null || wrongChain || catalog.state !== "ready"}
-                      onClick={() => void pay(batch.batchId, payment, address)}
-                    >
-                      Sign and pay {usdg(decoded.totalOut)}
-                    </button>
+                  <PaymentLines decoded={decoded} payment={payment} toSign={toSign && !lockEnded} />
+                  {toSign && !lockEnded && catalog.state === "ready" && (
+                    <LoadCosts payment={payment} catalog={catalog.data} />
                   )}
                 </>
+              )}
+              {payment && toSign && (
+                <LockCountdown
+                  until={payment.lockedUntil}
+                  asset="USDG"
+                  ended={`This payment can no longer be signed. ${NEW_BATCH}`}
+                />
+              )}
+              {payment && decoded && !(decoded instanceof Error) && toSign && address && (
+                <button
+                  type="button"
+                  className="k-button live-block"
+                  disabled={busy !== null || wrongChain || catalog.state !== "ready" || lockEnded}
+                  onClick={() => void pay(batch.batchId, payment, address)}
+                >
+                  Sign and pay {usdg(decoded.totalOut)}
+                </button>
+              )}
+              {seen === "closed" && !unfinished && (
+                <Notice tone="warn">
+                  This batch closed and no payment was seen for it. If money left your wallet for
+                  it, do not order these cards again: contact support with this batch id. If not:{" "}
+                  {NEW_BATCH}
+                </Notice>
               )}
               {unfinished && seen !== "seen" && !(seen === "closed" && unfinished.settled) && (
                 <UnfinishedBox

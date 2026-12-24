@@ -19,7 +19,7 @@ import { linkedLoad } from "../../lib/linkedLoad";
 import { inJournal } from "../../lib/payJournal";
 import { blocking, useArrived, useStartedPayments } from "../../lib/unfinished";
 import { useApi, useNow } from "../../lib/useApi";
-import { AmountChips, CardRules } from "./BuyParts";
+import { AmountChips, CardRules, loadEstimate } from "./BuyParts";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
 import { FeeTable } from "./FeeTable";
@@ -139,10 +139,25 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
     "ok" in decode &&
     holdsLess(asset === "ETH" ? ethBal.data?.value : usdgBal.data, decode.ok.totalOut);
   const est = card.topupEstimate;
+  const product =
+    catalog.state === "ready"
+      ? catalog.data.products.find((p) => p.id === card.productId)
+      : undefined;
+  const feeBps = catalog.state === "ready" ? catalog.data.kestrelFeeBps : undefined;
+  // the fee that came with the card's own payment counts toward the first load only
+  const need =
+    product && feeBps !== undefined && loadMicros
+      ? loadEstimate(product, feeBps, loadMicros, {
+          providerFeeMicros: card.fees.providerFeeMicros,
+          kestrelFeeMicros: (t.credited ?? 0) > 0 ? "0" : card.fees.kestrelFeeMicros,
+        })
+      : null;
   // The card stays open for loads: the payer can load it whenever the card order is issued or fulfilled and no load
   // payment is in progress. The API answers with the daily cap message when a load would pass a cap.
   const status = card.progress?.status ?? card.status;
   const latestOpen = !!t.latest && OPEN_LOAD.has(t.latest.status);
+  // what a load costs is said while one can still be made, not while the last one is on its way
+  const costs = !leg && status !== "review" && !latestOpen;
   const due = t.available ?? ((status === "issued" || status === "fulfilled") && !latestOpen);
 
   async function build() {
@@ -275,11 +290,21 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
               : "The card can be loaded once it is issued."}
         </p>
       )}
-      {est && !leg && status !== "review" && (
+      {/* it is about the first load, of the face value */}
+      {est && costs && status !== "fulfilled" && (
         <p className="small muted">
           Expected: about {usd(est.providerMicros)} to the Provider for the{" "}
           {usd(card.fees.cardMicros)} balance, plus a Kestrel fee of {usd(est.kestrelFeeMicros)} and
           the bridge fee. The exact figures are shown before you sign.
+        </p>
+      )}
+      {costs && (
+        <p>
+          Loading is paid in USDG on Robinhood Chain, also when the card was paid with ETH. The
+          wallet needs{" "}
+          {need !== null
+            ? `about ${usdg(need)} plus the bridge fee.`
+            : "the amount you load, plus the Provider, Kestrel and bridge fees."}
         </p>
       )}
       {due && !isConnected && <WalletButton />}
@@ -312,9 +337,7 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
         <ErrorBox error={catalog.error} retry={catalog.reload} />
       )}
       {/* a card type that has left the catalogue has no rules to show: its owner is warned and can still load it */}
-      {(due || leg) && catalog.state === "ready" && (
-        <CardRules product={catalog.data.products.find((p) => p.id === card.productId)} />
-      )}
+      {(due || leg) && catalog.state === "ready" && <CardRules product={product} />}
       {due && isConnected && !leg && (
         <button
           type="button"

@@ -32,14 +32,22 @@ export const JOBS = {
 
 /** Job scheduler ids per queue (the pre-split ids on `orders` are removed at boot). */
 export const SCHEDULERS = {
-  money: ['money-sweep', 'money-provider-events', 'settlement-reconcile', 'settlement-relay-refunds'],
+  money: [
+    'money-sweep',
+    'money-provider-events',
+    'settlement-reconcile',
+    'settlement-relay-refunds',
+    'settlement-forget-emails',
+    'settlement-late-payments',
+  ],
   webhooks: ['webhooks-sweep'],
   topups: ['topups-poll'],
 } as const;
 
 /**
- * Statuses the sweep keeps moving (review is left for the owner, but settlement/jobs.ts rechecks an unread invoice and
- * a top-up credited late). An `issued` card order has no deadline, so it is not
+ * Statuses the sweep keeps moving (an expired order moves only on a late payment, late.ts; review is left for the
+ * owner, but settlement/jobs.ts rechecks an unread invoice and a top-up credited late). An `issued` card order has no
+ * deadline, so it is not
  * swept for ever: its top-up moves it on (advance.ts stepPaidTopup), and the sweep picks up only an issued card order
  * whose top-up is already fulfilled (a crash between the two moves).
  */

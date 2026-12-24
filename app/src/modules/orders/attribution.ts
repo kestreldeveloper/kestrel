@@ -59,6 +59,8 @@ export type MatchResult =
         | 'contract_receipt_mismatch';
       /** Set when every row's deposit was found but the fee was not (a fee hint may still be missing). */
       depositsFound?: boolean;
+      /** With depositsFound: the claims of those deposits (no fee), for a payment made after the order expired. */
+      claims?: ClaimSpec[];
     };
 
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -299,7 +301,7 @@ export function matchPayment(
             t.args.value === x.fee.amount &&
             !taken(t.transactionHash, t.logIndex),
         );
-        if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true };
+        if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true, claims };
         claims.push({
           txHash: fee.transactionHash.toLowerCase(),
           logIndex: fee.logIndex,
@@ -340,7 +342,7 @@ export function matchPayment(
         s.tx.input === '0x' &&
         !taken(s.hash, -1),
     );
-    if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true };
+    if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true, claims };
     claims.push({
       txHash: fee.hash.toLowerCase(),
       logIndex: -1,
@@ -370,7 +372,7 @@ export function matchPayment(
   const fee =
     fees.find((t) => depositTxs.has(t.transactionHash.toLowerCase())) ??
     fees.find((t) => !allDepositTxs.has(t.transactionHash.toLowerCase()));
-  if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true };
+  if (!fee) return { ok: false, reason: 'no_fee_transfer', depositsFound: true, claims };
   claims.push({
     txHash: fee.transactionHash.toLowerCase(),
     logIndex: fee.logIndex,

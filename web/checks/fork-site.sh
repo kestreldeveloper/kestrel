@@ -4,6 +4,7 @@
 #
 #   bash web/checks/fork-site.sh           # start everything and leave it running until Ctrl-C
 #   bash web/checks/fork-site.sh --test    # start everything, run web/checks/purchase.cjs, stop
+#   bash web/checks/fork-site.sh --bulk    # start everything, run web/checks/bulk.cjs, stop
 #
 # What runs: anvil on a copy of chain 4663 at the latest block (the real USDG, Relay depository, Safe and price feed),
 # the contracts deployed by Deploy.s.sol, Postgres, Redis, the real API and worker processes (app/src/bin), and the
@@ -73,6 +74,7 @@ export NODE_ENV=development LOG_LEVEL=warn CHAIN_ID=4663 RPC_URLS="$FORK_URL" PU
   PROVIDER_MODE=live PROVIDER_LIVE_WRITES=true PROVIDER_BASE_URL='' PROVIDER_API_KEY="$key" PROVIDER_API_SECRET="$sec" \
   PROVIDER_WEBHOOK_SECRET="$hook" MAIL_API_KEY="local-only" MAIL_FROM="Kestrel <cards@kestrel.test>" \
   BATCH_EMAIL_KEY="$email_key" CARD_LINK_ORIGIN="$site" WEB_ORIGINS="$site" \
+  AUTH_ORIGINS="$site" WEBAUTHN_RP_ID=localhost \
   SPONSOR_ENABLED=false ALERT_WEBHOOK_URL='' TELEGRAM_BOT_TOKEN='' BUNDLER_URL='' RECEIPT_ANCHOR_ADDRESS='' \
   ETH_PRICE_MAX_AGE_SEC=86400 PROVIDER_RATE_PER_MIN=240 IZIPAY_DAILY_SHARE_NET_PCT=100 IZIPAY_DAILY_SHARE_NET48_PCT=100 \
   STANDIN_URL="$standins" STANDIN_PORT="$FORK_SITE_STANDIN_PORT" PROVIDER_API_KEY_COPY="$key" \
@@ -116,9 +118,10 @@ kill -0 "$worker" 2>/dev/null || { tail -30 "$logs/worker.log"; die "the worker 
 
 export SITE_URL="$site" API_URL="$api" STANDIN_URL="$standins" FORK_URL SITE_STACK_FILE="$stack"
 read -r -a args <<<"${FORK_SITE_ARGS:-}"
-if [ "${args[0]:-}" = "--test" ]; then
+if [ "${args[0]:-}" = "--test" ] || [ "${args[0]:-}" = "--bulk" ]; then
+  check=purchase; [ "${args[0]}" = "--bulk" ] && check=bulk
   # not exec: the exit code must pass through the cleanup
-  node checks/purchase.cjs "${args[@]:1}" &
+  node "checks/$check.cjs" "${args[@]:1}" &
   test_pid=$!
   pids+=("$test_pid")
   code=0

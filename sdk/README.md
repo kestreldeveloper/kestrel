@@ -8,7 +8,7 @@ Python SDK (`sdk-python/`) runs a port of it that answers every shared test vect
 import { Kestrel, verifyCardTopup, verifyOrder, verifyTopup } from 'kestrel-cards-sdk';
 
 const k = new Kestrel({ baseUrl: 'https://api.example' });
-const order = await k.quote({ buyer, productId: 'visa-us-virtual', amountUsd: '50', recipientEmail: 'pay@acme.co' });
+const order = await k.quote({ buyer, productId: 'visa_online', amountUsd: '50', recipientEmail: 'pay@acme.co' });
 // pin what you asked for: the card amount (USD micros) and the asset. The fee is held to KESTREL_FEE_BPS (150 bps).
 const lines = verifyOrder(order, buyer, feeSafe, { cardMicros: 50_000_000n, asset: 'USDG' }); // throws DecodeRefused
 // keep order.depositId; when you fetch the order again, pass it so the deposit cannot move to another Relay order:

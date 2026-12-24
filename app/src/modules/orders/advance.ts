@@ -1,4 +1,4 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { decodeFunctionData, type Hex } from 'viem';
 import { config } from '../../config';
 import { type DbOrTx, getDb } from '../../db/client';
@@ -15,6 +15,7 @@ import { type CardProvider, getProvider, orderInvoiceState, ProviderError } from
 import { type RelayRequestState, relayRequestStatus } from '../relay/client';
 import { type LogReader, poolLogReader, recentLogs } from '../relay/logs';
 import {
+  type ClaimSpec,
   depositEvents,
   ERC20_DEPOSIT_TOPIC,
   type ExpectRow,
@@ -26,6 +27,16 @@ import {
   type Sent,
 } from './attribution';
 import { type ReceiptReader, readLoose } from './landed';
+import {
+  heldPayment,
+  holdPayment,
+  LATE_REASON,
+  lateLagBlocks,
+  lateSettings,
+  markTold,
+  releasePayment,
+  wasTold,
+} from './late';
 import {
   ClaimConflict,
   claimsOnTxs,
@@ -44,6 +55,8 @@ import {
   getOpenBuiltOp,
   getOrder,
   insertCard,
+  isUniqueViolation,
+  ledgerRefs,
   listBatchOrders,
   listByStatus,
   type OrderRow,
@@ -108,6 +121,7 @@ hintSettings.now = () => orderDeps.now();
 
 export type ReviewReason =
   | 'landed_after_expiry'
+  | typeof LATE_REASON
   | 'paid_without_landed_payment'
   | 'deposit_without_fee'
   | 'submitted_tx_missing_after_expiry'
@@ -130,13 +144,34 @@ async function toReview(order: OrderRow, reason: ReviewReason, detail: Record<st
 }
 
 /** One key per order and reason: the once-an-hour marker (lib/alerts.ts) must not swallow a new reason. */
-const alertReview = (order: OrderRow, reason: ReviewReason, supportId: string | null) =>
+const alertReview = (
+  order: OrderRow,
+  reason: ReviewReason,
+  supportId: string | null,
+  more: Record<string, unknown> = {},
+) =>
   orderDeps.alert(`order-review:${order.id}:${reason}`, 'critical', 'Order needs review: do not pay again.', {
     orderId: order.id,
     supportId,
     reason,
     relayRequestId: order.relayRequestId,
+    ...more,
   });
+
+/** What the alert of a late payment says when only its deposit was found: a refund of it leaves the fee out. */
+const noFeeNote = (o: OrderRow) => ({
+  feeFound: false,
+  feeNote: `The deposit was found without its Kestrel fee, so a refund covers the deposit only.${o.batchId ? '' : ' If the buyer sent the fee, attach it before you refund: refund-review.ts --attach-payment <order id> --tx <fee hash> --reason "<text>".'}`,
+});
+
+/** The alert of a payment that came after its order expired: `row` is the order in review. */
+export async function alertLate(row: OrderRow) {
+  const noFee = row.kestrelFeeMicros > 0n && !(await ledgerRefs(row.id)).has('fee');
+  return alertReview(row, LATE_REASON, row.supportId, {
+    txHash: row.txHash,
+    ...(noFee ? noFeeNote(row) : {}),
+  });
+}
 
 /** USD micros of the Relay deposit (for ETH, priced at the order's Chainlink price). */
 const depositUsd = (o: OrderRow) => o.totalMicros - o.kestrelFeeMicros;
@@ -173,8 +208,8 @@ export function contractOrderHash(
 
 const ageSec = (since: Date | null) => (since ? (orderDeps.now() - since.getTime()) / 1000 : 0);
 
-/** Ledger rows when a payment lands: the deposit into Relay and the Kestrel fee, both from the buyer. */
-async function postLanded(tx: DbOrTx, order: OrderRow, op: BuiltOpRow): Promise<void> {
+/** Ledger rows when a payment lands: the deposit into Relay and the Kestrel fee (when claimed), both from the buyer. */
+async function postLanded(tx: DbOrTx, order: OrderRow, op: BuiltOpRow, withFee: boolean): Promise<void> {
   await postLedger(tx, {
     ref: `deposit:${order.id}`,
     orderId: order.id,
@@ -185,7 +220,7 @@ async function postLanded(tx: DbOrTx, order: OrderRow, op: BuiltOpRow): Promise<
     assetAmt: order.amountIn,
     asset: order.payWith,
   });
-  if (op.feeAmount > 0n)
+  if (withFee && op.feeAmount > 0n)
     await postLedger(tx, {
       ref: `fee:${order.id}`,
       orderId: order.id,
@@ -220,21 +255,31 @@ type Found = {
   /** Live hints whose transaction is not on chain yet. */
   pendingHints: number;
   scanError: boolean;
+  /** `late` only: one of those transactions could not be read in full. */
+  unread?: boolean;
 };
 
 /**
  * Looks for the payment: reported hints first, then (past the grace time) the worker's own eth_getLogs search for the
  * deposit ids over a small recent window. Hints never decide anything: they only add places to look.
+ * `late` (an expired order): the transactions late.ts found, read first; its search covers the deposits, so only a USDG
+ * fee sent on its own is searched for here, around the block of its deposit.
  */
 async function findPayment(
   target: Target,
   x: PaymentExpect,
-  o: { createdAt: Date; legacy: (string | null)[]; blocks?: number; own?: string | null },
+  o: { createdAt: Date; legacy: (string | null)[]; blocks?: number; own?: string | null; late?: string[] },
 ): Promise<Found> {
   const reader = orderDeps.receipts();
   // MON-L3: the buyer's own source (who asked for the order or batch) is read first
   const hints = await liveHints(target, undefined, o.own);
-  const hashes = [...new Set([...hints.map((h) => h.txHash), ...o.legacy.filter((h): h is string => !!h)])]
+  const hashes = [
+    ...new Set([
+      ...(o.late ?? []),
+      ...hints.map((h) => h.txHash),
+      ...o.legacy.filter((h): h is string => !!h),
+    ]),
+  ]
     .map((h) => h.toLowerCase())
     .slice(0, 10);
   const read = await Promise.all(hashes.map((h) => readLoose(reader, h as Hex)));
@@ -271,28 +316,29 @@ async function findPayment(
   };
   let match = sent.length ? await judge() : null;
   let scanError = false;
-  if (!match?.ok && ageSec(o.createdAt) >= orderSettings.scanGraceSec()) {
+  const paid = o.late && match && !match.ok ? match.claims : undefined;
+  if (!match?.ok && (o.late ? !!paid : ageSec(o.createdAt) >= orderSettings.scanGraceSec())) {
     try {
       const logs = orderDeps.logs();
       const now = orderDeps.now();
-      const found = new Set<string>();
+      const found = new Set<string>(paid?.map((c) => c.txHash));
       const blocks = o.blocks ?? orderSettings.scanBlocks();
-      const deposits = await recentLogs(
-        logs,
-        { address: [...x.allowedDepositories], topics: [[ERC20_DEPOSIT_TOPIC, NATIVE_DEPOSIT_TOPIC]] },
-        blocks,
-        now,
-      );
+      const deposits = paid
+        ? []
+        : await recentLogs(
+            logs,
+            { address: [...x.allowedDepositories], topics: [[ERC20_DEPOSIT_TOPIC, NATIVE_DEPOSIT_TOPIC]] },
+            blocks,
+            now,
+          );
       for (const e of depositEvents(deposits, x.allowedDepositories))
         if (ids.has(e.id) && eqAddr(e.from, x.payer)) found.add(e.txHash);
       // a USDG fee sent on its own (the wallet ran the calls one by one): Transfer(payer -> fee Safe) is indexed
       if (x.asset === 'USDG' && x.fee.amount > 0n && found.size) {
-        const fees = await recentLogs(
-          logs,
-          { address: x.usdg, topics: feeTransferTopics(x.payer, x.fee.to) },
-          blocks,
-          now,
-        );
+        const q = { address: x.usdg, topics: feeTransferTopics(x.payer, x.fee.to) };
+        const fees = paid
+          ? await logs.getLogs({ ...q, ...(await aroundBlocks(logs, paid)) })
+          : await recentLogs(logs, q, blocks, now);
         for (const l of fees.slice(-20)) found.add(l.transactionHash.toLowerCase());
       }
       const fresh = [...found].filter((h) => !fromHints.has(h)).slice(0, 20);
@@ -307,7 +353,24 @@ async function findPayment(
       logger.warn({ err: (e as Error).message, target }, 'payment search failed; will retry');
     }
   }
-  return { match, fromHints, pendingHints, scanError };
+  const unread = hashes.some((h, i) => o.late?.includes(h) && !read[i]?.tx);
+  return { match, fromHints, pendingHints, scanError, unread };
+}
+
+/** Where the fee of a late deposit is searched: from the usual window before it to one search range after it. */
+async function aroundBlocks(logs: LogReader, claims: ClaimSpec[]) {
+  const oldest = claims.map((c) => c.block).sort((a, b) => (a < b ? -1 : 1))[0] ?? 0n;
+  const before = BigInt(orderSettings.scanBlocks());
+  let toBlock = newestBlock(claims) + BigInt(lateSettings.chunkBlocks);
+  const head = await logs.getBlockNumber();
+  if (toBlock > head) toBlock = head;
+  return { fromBlock: oldest > before ? oldest - before : 0n, toBlock };
+}
+
+function newestBlock(claims: ClaimSpec[]): bigint {
+  let block = 0n; // bigint: Math.max does not apply
+  for (const c of claims) if (c.block > block) block = c.block;
+  return block;
 }
 
 const eqAddr = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -331,6 +394,49 @@ async function countPayment(order: OrderRow): Promise<PaymentCount | null> {
   }
 }
 
+/** The order's own deposit and fee transactions among the claims of its payment (a batch: one fee for every row). */
+function ownTxs(orderId: string, claims: ClaimSpec[]) {
+  const mine = claims.filter((c) => c.orderId === orderId || (c.kind === 'fee' && c.orderId === null));
+  return {
+    depositTx: mine.find((c) => c.kind === 'deposit')?.txHash ?? (claims[0]?.txHash as string),
+    feeTx: mine.find((c) => c.kind === 'fee')?.txHash ?? null,
+  };
+}
+
+/** Writes a matched payment inside the move's transaction: claims, the display hashes and the ledger. */
+export async function recordPayment(
+  tx: DbOrTx,
+  order: OrderRow,
+  op: BuiltOpRow,
+  p: { claims: ClaimSpec[]; path: 'batch' | 'contract'; source: 'hint' | 'logs' | 'owner' },
+): Promise<void> {
+  const { depositTx, feeTx } = ownTxs(order.id, p.claims);
+  await insertClaims(tx, p.claims, {
+    chainId: orderSettings.chainId(),
+    asset: order.payWith,
+    source: p.source,
+    batchId: order.batchId,
+  });
+  await tx
+    .update(builtOps)
+    .set({
+      payPath: order.batchId ? 'batch' : p.path,
+      txHash: depositTx,
+      feeTxHash: feeTx === depositTx ? null : feeTx,
+      txState: 'landed',
+      txReason: null,
+    })
+    .where(eq(builtOps.id, op.id));
+  await postLanded(tx, order, op, feeTx !== null || op.feeAmount === 0n);
+}
+
+const alertClaimConflict = (orderId: string, e: ClaimConflict) =>
+  orderDeps.alert(`order-claim-conflict:${orderId}`, 'critical', 'A payment log is already claimed.', {
+    orderId,
+    txHash: e.txHash,
+    logIndex: e.logIndex,
+  });
+
 /**
  * Lands the order on a match: claims, ledger and the display hashes, all in the landed transaction. A claim already
  * held by another order or batch rolls it back (alert; the order stays built).
@@ -343,9 +449,7 @@ async function land(
   batchId: string | null,
 ): Promise<OrderRow | null> {
   const source = m.txHashes.every((h) => found.fromHints.has(h)) ? 'hint' : 'logs';
-  const mine = m.claims.filter((c) => c.orderId === order.id || (c.kind === 'fee' && c.orderId === null));
-  const depositTx = mine.find((c) => c.kind === 'deposit')?.txHash ?? (m.txHashes[0] as string);
-  const feeTx = mine.find((c) => c.kind === 'fee')?.txHash ?? null;
+  const { depositTx, feeTx } = ownTxs(order.id, m.claims);
   try {
     const landed = await transition(order.id, 'built', 'landed', {
       actor: 'worker',
@@ -358,25 +462,7 @@ async function land(
         source,
         ...(batchId ? { batchId } : {}),
       },
-      also: async (tx) => {
-        await insertClaims(tx, m.claims, {
-          chainId: orderSettings.chainId(),
-          asset: order.payWith,
-          source,
-          batchId,
-        });
-        await tx
-          .update(builtOps)
-          .set({
-            payPath: batchId ? 'batch' : m.path,
-            txHash: depositTx,
-            feeTxHash: feeTx === depositTx ? null : feeTx,
-            txState: 'landed',
-            txReason: null,
-          })
-          .where(eq(builtOps.id, op.id));
-        await postLanded(tx, order, op);
-      },
+      also: (tx) => recordPayment(tx, order, op, { claims: m.claims, path: m.path, source }),
     });
     // a top-up payment is the same card's face value: the card was counted when its first payment landed
     const counted = order.leg === 'topup' ? 'counted' : await countPayment(landed);
@@ -388,16 +474,7 @@ async function land(
     return landed;
   } catch (e) {
     if (!(e instanceof ClaimConflict)) throw e;
-    await orderDeps.alert(
-      `order-claim-conflict:${order.id}`,
-      'critical',
-      'A payment log is already claimed.',
-      {
-        orderId: order.id,
-        txHash: e.txHash,
-        logIndex: e.logIndex,
-      },
-    );
+    await alertClaimConflict(order.id, e);
     return null;
   }
 }
@@ -470,6 +547,44 @@ async function noPayment(order: OrderRow, found: Found, final: FinalSearch | nul
   });
 }
 
+/** What pays a bulk batch: every row's deposit and the one summed fee. Null when a stored payment is unreadable. */
+async function batchExpect(
+  order: OrderRow,
+  op: BuiltOpRow,
+  payFee: bigint | null,
+): Promise<PaymentExpect | null> {
+  const siblings = await listBatchOrders(order.batchId as string);
+  const ops = await getDb()
+    .select()
+    .from(builtOps)
+    .where(
+      inArray(
+        builtOps.orderId,
+        siblings.map((o) => o.id),
+      ),
+    );
+  const rows: ExpectRow[] = [];
+  let fee = 0n;
+  for (const o of siblings) {
+    // every row's op, open or not: a sibling may already have landed and moved on
+    const rowOp = o.id === order.id ? op : ops.find((x) => x.orderId === o.id);
+    const id = rowOp ? depositIdOf(rowOp) : null;
+    if (!rowOp || !id) return null;
+    rows.push({ orderId: o.id, depositId: id, depository: rowOp.depository, amount: rowOp.amountIn });
+    fee += rowOp.feeAmount;
+  }
+  if (payFee !== null && fee !== payFee) return null;
+  return {
+    chainId: orderSettings.chainId(),
+    payer: order.payerAddress,
+    asset: 'USDG',
+    usdg: orderSettings.usdg(),
+    rows,
+    fee: { amount: fee, to: op.feeRecipient },
+    allowedDepositories: orderSettings.allowedDepositories(),
+  };
+}
+
 /**
  * built, one row of a bulk batch: the batch's ONE payment covers every row, so the matcher runs on the whole batch
  * (every row's deposit by id, the summed fee) and each row lands on its own once that passes, sharing the claims.
@@ -486,38 +601,9 @@ async function stepBuiltBatch(order: OrderRow, op: BuiltOpRow): Promise<OrderRow
     .from(batches)
     .where(eq(batches.id, batchId));
   if (!batch) return null;
-  const siblings = await listBatchOrders(batchId);
-  const ops = await getDb()
-    .select()
-    .from(builtOps)
-    .where(
-      inArray(
-        builtOps.orderId,
-        siblings.map((o) => o.id),
-      ),
-    );
-  const rows: ExpectRow[] = [];
-  let fee = 0n;
-  for (const o of siblings) {
-    // every row's op, open or not: a sibling may already have landed and moved on
-    const rowOp = o.id === order.id ? op : ops.find((x) => x.orderId === o.id);
-    const id = rowOp ? depositIdOf(rowOp) : null;
-    if (!rowOp || !id)
-      return noPayment(order, { match: null, fromHints: new Set(), pendingHints: 0, scanError: false }, null);
-    rows.push({ orderId: o.id, depositId: id, depository: rowOp.depository, amount: rowOp.amountIn });
-    fee += rowOp.feeAmount;
-  }
-  if (batch.payFee !== null && fee !== batch.payFee)
+  const x = await batchExpect(order, op, batch.payFee);
+  if (!x)
     return noPayment(order, { match: null, fromHints: new Set(), pendingHints: 0, scanError: false }, null);
-  const x: PaymentExpect = {
-    chainId: orderSettings.chainId(),
-    payer: order.payerAddress,
-    asset: 'USDG',
-    usdg: orderSettings.usdg(),
-    rows,
-    fee: { amount: fee, to: op.feeRecipient },
-    allowedDepositories: orderSettings.allowedDepositories(),
-  };
   const where = {
     createdAt: order.createdAt,
     legacy: [batch.payTxHash, batch.payFeeTxHash],
@@ -531,17 +617,13 @@ async function stepBuiltBatch(order: OrderRow, op: BuiltOpRow): Promise<OrderRow
   });
 }
 
-/** built: find the order's own payment on chain (hints first, then the worker's own search), else expiry. */
-async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
-  const op = await getOpenBuiltOp(order.id);
-  if (!op) return null;
-  if (order.batchId) return stepBuiltBatch(order, op);
+/** What pays a single order: its own deposit and fee, on any pay path. Null when the stored payment is unreadable. */
+export function orderExpect(order: OrderRow, op: BuiltOpRow): PaymentExpect | null {
   const depositId = depositIdOf(op);
-  const empty: Found = { match: null, fromHints: new Set(), pendingHints: 0, scanError: false };
-  if (!depositId) return noPayment(order, empty, null);
+  if (!depositId) return null;
   const checkout = orderSettings.checkout();
   const rebuilt = order.payWith === 'USDG' && checkout ? contractOrderHash(order, op) : null;
-  const x: PaymentExpect = {
+  return {
     chainId: orderSettings.chainId(),
     payer: order.payerAddress,
     asset: order.payWith,
@@ -551,6 +633,16 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
     contract: rebuilt ? { checkout, orderHash: rebuilt.orderHash } : null,
     allowedDepositories: orderSettings.allowedDepositories(),
   };
+}
+
+/** built: find the order's own payment on chain (hints first, then the worker's own search), else expiry. */
+async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
+  const op = await getOpenBuiltOp(order.id);
+  if (!op) return null;
+  if (order.batchId) return stepBuiltBatch(order, op);
+  const empty: Found = { match: null, fromHints: new Set(), pendingHints: 0, scanError: false };
+  const x = orderExpect(order, op);
+  if (!x) return noPayment(order, empty, null);
   const where = { createdAt: order.createdAt, legacy: [op.txHash, op.feeTxHash], own: order.clientSource };
   const found = await findPayment({ orderId: order.id }, x, where);
   if (found.match?.ok) return land(order, op, found.match, found, null);
@@ -562,6 +654,122 @@ async function stepBuilt(order: OrderRow): Promise<OrderRow | null> {
   return noPayment(order, found, {
     search: () => findPayment({ orderId: order.id }, x, { ...where, blocks: lifeBlocks(order) }),
     land: (f) => (f.match?.ok ? land(order, op, f.match, f, null) : Promise.resolve(null)),
+  });
+}
+
+/** An expired order's stored payment (its op is closed) and what would pay it; a bulk row: the whole batch's. */
+export async function lateExpect(order: OrderRow): Promise<{ op: BuiltOpRow; x: PaymentExpect } | null> {
+  const [op] = await getDb()
+    .select()
+    .from(builtOps)
+    .where(eq(builtOps.orderId, order.id))
+    .orderBy(desc(builtOps.id))
+    .limit(1);
+  if (!op) return null;
+  let x: PaymentExpect | null;
+  if (order.batchId) {
+    const [batch] = await getDb()
+      .select({ payFee: batches.payFee })
+      .from(batches)
+      .where(eq(batches.id, order.batchId));
+    x = batch ? await batchExpect(order, op, batch.payFee) : null;
+  } else x = orderExpect(order, op);
+  return x && { op, x };
+}
+
+/**
+ * Moves an expired order to review on its own payment, matched on chain, with its claims and ledger rows, so the usual
+ * refund rules apply (refund.ts, relay-refund.ts). Never further: the Provider invoice is over. One alert per order.
+ * Null when it cannot move now: a log is claimed elsewhere, or another load of the same card is open (the database
+ * keeps one open load per card). The payment then stays held, and late.ts repeats this until that load has ended.
+ */
+export async function lateReview(
+  order: OrderRow,
+  op: BuiltOpRow,
+  p: Parameters<typeof recordPayment>[3],
+  detail: Record<string, unknown> = {},
+): Promise<OrderRow | null> {
+  const { depositTx, feeTx } = ownTxs(order.id, p.claims);
+  let row: OrderRow;
+  try {
+    row = await transition(order.id, 'expired', 'review', {
+      actor: p.source === 'owner' ? 'owner' : 'worker',
+      reason: LATE_REASON,
+      proof: { latePayment: true },
+      patch: { txHash: depositTx },
+      detail: {
+        txHash: depositTx,
+        feeTxHash: feeTx,
+        block: newestBlock(p.claims).toString(),
+        path: order.batchId ? 'batch' : p.path,
+        source: p.source,
+        ...(order.batchId ? { batchId: order.batchId } : {}),
+        ...detail,
+      },
+      also: (tx) => recordPayment(tx, order, op, p),
+    });
+  } catch (e) {
+    if (e instanceof ClaimConflict) {
+      await alertClaimConflict(order.id, e);
+      return null;
+    }
+    if (order.leg !== 'topup' || !isUniqueViolation(e)) throw e;
+    await holdPayment(
+      order.id,
+      p.claims.map((c) => c.txHash),
+    );
+    if (!(await wasTold(order.id))) {
+      await alertReview(order, LATE_REASON, order.supportId, {
+        txHash: depositTx,
+        note: 'Another load of this card is open. This order goes to review when that one has ended.',
+        ...(feeTx === null && order.kestrelFeeMicros > 0n ? noFeeNote(order) : {}),
+      });
+      await markTold(order.id);
+    }
+    return null;
+  }
+  if (!(await wasTold(order.id))) await alertLate(row);
+  await releasePayment(order.id, await heldPayment(order.id));
+  return row;
+}
+
+/**
+ * expired: only a payment of this order that is on chain moves it (to review). Where to look comes from late.ts and from
+ * reported hashes; the matcher decides as for any payment. A deposit whose fee is not found is taken in without the
+ * fee once the fee had time to be mined; the owner can attach the fee later (owner.ts attachPayment).
+ */
+async function stepExpired(order: OrderRow): Promise<OrderRow | null> {
+  const target: Target = order.batchId ? { batchId: order.batchId } : { orderId: order.id };
+  // eight a run: the ones that turn out not to be its payment make room for the rest
+  const late = (await heldPayment(order.id)).slice(0, 8);
+  if (!late.length && !(await liveHints(target)).length) return null;
+  const pay = await lateExpect(order);
+  if (!pay) return null;
+  const found = await findPayment(target, pay.x, {
+    createdAt: order.createdAt,
+    legacy: [],
+    own: order.clientSource,
+    late,
+  });
+  const m = found.match;
+  if (!m?.claims) {
+    // read in full and not this order's payment
+    if (late.length && !found.unread) await releasePayment(order.id, late);
+    return null;
+  }
+  // kept first, so a stop at any point from here on is picked up by the next run
+  await holdPayment(
+    order.id,
+    m.claims.map((c) => c.txHash),
+  );
+  if (!m.ok) {
+    if (found.scanError || found.unread) return null;
+    if (newestBlock(m.claims) > (await orderDeps.logs().getBlockNumber()) - lateLagBlocks()) return null;
+  }
+  return lateReview(order, pay.op, {
+    claims: m.claims,
+    path: m.ok ? m.path : 'batch',
+    source: m.claims.every((c) => found.fromHints.has(c.txHash)) && !late.length ? 'hint' : 'logs',
   });
 }
 
@@ -857,6 +1065,7 @@ export async function recheckReviews(): Promise<{ checked: number; moved: number
 
 const STEPS: Partial<Record<OrderStatus, (o: OrderRow) => Promise<OrderRow | null>>> = {
   built: stepBuilt,
+  expired: stepExpired,
   landed: stepLanded,
   bridged: stepBridged,
   paid: stepPaid,

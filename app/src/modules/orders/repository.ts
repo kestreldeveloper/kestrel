@@ -15,7 +15,7 @@ import {
 import { AppError } from '../../lib/errors';
 import type { CheckoutOrder } from '../checkout/service';
 import { emitCardStatus, emitOrderTransition } from '../webhooks/events';
-import { addHints, claimsForOrder, hintBudget, liveHints } from './payments';
+import { addHints, claimsForOrder, hintBudget, liveHints, setHintState } from './payments';
 import { provenRefund, type RefundEvidence, RefundRefused } from './refund';
 import { type Actor, assertTransition, TERMINAL, type TransitionProof } from './states';
 
@@ -39,7 +39,7 @@ const ORDER_ID = /^ord_[0-9a-f]{32}$/;
 const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
 const lower = (s: string) => s.toLowerCase();
 
-const isUniqueViolation = (e: unknown): boolean => {
+export const isUniqueViolation = (e: unknown): boolean => {
   const err = e as { code?: string; cause?: { code?: string } };
   return err?.code === '23505' || err?.cause?.code === '23505';
 };
@@ -450,6 +450,7 @@ export async function changeReviewReason(
   reason: string,
   detail: Record<string, unknown> = {},
   db: DbOrTx = getDb(),
+  actor: Actor = 'worker',
 ): Promise<void> {
   await db.transaction(async (tx) => {
     const [row] = await tx
@@ -460,7 +461,7 @@ export async function changeReviewReason(
     if (!row) throw new StaleOrder(order.id, 'review', (await getOrder(order.id, tx))?.status ?? 'review');
     await audit(tx, {
       orderId: order.id,
-      actor: 'worker',
+      actor,
       action: 'review_reason',
       detail: { reason, was: order.reviewReason, ...detail },
     });
@@ -475,6 +476,7 @@ export async function changeReviewReason(
  * deposit and the fee sent one by one); `stored` is true only when every reported hash is kept (false when not
  * waiting, over the budget, or dropped by the caps). Audit MON-L3: the network that asked for the quote (the order's
  * client source) has its own budget and reserved slots, so other sources can neither use up its budget nor evict it.
+ * An expired order takes a hash too, again one it already had: the payment may have been mined since (late.ts).
  */
 export async function submitTx(
   orderId: string,
@@ -508,17 +510,26 @@ export async function submitTx(
   const duplicate = hashes.every((h) => before.has(h));
   // the network that asked for the quote has reserved hint slots and its own budget: no other source can block it
   const own = order.clientSource || null;
+  const late = order.status === 'expired';
   if (
-    duplicate ||
-    order.status !== 'built' ||
+    (duplicate && !late) ||
+    (order.status !== 'built' && !late) ||
     !(await hintBudget(`order:${orderId}`, source, !!own && own === source))
   )
     return { orderId, txHashes: hashes, duplicate, stored: false };
   const kept = new Set(await addHints({ orderId }, hashes, { ...opts, own }, db));
   // `stored` only when every reported hash is kept (never for one dropped on the way in)
   const stored = hashes.every((h) => kept.has(h));
+  // a hash given up as never mined is read again
+  if (late)
+    await setHintState(
+      { orderId },
+      hashes.filter((h) => !before.has(h)),
+      'new',
+      db,
+    );
   await audit(db, { orderId, actor: 'api', action: 'submitted', detail: { txHashes: hashes, stored } });
-  return { orderId, txHashes: hashes, duplicate: false, stored };
+  return { orderId, txHashes: hashes, duplicate, stored };
 }
 
 export async function setTxState(

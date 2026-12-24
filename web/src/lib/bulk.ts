@@ -1,5 +1,5 @@
 import { config } from '../config';
-import { type ApiCall, ApiError } from './api';
+import { type ApiCall, ApiError, type Product } from './api';
 import { type Allowed, amountFromWire, type DecodedBatch, DecodeRefused, decodeBulkBatch } from './decode';
 import { payRefusal, supportsAtomic, toCalls } from './pay';
 import { readEntry } from './payJournal';
@@ -63,9 +63,12 @@ export type BatchPayment = {
   rows: {
     row: number;
     orderId: string;
+    productId: string;
+    amountMicros: string;
     depositId: `0x${string}`;
     amountIn: string;
     kestrelFeeMicros: string;
+    providerFeeMicros: string;
   }[];
 };
 
@@ -276,7 +279,18 @@ export const notLoaded = (r: RowView) => r.status === 'delivering' && r.orderSta
 export const rowText = (r: RowView): string =>
   notLoaded(r) ? 'Issued, not loaded' : (ROW_TEXT[r.status] ?? r.status);
 
-export const SAMPLE_CSV =
-  'product,amount,recipient_email,memo,cost_center,region\r\n' +
-  'visa-us-virtual,50,ana@example.com,Thank you,ops,US\r\n' +
-  'mastercard-global-virtual,25.50,ben@example.com,,ops,\r\n';
+/** The example file: cards that are on offer, with amounts they take. */
+export function sampleCsv(products: Product[]): string {
+  const row = (i: number, id: string, amount: number, rest: string) => {
+    const p = products[i] ?? products[0];
+    const usd = p
+      ? Math.min(Math.max(amount, Number(p.minUsdMicros) / 1e6), Number(p.maxUsdMicros) / 1e6)
+      : amount;
+    return `${p?.id ?? id},${usd.toFixed(2)},${rest}\r\n`;
+  };
+  return (
+    'product,amount,recipient_email,memo,cost_center,region\r\n' +
+    row(0, 'visa_online', 50, 'ana@example.com,Thank you,ops,') +
+    row(1, 'mastercard_online', 25.5, 'ben@example.com,,ops,')
+  );
+}

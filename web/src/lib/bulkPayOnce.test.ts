@@ -22,6 +22,10 @@ const s = vi.hoisted(() => ({
   /** A row that failed the check, with a product id that does not exist. */
   mistyped: false,
   catalog: {} as object,
+  /** The cards of the built payment. */
+  cards: [] as object[],
+  connected: true,
+  gets: 0,
   /** Runs while the paying page waits for the batch to be on chain. */
   wait: (async () => undefined) as () => Promise<void>,
   /** What the wallet says when a page asks what became of the payment. */
@@ -35,7 +39,8 @@ const mined = {
 };
 vi.mock("react", async (real) => (await import("./testHooks")).hooks(await real()));
 vi.mock("wagmi", () => ({
-  useAccount: () => ({ address: BUYER, chainId: 4663, isConnected: true }),
+  useAccount: () =>
+    s.connected ? { address: BUYER, chainId: 4663, isConnected: true } : { isConnected: false },
 }));
 vi.mock("wagmi/actions", () => ({
   getAccount: () => ({ address: BUYER, connector: { id: "w" } }),
@@ -72,12 +77,14 @@ const { dropStep, readEntry, removeEntry, settleEntry } = await import("./payJou
 const { Bulk } = await import("../kestrel/live/Bulk");
 const { CardRules } = await import("../kestrel/live/BuyParts");
 const { Loading } = await import("../kestrel/live/ui");
+const { WalletButton } = await import("../kestrel/live/WalletButton");
 const { DAILY_LIMITS, LOAD_WHERE, TWO_PAYMENTS } = await import("./batchFacts");
 
 const payment = () =>
   ({
     batchId: "bat_A",
-    rows: [],
+    payer: BUYER,
+    rows: s.cards,
     calls: [],
     total: "5",
     fee: "0",
@@ -91,6 +98,7 @@ Object.assign(bulk.bulkApi, {
   submitted: async () => ({}),
   upload: async () => ({ batch: view("bat_A", "building"), report: [] }),
   get: async (_: unknown, id: string) => {
+    s.gets += 1;
     if (s.offline) throw new Error("offline");
     if (s.gone) throw new ApiError("No such batch.", 404);
     const landed = id === "bat_A" && s.landed;
@@ -138,6 +146,9 @@ beforeEach(() => {
     closed: false,
     issued: false,
     mistyped: false,
+    cards: [],
+    connected: true,
+    gets: 0,
     catalog: {
       state: "ready",
       data: { products: [{ id: "visa_online", rules: "Online use only." }] },
@@ -222,8 +233,8 @@ test("a paid batch whose card has no balance yet says so, in its row and above i
   expect(html).toContain("Issued, not loaded");
   expect(html).not.toContain("On its way");
   // each issued card leads to its order page, where it is loaded; a refunded one has nothing to load
-  expect(html).toContain('<a href="/order/ord_1">Load this card</a>');
-  expect(html).toContain('<a href="/order/ord_2">See the order</a>');
+  expect(html).toMatch(/<a href="\/order\/ord_1" class="k-button">Load this card<\/a>/);
+  expect(html).toMatch(/<a href="\/order\/ord_2" class="k-button subtle">See the order<\/a>/);
   expect(html).not.toContain("ord_3");
   expect(p.text()).toContain(TWO_PAYMENTS);
   const facts = p.all().filter((e) => e.type === "dd");
@@ -506,4 +517,147 @@ test("on chain for a batch that closed: said so, not that it is unpaid, and it c
   await p.wait();
   expect(p.text()).not.toContain("The payment of batch");
   expect(readEntry("bat_A")).toMatchObject({ settled: true, end: "closed" });
+});
+
+const { LockCountdown } = await import("../kestrel/live/Countdown");
+/** A component of the page as markup, by the words it shows. */
+const drawn = (p: Awaited<ReturnType<typeof page>>, words: string) =>
+  p
+    .all()
+    .filter((e) => typeof e.type === "function" && (e.props.payment || e.props.decoded))
+    .map((e) => renderToStaticMarkup(createElement(e.type as never, e.props)))
+    .find((html) => html.includes(words))
+    ?.replace(/<[^>]+>/g, "");
+const fees = { feeBps: 0, feeFlatMicros: "10100000", rules: "Online use only." };
+const card = (productId: string, amountMicros: string) => ({
+  productId,
+  amountMicros,
+  amountIn: "10000000",
+  providerFeeMicros: "10000000",
+  kestrelFeeMicros: "750000",
+});
+
+test("before the pay button: about what the second payments take, and both together", async () => {
+  s.cards = [card("visa_online", "50000000"), card("visa_online", "50000000")];
+  s.catalog = {
+    state: "ready",
+    data: { kestrelFeeBps: 150, products: [{ id: "visa_online", ...fees }] },
+  };
+  const p = await page();
+  const text = drawn(p, "Estimate: loading all 2 cards");
+  // twice $50 and the $0.10 load fee: the issue fee and the Kestrel fee are in the first payment (0.000005 here)
+  expect(text).toMatch(/takes about 100\.20? USDG in second payments, plus the bridge fee of each/);
+  expect(text).toMatch(/Both payments together: about 100\.2\d* USDG/);
+});
+
+test("a card type that left the catalogue: the second payments cannot be estimated", async () => {
+  s.cards = [card("gone_card", "50000000")];
+  s.catalog = {
+    state: "ready",
+    data: { kestrelFeeBps: 150, products: [{ id: "visa_online", ...fees }] },
+  };
+  const p = await page();
+  expect(drawn(p, "cannot be estimated")).toContain("gone_card");
+  expect(drawn(p, "Estimate: loading")).toBeUndefined();
+});
+
+test("how long the payment can be signed is on the page, and it is not signed after that", async () => {
+  const p = await page();
+  const until = p.all().find((e) => e.type === LockCountdown)?.props.until as number;
+  expect(until).toBeGreaterThan(Date.now());
+  expect(p.button("Sign and pay")?.props.disabled).toBe(false);
+  s.offline = true;
+  await p.wait(15 * 60_000);
+  expect(p.button("Sign and pay")?.props.disabled).toBe(true);
+});
+
+test("once the lock has ended, the page says what to do instead of what will be signed", async () => {
+  s.cards = [card("visa_online", "50000000")];
+  s.catalog = {
+    state: "ready",
+    data: { kestrelFeeBps: 150, products: [{ id: "visa_online", ...fees }] },
+  };
+  const p = await page();
+  expect(drawn(p, "will be asked to sign")).toBeDefined();
+  expect(drawn(p, "Estimate: loading")).toBeDefined();
+  await p.wait(15 * 60_000);
+  expect(drawn(p, "will be asked to sign")).toBeUndefined();
+  expect(drawn(p, "The payment of this batch")).toBeDefined();
+  expect(drawn(p, "Estimate: loading")).toBeUndefined();
+  const lock = p.all().find((e) => e.type === LockCountdown);
+  const text = renderToStaticMarkup(createElement(LockCountdown, lock?.props as never));
+  expect(text).toContain("can no longer be signed. To order these cards, change a memo");
+  // the batch closes on the server later: the page sees it by itself, and still says what to do
+  s.closed = true;
+  await p.wait(5_001);
+  expect(p.text()).toContain("This batch closed and no payment was seen for it. If money left");
+  expect(p.text()).toContain("change a memo in the file and check it again");
+  expect(p.button("Sign and pay")).toBeUndefined();
+});
+
+test("a built payment opened without a wallet: the page asks for the one it was built for", async () => {
+  s.connected = false;
+  const p = await page();
+  expect(p.text()).toContain(`connect the wallet it was built for: ${BUYER}`);
+  expect(p.all().filter((e) => e.type === WalletButton)).toHaveLength(1);
+  expect(p.all().some((e) => e.type === LockCountdown)).toBe(true);
+  expect(p.button("Sign and pay")).toBeUndefined();
+  s.offline = true;
+  await p.wait(15 * 60_000);
+  // nothing to connect for any more
+  expect(p.all().some((e) => e.type === WalletButton)).toBe(false);
+  expect(p.all().some((e) => e.type === LockCountdown)).toBe(true);
+});
+
+test("once it is paid, the table no longer says that the wallet will be asked", async () => {
+  const p = await page();
+  expect(drawn(p, "will be asked to sign")).toBeDefined();
+  await p.act(p.button("Sign and pay"), "onClick");
+  s.landed = true;
+  await p.wait(5_001);
+  expect(drawn(p, "will be asked to sign")).toBeUndefined();
+  expect(drawn(p, "The payment of this batch")).toBeDefined();
+});
+
+test("the rows are read again once the payment is built, and the payment stays without them", async () => {
+  Object.assign(bulk.bulkApi, { pay: async () => ({ ...payment(), batchId: "bat_B" }) });
+  const p = await page(1);
+  const before = s.gets;
+  s.offline = true;
+  await p.act(p.button("Build the payment"), "onClick");
+  await p.wait();
+  expect(s.gets).toBeGreaterThan(before);
+  expect(p.all().some((e) => String(e.props.error).includes("offline"))).toBe(false);
+  expect(p.button("Sign and pay")).toBeDefined();
+});
+
+test("a server that does not answer after the build does not hold up the pay button", async () => {
+  Object.assign(bulk.bulkApi, { pay: async () => ({ ...payment(), batchId: "bat_B" }) });
+  const p = await page(1);
+  s.hold = { bat_B: new Promise(() => undefined) };
+  await p.act(p.button("Build the payment"), "onClick");
+  await p.wait();
+  expect(p.button("Sign and pay")?.props.disabled).toBe(false);
+});
+
+test("the product ids to write are listed with their names", async () => {
+  const limits = { minUsdMicros: "1000000", maxUsdMicros: "900000000" };
+  s.catalog = { state: "ready", data: { products: [{ id: "visa_online", ...limits }] } };
+  const p = await page(null);
+  expect(p.text()).toMatch(/visa_online for Visa/);
+  const example = p.all().find((e) => e.type === "textarea")?.props.placeholder as string;
+  expect(example).toContain("\r\nvisa_online,50.00,");
+});
+
+test("closed to new orders: the bulk page says so in plain words", async () => {
+  Object.assign(bulk.bulkApi, {
+    pay: async () => {
+      throw new ApiError("Closed to new orders.", 503, "CLOSED");
+    },
+  });
+  const p = await page(1);
+  await p.act(p.button("Build the payment"), "onClick");
+  await p.wait();
+  const errors = p.all().map((e) => String(e.props.error));
+  expect(errors.join()).toContain("Kestrel is not taking orders right now. Nothing was charged.");
 });

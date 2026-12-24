@@ -55,7 +55,10 @@ export type OrgOrder = {
   status: string;
   productId: string;
   amountMicros: string;
+  /** The card order's own payment. */
   totalMicros: string;
+  /** What its load payments took so far. An older API does not send it. */
+  loadPaidMicros?: string;
   payWith: string;
   memberId: string | null;
   memo: string | null;

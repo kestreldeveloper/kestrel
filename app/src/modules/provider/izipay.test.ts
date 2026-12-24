@@ -237,6 +237,9 @@ describe('izipay adapter against the recorded-response mock', () => {
       const catalog = await izipayProvider.catalog();
       expect(catalog.map((p) => p.id)).toEqual(all);
       expect(new Set(catalog.map((p) => p.feeFlatMicros)).size).toBe(1);
+      // of the flat fee, what each load pays; the rest is the issue invoice
+      const { issue, load } = { issue: izipaySettings.issueFeeMicros(), load: 100_000n };
+      expect(catalog[0]).toMatchObject({ feeFlatMicros: issue + load, loadFeeFlatMicros: load });
       izipaySettings.cardTypes = () => ['visa_online'];
       await rejects(izipayProvider.quote('mastercard_537882', usd(50)), 'rejected', 'UNKNOWN_PRODUCT');
     } finally {

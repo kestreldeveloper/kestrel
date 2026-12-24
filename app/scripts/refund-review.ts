@@ -28,6 +28,7 @@
  *   bun scripts/refund-review.ts --attach-payment <id> --tx <hash> [--tx <fee hash>] --reason "<text>"
  *     the transactions must carry this order's own Relay deposit (its deposit id, from the buyer, exact amount) and
  *     its exact fee, unclaimed by any other order; the order then moves to landed and gets its card as usual.
+ *     An expired order (a bulk row too) goes to review as paid_after_expiry instead: refund it, no card is issued.
  *
  * A refund is offered only for an order whose deposit is claimed on chain and whose Provider invoice is not paid
  * (security review r1b-money-03), and never for more than the chain proves (the fee only with a claimed fee).
@@ -111,7 +112,13 @@ async function main(): Promise<number> {
       return 2;
     }
     const row = await attachPayment(attachId, { txHashes: txs, reason });
-    process.stdout.write(`attached: ${attachId} is ${row.status}; the worker bridges and issues as usual\n`);
+    process.stdout.write(
+      `attached: ${attachId} is ${row.status}; ${
+        row.status === 'review'
+          ? 'its invoice is over, so no card is issued: refund it'
+          : 'the worker bridges and issues as usual'
+      }\n`,
+    );
     return 0;
   }
 

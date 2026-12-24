@@ -159,6 +159,28 @@ export function estimate(product: Product, kestrelFeeBps: number, amountMicros: 
   return { provider, kestrel, total: amountMicros + provider + kestrel };
 }
 
+/**
+ * What loading a card takes before the bridge fee, by the same estimate without the issue fee, and less the Kestrel fee
+ * where it was part of the payment that issued the card. An API that does not say what a load pays: less the Provider
+ * fee of that payment, which is the issue fee or a little more.
+ */
+export function loadEstimate(
+  product: Product,
+  kestrelFeeBps: number,
+  amountMicros: bigint,
+  paid: { providerFeeMicros: string; kestrelFeeMicros: string },
+) {
+  const flat = product.loadFeeFlatMicros;
+  const e = estimate(
+    { ...product, feeFlatMicros: flat ?? product.feeFlatMicros },
+    kestrelFeeBps,
+    amountMicros,
+  );
+  const left = (fee: bigint, done: string) => (fee > BigInt(done) ? fee - BigInt(done) : 0n);
+  const provider = flat === undefined ? left(e.provider, paid.providerFeeMicros) : e.provider;
+  return amountMicros + provider + left(e.kestrel, paid.kestrelFeeMicros);
+}
+
 export function EstimateTable({
   product,
   kestrelFeeBps,

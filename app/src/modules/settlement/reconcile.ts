@@ -15,6 +15,7 @@ import { type AlertLevel, sendAlert } from '../../lib/alerts';
 import { logger } from '../../lib/logger';
 import { getRedis } from '../../lib/redis';
 import { orderDeps, orderSettings } from '../orders/advance';
+import { LATE_REASON } from '../orders/late';
 import { sweepRelayRefunds } from '../orders/relay-refund';
 import type { OrderRow } from '../orders/repository';
 import { type CardProvider, type InvoiceState, orderInvoiceState } from '../provider';
@@ -179,7 +180,8 @@ function checkOrderLedger(o: OrderRow, rows: LedgerRow[], out: Mismatch[]): Reco
     case 'review':
       // from built (nothing landed) a review has no postings; from landed or later it has the deposit and fee
       if (has('fee') && !has('deposit')) miss('deposit');
-      if (has('deposit') && fee > 0n && !has('fee')) miss('fee');
+      // a payment made after the expiry is taken in with its deposit alone when its fee was not found (late.ts)
+      if (has('deposit') && fee > 0n && !has('fee') && o.reviewReason !== LATE_REASON) miss('fee');
       if (has('bridge') && !has('deposit')) miss('deposit');
       for (const k of refundKinds) extra(k);
       break;

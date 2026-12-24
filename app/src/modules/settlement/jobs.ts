@@ -2,6 +2,7 @@ import type { Job, Queue } from 'bullmq';
 import { logger } from '../../lib/logger';
 import { forgetUnpaidEmails } from '../batches/service';
 import { recheckReviews } from '../orders/advance';
+import { searchLatePayments } from '../orders/late';
 import { sweepRelayRefunds } from '../orders/relay-refund';
 import { runReconcile } from './reconcile';
 
@@ -15,6 +16,8 @@ export const SETTLEMENT_JOBS = {
   relayRefunds: 'settlement-relay-refunds',
   /** Emails of bulk uploads nobody paid (batches/service.ts UNPAID_EMAIL_DAYS). */
   forgetEmails: 'settlement-forget-emails',
+  /** Payments mined after their order expired (orders/late.ts). */
+  latePayments: 'settlement-late-payments',
 } as const;
 
 export const settlementSchedule = {
@@ -22,6 +25,7 @@ export const settlementSchedule = {
   reconcilePattern: '15 0 * * *',
   relayRefundsEveryMs: 5 * 60_000,
   forgetEmailsEveryMs: 60 * 60_000,
+  latePaymentsEveryMs: 5 * 60_000,
 };
 
 const NAMES: ReadonlySet<string> = new Set(Object.values(SETTLEMENT_JOBS));
@@ -51,6 +55,8 @@ export async function runSettlementJob(job: Pick<Job, 'name'>): Promise<unknown>
       if (uploads > 0) logger.info({ uploads }, 'emails of unpaid bulk uploads deleted');
       return { uploads };
     }
+    case SETTLEMENT_JOBS.latePayments:
+      return searchLatePayments();
     default:
       throw new Error(`unknown settlement job ${job.name}`);
   }
@@ -72,5 +78,10 @@ export async function scheduleSettlementJobs(q: Queue): Promise<void> {
     'settlement-forget-emails',
     { every: settlementSchedule.forgetEmailsEveryMs },
     { name: SETTLEMENT_JOBS.forgetEmails },
+  );
+  await q.upsertJobScheduler(
+    'settlement-late-payments',
+    { every: settlementSchedule.latePaymentsEveryMs },
+    { name: SETTLEMENT_JOBS.latePayments },
   );
 }

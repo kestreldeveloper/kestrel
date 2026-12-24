@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('wagmi/actions', () => ({}));
 vi.mock('./wagmi', () => ({ wagmiConfig: {} }));
 
-const { bulkLineLabels, rowText, verifyBulk } = await import('./bulk');
+const { bulkLineLabels, rowText, sampleCsv, verifyBulk } = await import('./bulk');
 type BatchPayment = import('./bulk').BatchPayment;
 
 const buyer = '0x1111111111111111111111111111111111111111';
@@ -19,6 +19,8 @@ const depAbi = parseAbi([
 const id = (n: number) => pad(`0x0${n}`, { size: 32 });
 const call = (to: string, data: Hex) => ({ to: to as Hex, data, value: '0' });
 
+const card = { productId: 'visa_online', amountMicros: '15000000', providerFeeMicros: '0' };
+
 function payment(over: Partial<{ fee: bigint; second: bigint }> = {}): BatchPayment {
   const fee = over.fee ?? 2_000_000n;
   return {
@@ -29,8 +31,8 @@ function payment(over: Partial<{ fee: bigint; second: bigint }> = {}): BatchPaym
     fee: '2000000',
     cardMicros: '30000000',
     rows: [
-      { row: 1, orderId: 'ord_1', depositId: id(1), amountIn: '10000000', kestrelFeeMicros: '1000000' },
-      { row: 2, orderId: 'ord_2', depositId: id(2), amountIn: '20000000', kestrelFeeMicros: '1000000' },
+      { ...card, row: 1, orderId: 'ord_1', depositId: id(1), amountIn: '10000000', kestrelFeeMicros: '1000000' },
+      { ...card, row: 2, orderId: 'ord_2', depositId: id(2), amountIn: '20000000', kestrelFeeMicros: '1000000' },
     ],
     calls: [
       call(
@@ -86,4 +88,42 @@ it('a card issued without its balance reads as in the order list, not as on its 
   expect(row('delivering', 'issued')).toBe(/ issued: \["([^"]+)"/.exec(list)?.[1]);
   expect(row('delivering', 'paid')).toBe('On its way');
   expect(row('delivered', 'fulfilled')).toBe('Delivered');
+});
+
+describe('the example file', () => {
+  const lines = (csv: string) =>
+    csv
+      .trim()
+      .split('\r\n')
+      .slice(1)
+      .map((l) => l.split(','));
+  const product = (id: string, min: string, max: string) =>
+    ({ id, minUsdMicros: min, maxUsdMicros: max }) as import('./api').Product;
+
+  it('names cards of the catalogue, with amounts they take and no region', () => {
+    const rows = lines(sampleCsv([product('a_1', '60000000', '90000000'), product('b_2', '1000000', '20000000')]));
+    expect(rows.map((r) => r.slice(0, 2))).toEqual([
+      ['a_1', '60.00'],
+      ['b_2', '20.00'],
+    ]);
+    expect(rows.map((r) => r[5])).toEqual(['', '']);
+  });
+  it('names the two online cards until the catalogue is there', () => {
+    expect(lines(sampleCsv([])).map((r) => r[0])).toEqual(['visa_online', 'mastercard_online']);
+  });
+});
+
+describe('closed orders', () => {
+  it('the API answer CLOSED is said in plain words', async () => {
+    vi.stubGlobal('fetch', async () =>
+      Response.json({ error: { code: 'CLOSED', message: 'Closed to new orders.' } }, { status: 503 }),
+    );
+    const { api, ORDERS_CLOSED } = await import('./api');
+    const { bulkApi } = await import('./bulk');
+    const org = { orgId: 'o', token: 't' } as never;
+    await expect(api.quote({} as never)).rejects.toThrow(ORDERS_CLOSED);
+    await expect(bulkApi.pay(org, 'bat_1', buyer, true)).rejects.toThrow(ORDERS_CLOSED);
+    expect(ORDERS_CLOSED).toContain('not taking orders right now');
+    vi.unstubAllGlobals();
+  });
 });

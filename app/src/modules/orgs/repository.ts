@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql } from 'drizzle-orm';
 import { type DbOrTx, getDb } from '../../db/client';
 import {
   apiKeys,
@@ -444,6 +444,8 @@ export type OrgOrderView = {
   productId: string;
   amountMicros: string;
   totalMicros: string;
+  /** What the card's paid loads cost in total (its topup orders, refunded ones left out); "0" when it has none. */
+  loadPaidMicros: string;
   payWith: string;
   memberId: string;
   memo: string | null;
@@ -470,12 +472,33 @@ export async function listOrgOrders(
     )
     .orderBy(desc(orgOrders.createdAt))
     .limit(opts.limit);
+  const loads = rows.length
+    ? await getDb()
+        .select({ id: orders.parentOrderId, paid: sql<string>`sum(${orders.totalMicros})::text` })
+        .from(orders)
+        .where(
+          and(
+            inArray(
+              orders.parentOrderId,
+              rows.map((r) => r.o.id),
+            ),
+            // in review only with its own payment found on chain (the hash is set then)
+            or(
+              inArray(orders.status, ['landed', 'bridged', 'paid', 'issued', 'fulfilled']),
+              and(eq(orders.status, 'review'), isNotNull(orders.txHash)),
+            ),
+          ),
+        )
+        .groupBy(orders.parentOrderId)
+    : [];
+  const loadPaid = new Map(loads.map((l) => [l.id, l.paid]));
   return rows.map(({ o, x }) => ({
     orderId: o.id,
     status: o.status,
     productId: o.productId,
     amountMicros: o.amountMicros.toString(),
     totalMicros: o.totalMicros.toString(),
+    loadPaidMicros: loadPaid.get(o.id) ?? '0',
     payWith: o.payWith,
     memberId: x.memberId,
     memo: x.memo,

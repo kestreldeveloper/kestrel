@@ -1,20 +1,23 @@
 import { eq } from 'drizzle-orm';
 import { erc20Abi, type Hex, parseEventLogs } from 'viem';
 import { type DbOrTx, getDb } from '../../db/client';
-import { builtOps, cards, paymentClaims } from '../../db/schema';
+import { cards, paymentClaims } from '../../db/schema';
 import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { countPaidCard } from '../fraud/velocity';
 import { orderInvoiceState, ProviderError } from '../provider';
-import { contractOrderHash, depositIdOf, orderDeps, orderSettings } from './advance';
-import { matchPayment, type PaymentExpect, type Sent } from './attribution';
+import { lateExpect, lateReview, orderDeps, orderExpect, orderSettings, recordPayment } from './advance';
+import { matchPayment, type Sent } from './attribution';
 import { readLoose } from './landed';
-import { claimsForOrder, claimsOnTxs, heldByOther, insertClaims } from './payments';
+import { LATE_REASON } from './late';
+import { claimsForOrder, claimsOnTxs, heldByOther } from './payments';
 import type { RefundEvidence } from './refund';
 import {
+  changeReviewReason,
   getOpenBuiltOp,
   getOrder,
   ledgerRefs,
+  listBatchOrders,
   type OrderRow,
   recordOwnerDelivered,
   transition,
@@ -192,6 +195,8 @@ export async function provenOwnerRefundTx(
  * order sent to review before the search found it). Reads the given transactions, runs the SAME matcher the worker
  * runs, claims the logs and moves the order to landed (from review or built); the worker then bridges and issues as
  * usual. Refused unless the transactions carry this order's own deposit and fee, unclaimed by any other order.
+ * An expired order goes to review instead (paid_after_expiry), and so do the other expired rows of its bulk payment.
+ * A review order whose late payment was found without its fee gets the fee added and stays in review.
  */
 export async function attachPayment(
   orderId: string,
@@ -203,22 +208,35 @@ export async function attachPayment(
     throw new AppError('VALIDATION', 'Give the payment transaction hash (or the deposit and fee hashes).');
   const order = await getOrder(orderId);
   if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
-  if (order.batchId) throw new AppError('CONFLICT', 'Attach a bulk payment on its batch, not on one row.');
-  if (order.status !== 'review' && order.status !== 'built')
+  const late = order.status === 'expired';
+  if (order.batchId && !late)
+    throw new AppError('CONFLICT', 'Attach a bulk payment on its batch, not on one row.');
+  if (order.status !== 'review' && order.status !== 'built' && !late)
     throw new AppError(
       'CONFLICT',
-      `Order is ${order.status}: only a built or review order can get a payment attached.`,
+      `Order is ${order.status}: only a built, review or expired order can get a payment attached.`,
     );
-  if ((await claimsForOrder(orderId)).some((c) => c.kind === 'deposit'))
-    throw new AppError('CONFLICT', 'This order already has a landed payment on record.');
+  const claimed = await claimsForOrder(orderId);
   const refs = await ledgerRefs(orderId);
-  if (refs.size) throw new AppError('CONFLICT', 'This order already has ledger postings. Nothing changed.');
-  const { getDb } = await import('../../db/client');
-  const [op] = await getDb().select().from(builtOps).where(eq(builtOps.orderId, orderId));
-  const open = (await getOpenBuiltOp(orderId)) ?? op;
-  if (!open) throw new AppError('CONFLICT', 'No payment was built for this order.');
-  const depositId = depositIdOf(open);
-  if (!depositId) throw new AppError('CONFLICT', 'The stored payment has no readable deposit id.');
+  // a late payment taken in with its deposit alone: the only thing left to attach is its fee
+  const feeOnly =
+    order.status === 'review' &&
+    order.reviewReason === LATE_REASON &&
+    !order.batchId &&
+    order.kestrelFeeMicros > 0n &&
+    refs.has('deposit') &&
+    !refs.has('fee');
+  if (claimed.some((c) => c.kind === 'deposit') && !feeOnly)
+    throw new AppError('CONFLICT', 'This order already has a landed payment on record.');
+  if (refs.size && !feeOnly)
+    throw new AppError('CONFLICT', 'This order already has ledger postings. Nothing changed.');
+  if (feeOnly) for (const c of claimed) if (!hashes.includes(c.txHash)) hashes.push(c.txHash);
+  // the open payment, or the newest closed one (the same expectation the worker builds, contract path included: MON-L1)
+  const open = order.batchId ? null : await getOpenBuiltOp(orderId);
+  const openX = open && orderExpect(order, open);
+  const pay = open ? openX && { op: open, x: openX } : await lateExpect(order);
+  if (!pay) throw new AppError('CONFLICT', 'No payment with a readable deposit id was built for this order.');
+  const { op, x } = pay;
   const reader = orderDeps.receipts();
   const sent: Sent[] = [];
   for (const h of hashes) {
@@ -230,69 +248,50 @@ export async function attachPayment(
       );
     sent.push({ hash: h as Hex, tx: s.tx, receipt: s.receipt });
   }
-  // MON-L1: the same expectation the worker builds, contract path included (a KestrelCheckout payment is judged by
-  // its CheckoutReceipt; without `contract` its deposit has no payer Transfer and could never be attached)
-  const checkout = orderSettings.checkout();
-  const rebuilt = order.payWith === 'USDG' && checkout ? contractOrderHash(order, open) : null;
-  const x: PaymentExpect = {
-    chainId: orderSettings.chainId(),
-    payer: order.payerAddress,
-    asset: order.payWith,
-    usdg: orderSettings.usdg(),
-    rows: [{ orderId, depositId, depository: open.depository, amount: open.amountIn }],
-    fee: { amount: open.feeAmount, to: open.feeRecipient },
-    contract: rebuilt ? { checkout, orderHash: rebuilt.orderHash } : null,
-    allowedDepositories: orderSettings.allowedDepositories(),
-  };
   const held = await claimsOnTxs(x.chainId, hashes);
-  const m = matchPayment(sent, x, (tx, i) => heldByOther(held.get(`${tx.toLowerCase()}:${i}`), { orderId }));
-  if (!m.ok)
+  const m = matchPayment(sent, x, (tx, i) =>
+    heldByOther(held.get(`${tx.toLowerCase()}:${i}`), { orderId, batchId: order.batchId }),
+  );
+  // an expired order takes its deposit without the fee too, as the worker does: it can only be refunded from there
+  const claims = m.ok || late ? m.claims : undefined;
+  if (!claims)
     throw new AppError(
       'CONFLICT',
-      `These transactions do not pay this order (${m.reason}). Nothing changed.`,
+      `These transactions do not pay this order (${m.ok ? '' : m.reason}). Nothing changed.`,
     );
-  const depositTx = m.claims.find((c) => c.kind === 'deposit')?.txHash as string;
-  const feeTx = m.claims.find((c) => c.kind === 'fee')?.txHash ?? null;
-  const { postLedger } = await import('./repository');
+  const payment = { claims, path: m.ok ? m.path : ('batch' as const), source: 'owner' as const };
+  if (late) {
+    // the Provider invoice is over: review, for a refund, never a card (every expired row of a bulk payment at once)
+    const detail = { exit: 'attach_payment', note: a.reason };
+    const row = await lateReview(order, op, payment, detail);
+    if (!row)
+      throw new AppError(
+        'CONFLICT',
+        'The payment is of this order, but it cannot move now: a log is claimed elsewhere, or another load of the same card is open. The worker tries again until that load has ended.',
+      );
+    for (const o of order.batchId ? await listBatchOrders(order.batchId) : []) {
+      if (o.status !== 'expired') continue;
+      const p = await lateExpect(o);
+      if (p) await lateReview(o, p.op, payment, detail);
+    }
+    return row;
+  }
+  if (!m.ok) throw new AppError('CONFLICT', 'Nothing changed.');
+  if (feeOnly) {
+    await getDb().transaction(async (tx) => {
+      await recordPayment(tx, order, op, payment);
+      const more = { exit: 'attach_payment', note: a.reason, txHashes: m.txHashes };
+      await changeReviewReason(order, LATE_REASON, more, tx, 'owner');
+    });
+    return (await getOrder(orderId)) as OrderRow;
+  }
   const landed = await transition(orderId, order.status, 'landed', {
     actor: 'owner',
     reason: a.reason,
-    patch: { txHash: depositTx },
+    patch: { txHash: m.claims.find((c) => c.kind === 'deposit')?.txHash as string },
     proof: { attachedPayment: true },
     detail: { exit: 'attach_payment', txHashes: m.txHashes, block: m.block.toString(), source: 'owner' },
-    also: async (tx) => {
-      await insertClaims(tx, m.claims, { chainId: x.chainId, asset: order.payWith, source: 'owner' });
-      await tx
-        .update(builtOps)
-        .set({
-          txHash: depositTx,
-          feeTxHash: feeTx === depositTx ? null : feeTx,
-          txState: 'landed',
-          payPath: m.path,
-        })
-        .where(eq(builtOps.id, open.id));
-      await postLedger(tx, {
-        ref: `deposit:${orderId}`,
-        orderId,
-        orgId: order.orgId,
-        debitAccount: 'relay_in_flight',
-        creditAccount: 'buyer',
-        usdMicros: order.totalMicros - order.kestrelFeeMicros,
-        assetAmt: order.amountIn,
-        asset: order.payWith,
-      });
-      if (open.feeAmount > 0n)
-        await postLedger(tx, {
-          ref: `fee:${orderId}`,
-          orderId,
-          orgId: order.orgId,
-          debitAccount: 'fee_safe',
-          creditAccount: 'buyer',
-          usdMicros: order.kestrelFeeMicros,
-          assetAmt: open.feeAmount,
-          asset: order.payWith,
-        });
-    },
+    also: (tx) => recordPayment(tx, order, op, payment),
   });
   // r3-money-01: the paid card counts on the buyer's wallet window. The owner already decided, so a wallet past its
   // limit is only logged here, and the landed step sees this answer (owner_over) and does not send it back to review.

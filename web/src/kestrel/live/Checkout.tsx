@@ -696,6 +696,19 @@ export function Checkout() {
                       plus the bridge fee of the second payment.
                     </>
                   )}
+                  {unit === "ETH" && (
+                    <>
+                      {" "}
+                      <strong>
+                        The second payment is made in USDG on Robinhood Chain, not in ETH.
+                      </strong>{" "}
+                      Your wallet will need{" "}
+                      {quote.topupEstimate
+                        ? `about ${usdg(BigInt(quote.topupEstimate.providerMicros) + BigInt(quote.topupEstimate.kestrelFeeMicros))} plus the bridge fee`
+                        : `${usdg(quote.fees.cardMicros)} plus fees`}{" "}
+                      for it.
+                    </>
+                  )}
                 </Notice>
               )}
               {decode && "ok" in decode && <DecodedLines decoded={decode.ok} unit={unit} />}

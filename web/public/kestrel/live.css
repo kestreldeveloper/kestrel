@@ -432,11 +432,48 @@
   max-width: none;
   margin: 0;
 }
+.live-page.ws-embedded.ws-auth-card {
+  padding: 32px;
+}
 .live-page.ws-embedded .page-head {
   margin-bottom: 20px;
 }
 .live-page .table-scroll {
   overflow-x: auto;
+}
+.live-page .bulk-rows .k-button {
+  padding: 8px 14px;
+  font-size: 14px;
+}
+/* one block per card, so its button is on screen without scrolling the table sideways */
+@media (max-width: 809px) {
+  .live-page .bulk-rows,
+  .live-page .bulk-rows caption,
+  .live-page .bulk-rows tbody {
+    display: block;
+  }
+  .live-page .bulk-rows thead {
+    display: none;
+  }
+  .live-page .bulk-rows tr {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    padding: 14px 0;
+    border-bottom: 1px solid #ffffff12;
+  }
+  .live-page .bulk-rows td {
+    border: 0;
+    padding: 0;
+    overflow-wrap: anywhere;
+  }
+  .live-page .bulk-rows td[data-label]::before {
+    content: attr(data-label) " ";
+    color: var(--k-dim);
+  }
+  .live-page .bulk-rows .row-order {
+    flex-basis: 100%;
+  }
 }
 .live-page .live-card {
   display: grid;

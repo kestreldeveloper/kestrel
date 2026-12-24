@@ -3,7 +3,7 @@ import { mount } from "./testHooks";
 
 // A price lock that ends while nobody is at the page: every quote takes a slot of the Provider's daily card limit.
 const LOCK_MS = 15 * 60_000;
-const s = vi.hoisted(() => ({ quotes: 0, fail: false }));
+const s = vi.hoisted(() => ({ quotes: 0, fail: false, closed: false, quote: {} as object }));
 const BUYER = "0x1111111111111111111111111111111111111111";
 const SAFE = "0x2222222222222222222222222222222222222222";
 
@@ -53,21 +53,24 @@ vi.mock("./unfinished", () => ({
   useStartedPayments: () => [],
   blocking: () => undefined,
 }));
-vi.mock("./api", () => ({
-  ApiError: class extends Error {},
+vi.mock("./api", async (real) => ({
+  ...(await real<typeof import("./api")>()),
   api: {
     quote: async () => {
       s.quotes += 1;
+      if (s.closed) throw new ApiError("Closed to new orders.", 503, "CLOSED");
       if (s.fail) throw new Error("No quote right now.");
       return {
         orderId: `ord_${s.quotes}`,
         calls: [],
         fees: { totalMicros: "0" },
         lockedUntil: new Date(Date.now() + LOCK_MS).toISOString(),
+        ...s.quote,
       };
     },
   },
 }));
+const { ApiError } = await import("./api");
 const { Checkout } = await import("../kestrel/live/Checkout");
 const { CardTerms } = await import("../kestrel/live/BuyParts");
 
@@ -75,6 +78,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   s.quotes = 0;
   s.fail = false;
+  s.closed = false;
+  s.quote = {};
 });
 afterEach(() => vi.useRealTimers());
 
@@ -137,4 +142,35 @@ test("the card's terms come before the pay button", async () => {
   const at = p.all().findIndex((e) => e.type === CardTerms);
   expect(at).toBeGreaterThan(-1);
   expect(at).toBeLessThan(p.all().indexOf(p.button("Pay and sign")!));
+});
+
+test("paid with ETH: the USDG that the second payment needs is said before the first", async () => {
+  s.quote = {
+    pay: { asset: "ETH", amount: "5000000000000000", decimals: 18 },
+    ethUsdPrice8: "300000000000",
+    fees: {
+      cardMicros: "50000000",
+      providerFeeMicros: "10000000",
+      relayFeeMicros: "40000",
+      kestrelFeeMicros: "0",
+      totalMicros: "10040000",
+    },
+    topupRequired: true,
+    topupEstimate: { providerMicros: "50100000", kestrelFeeMicros: "750000" },
+  };
+  const p = await reviewing();
+  const text = p.text();
+  expect(text).toContain("in USDG on Robinhood Chain, not in ETH");
+  expect(text).toMatch(/Your wallet will need about 50\.85 USDG plus the bridge fee/);
+  expect(text.indexOf("not in ETH")).toBeLessThan(text.indexOf("Pay and sign"));
+  s.quote = { ...s.quote, pay: { asset: "USDG", amount: "10040000", decimals: 6 } };
+  expect((await reviewing()).text()).not.toContain("not in ETH");
+});
+
+test("closed to new orders: said in plain words, and nothing was charged", async () => {
+  s.closed = true;
+  const p = await reviewing();
+  expect(p.all().map((e) => (e.props.error as Error)?.message)).toContain(
+    "Kestrel is not taking orders right now. Nothing was charged.",
+  );
 });

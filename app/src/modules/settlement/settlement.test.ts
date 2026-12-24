@@ -408,6 +408,8 @@ describe('settlement jobs', () => {
     expect(isSettlementJob('advance')).toBe(false);
     const out = (await runSettlementJob({ name: SETTLEMENT_JOBS.reconcile })) as { ok: boolean };
     expect(out.ok).toBe(true);
+    expect(isSettlementJob(SETTLEMENT_JOBS.latePayments)).toBe(true);
+    expect(await runSettlementJob({ name: SETTLEMENT_JOBS.latePayments })).toEqual({ found: 0, moved: 0 });
     await expect(runSettlementJob({ name: 'nope' })).rejects.toThrow('unknown');
     const conn = createRedis();
     const q = new Queue('orders', { connection: conn, prefix: 'kestrel-settle-test' });
@@ -417,6 +419,7 @@ describe('settlement jobs', () => {
       const ids = await getRedis().zrange('kestrel-settle-test:orders:repeat', '0', '-1');
       expect(ids.sort()).toEqual([
         'settlement-forget-emails',
+        'settlement-late-payments',
         'settlement-reconcile',
         'settlement-relay-refunds',
       ]);

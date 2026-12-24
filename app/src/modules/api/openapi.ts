@@ -130,7 +130,9 @@ const StoredOrder = {
     'With `quoteExpired: true` the answer is read from the order record: the quote is no longer kept (3 days), or the ' +
     'order is one card of a bulk batch, which is paid as a whole. It then cannot be paid from this answer: `calls` is ' +
     'empty, `contract`, `depositId` and `batchHash` are absent and `lockedUntil` is not in the future. `progress` ' +
-    'still says where the order is and whether its card can be loaded.',
+    'still says where the order is and whether its card can be loaded. `expired`: no payment was found before the ' +
+    'invoice ended. It does not prove that nothing was paid: a payment mined later (searched for 7 days, and whenever ' +
+    'its hash is reported) moves the order to `review`, to be refunded; no card is issued for it.',
   required: Order.required.filter((k) => k !== 'depositId' && k !== 'batchHash'),
   properties: { ...Order.properties, quoteExpired: { type: 'boolean' }, progress: { type: 'object' } },
 } as const;
@@ -145,6 +147,11 @@ const Product = {
     maxUsdMicros: micros,
     feeBps: { type: 'integer' },
     feeFlatMicros: micros,
+    loadFeeFlatMicros: {
+      ...micros,
+      description:
+        'The part of feeFlatMicros that every load of the card pays; the rest is charged once, when the card is issued. Absent for a card that is issued with its balance.',
+    },
     applePay: { type: 'boolean' },
     expiryMonths: {
       type: 'integer',
@@ -329,7 +336,41 @@ function orgPaths() {
           { name: 'limit', in: 'query', schema: { type: 'integer' } },
           { name: 'before', in: 'query', schema: str },
         ],
-        responses: { '200': ok('Orders'), ...orgAuth },
+        responses: {
+          '200': {
+            description: 'Orders',
+            content: json({
+              type: 'object',
+              properties: {
+                orders: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      orderId: str,
+                      status: str,
+                      productId: str,
+                      amountMicros: micros,
+                      totalMicros: { ...micros, description: "This order's own payment, loads not included" },
+                      loadPaidMicros: {
+                        ...micros,
+                        description:
+                          "Total of the card's paid load payments (refunded ones left out); 0 when it has none",
+                      },
+                      payWith: { enum: ['USDG', 'ETH'] },
+                      memberId: str,
+                      memo: { type: ['string', 'null'] },
+                      costCenter: { type: ['string', 'null'] },
+                      approvalRequestId: { type: ['string', 'null'] },
+                      createdAt: { type: 'string', format: 'date-time' },
+                    },
+                  },
+                },
+              },
+            }),
+          },
+          ...orgAuth,
+        },
       },
     },
     '/v1/orgs/{id}/checkout/quote': {
@@ -447,7 +488,13 @@ const BatchView = {
     payLockedUntil: { type: ['string', 'null'], format: 'date-time' },
     createdAt: { type: 'string', format: 'date-time' },
     updatedAt: { type: 'string', format: 'date-time' },
-    completedAt: { type: ['string', 'null'], format: 'date-time' },
+    completedAt: {
+      type: ['string', 'null'],
+      format: 'date-time',
+      description:
+        'When every card first had its final state and `batch.completed` was sent (once). If a payment is found after ' +
+        'the cards expired, `status` is `delivering` again while they are in review, and this time stays.',
+    },
   },
 } as const;
 const RowReport = {
@@ -630,7 +677,7 @@ function batchPaths() {
         }),
         responses: {
           '202': ok(
-            'Accepted as a hint (`stored` true only when every hash is kept; false: not waiting for a payment, over the ' +
+            'Accepted as a hint (`stored` true only when every hash is kept; false: no row is waiting or expired, over the ' +
               'per-minute budget, or not kept)',
           ),
           '400': error,
@@ -1159,7 +1206,8 @@ export function openApiDocument() {
           summary:
             'Report the payment transaction(s) as hints: one hash for a batch, or the deposit and fee hashes. The ' +
             "server finds the order's own payment on chain by its deposit id; a hint only says where to look first. " +
-            'Any well-formed hint is accepted (202), never blocks a later one, and cannot change the outcome.',
+            'Any well-formed hint is accepted (202), never blocks a later one, and cannot change the outcome. An expired ' +
+            'order is checked at once: its own payment, mined late, moves it to review for a refund.',
           parameters: [{ name: 'id', in: 'path', required: true, schema: str }],
           requestBody: {
             required: true,
@@ -1179,7 +1227,7 @@ export function openApiDocument() {
           responses: {
             '202': {
               description:
-                'Accepted; `stored` is true only when every reported hash is kept (false: the order is not waiting, ' +
+                'Accepted; `stored` is true only when every reported hash is kept (false: the order is not waiting or expired, ' +
                 'over the budget, or not kept). The network that asked for the quote has its own budget and reserved ' +
                 'hint slots (MON-L3).',
             },

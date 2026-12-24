@@ -57,6 +57,7 @@ import {
 import {
   assertTransition,
   IllegalTransition,
+  LATE_PAYMENT_ONLY,
   RELAY_REFUND_ONLY,
   TOPUP_CREDITED_ONLY,
   TRANSITIONS,
@@ -401,14 +402,19 @@ describe('state machine', () => {
           relayRefund: RELAY_REFUND_ONLY.has(`${from}>${to}`),
           attachedPayment: `${from}>${to}` === 'review>landed',
           topupCredited: TOPUP_CREDITED_ONLY.has(`${from}>${to}`),
+          latePayment: LATE_PAYMENT_ONLY.has(`${from}>${to}`),
         };
         if (legal) expect(() => assertTransition(from, to, actor, proof)).not.toThrow();
         else expect(() => assertTransition(from, to, actor, proof)).toThrow(IllegalTransition);
       }
   });
-  test('terminal states have no exits', () => {
-    for (const s of ['fulfilled', 'refunded', 'expired', 'unfunded'] as const)
-      expect(TRANSITIONS[s]).toEqual([]);
+  test('terminal states have no exits; an expired order leaves only for review, on a matched late payment', () => {
+    for (const s of ['fulfilled', 'refunded', 'unfunded'] as const) expect(TRANSITIONS[s]).toEqual([]);
+    expect(TRANSITIONS.expired).toEqual(['review']);
+    for (const actor of ['worker', 'owner'] as const) {
+      expect(() => assertTransition('expired', 'review', actor)).toThrow('proven on chain');
+      expect(() => assertTransition('expired', 'review', actor, { latePayment: true })).not.toThrow();
+    }
   });
   test('only the owner leaves review (the worker only to refunded, with a matched Relay refund)', () => {
     for (const to of ['refunded', 'paid', 'fulfilled'] as const) {
@@ -599,8 +605,13 @@ describe('submitTx (POST /v1/checkout/:id/submitted)', () => {
     expect(results.filter((r) => r.stored).length).toBe(config.PAYMENT_HINTS_PER_MIN);
     const g = await makeOrder();
     await recordBuiltOrder(g.order);
-    await forceStatus(g.order.orderId, ['built', 'expired']);
+    await forceStatus(g.order.orderId, ['built', 'landed']);
     expect((await submitTx(g.order.orderId, hash32('late'))).stored).toBe(false);
+    // an expired order takes one: its payment may have been mined late (late.ts)
+    const h = await makeOrder();
+    await recordBuiltOrder(h.order);
+    await forceStatus(h.order.orderId, ['built', 'expired']);
+    expect((await submitTx(h.order.orderId, hash32('late'))).stored).toBe(true);
   });
   test('unknown order is NOT_FOUND', async () => {
     await expect(submitTx(`ord_${'0'.repeat(32)}`, hash32('x'))).rejects.toThrow('not found');
@@ -1255,6 +1266,7 @@ describe('worker', () => {
         'money-provider-events',
         'money-sweep',
         'settlement-forget-emails',
+        'settlement-late-payments',
         'settlement-reconcile',
         'settlement-relay-refunds',
       ]);

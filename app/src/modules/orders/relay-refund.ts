@@ -4,6 +4,7 @@ import { AppError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { relayDeps } from '../relay/client';
 import { orderDeps, orderSettings } from './advance';
+import { LATE_REASON } from './late';
 import { claimsForOrder, claimsOnTxs } from './payments';
 import {
   ethRefundInRange,
@@ -306,7 +307,9 @@ export async function sweepRelayRefunds(): Promise<{ checked: number; refunded: 
       r.payWith === 'USDG' &&
       (r.reviewReason === 'relay_refund' ||
         r.reviewReason === 'relay_failure' ||
-        r.reviewReason === 'relay_stuck'),
+        r.reviewReason === 'relay_stuck' ||
+        // Relay may send back a deposit that reached it after its quote ended
+        r.reviewReason === LATE_REASON),
   );
   let refunded = 0;
   for (const r of rows) if ((await settleRelayRefund(r.id)).status === 'refunded') refunded++;

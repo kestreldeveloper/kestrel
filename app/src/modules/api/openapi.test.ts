@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { createApp } from '../../app';
 import { config } from '../../config';
 import { closeRedis } from '../../lib/redis';
+import { catalogCache } from '../checkout/routes';
 import { getProvider } from '../provider';
 import { openApiDocument, webhookEvents } from './openapi';
 
@@ -29,8 +30,23 @@ describe('OpenAPI document', () => {
     }
   });
   test('the catalog answers with the rules of every product, and each field it sends is described', async () => {
-    const res = await createApp().request('/v1/catalog');
-    const { products } = (await res.json()) as { products: { id: string; rules?: string }[] };
+    // a two-step card, which has every field
+    const provider = getProvider();
+    const real = provider.catalog;
+    provider.catalog = async () =>
+      (await real.call(provider)).map((p) => ({ ...p, loadFeeFlatMicros: 100_000n }));
+    catalogCache.clear();
+    let res: Response;
+    try {
+      res = await createApp().request('/v1/catalog');
+    } finally {
+      provider.catalog = real;
+      catalogCache.clear();
+    }
+    const { products } = (await res.json()) as {
+      products: { id: string; rules?: string; loadFeeFlatMicros?: string }[];
+    };
+    expect(products[0]?.loadFeeFlatMicros).toBe('100000');
     const rules = (await getProvider().catalog()).map((p) => [p.id, p.rules]);
     expect(rules.every(([, text]) => text)).toBe(true);
     expect(products.map((p) => [p.id, p.rules as string])).toEqual(rules as string[][]);

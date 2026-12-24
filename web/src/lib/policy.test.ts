@@ -205,3 +205,29 @@ describe("the workspace", () => {
     );
   });
 });
+
+describe("what an order cost in Cards, Ledger and Export", () => {
+  it("counts the load payments, and copes with an API that does not send them", async () => {
+    const { asCard, ledgerRow } = (await import("../kestrel/live/Workspace.jsx")) as unknown as {
+      asCard: (o: object) => { total: number };
+      ledgerRow: (c: object) => { totalPaidUsd: string };
+    };
+    const order = {
+      orderId: "ord_1",
+      status: "fulfilled",
+      productId: "visa_online",
+      amountMicros: "50000000",
+      totalMicros: "10790000",
+      payWith: "USDG",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    };
+    const paid = asCard({ ...order, loadPaidMicros: "50140000" });
+    expect(paid.total).toBeCloseTo(60.93, 6);
+    expect(ledgerRow(paid).totalPaidUsd).toBe("60.93");
+    expect(ledgerRow(asCard(order)).totalPaidUsd).toBe("10.79");
+    // nothing was paid for these: the total they carry is only quoted
+    for (const status of ["quoted", "built", "expired"])
+      expect(ledgerRow(asCard({ ...order, status })).totalPaidUsd).toBe("0.00");
+    expect(ledgerRow(asCard({ ...order, status: "review" })).totalPaidUsd).toBe("10.79");
+  });
+});

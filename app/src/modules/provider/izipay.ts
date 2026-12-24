@@ -88,6 +88,7 @@ function product(productId: string): Product {
   if (!info || !izipaySettings.cardTypes().includes(productId))
     throw new ProviderError('rejected', 'validation', 'UNKNOWN_PRODUCT');
   const issue = izipaySettings.issueFeeMicros();
+  const loadFlat = supplierFeeOf(0n, 0, NETWORK).networkFeeMicros;
   return {
     id: productId,
     network: info.network,
@@ -96,7 +97,8 @@ function product(productId: string): Product {
     maxUsdMicros: izipaySettings.maxCardMicros(),
     feeBps: izipaySettings.topupFeeBps(),
     // the issue fee plus izipay's BNB Chain network fee; quote() gives the exact cent-rounded total
-    feeFlatMicros: issue + supplierFeeOf(0n, 0, NETWORK).networkFeeMicros,
+    feeFlatMicros: issue + loadFlat,
+    loadFeeFlatMicros: loadFlat,
     applePay: info.applePay,
     expiryMonths: EXPIRY_MONTHS,
     rules: RULES,

@@ -751,9 +751,12 @@ describe("the other payments", () => {
       {
         row: 1,
         orderId: "ord_1",
+        productId: "visa_online",
+        amountMicros: "10000000",
         depositId: ID,
         amountIn: "10000000",
         kestrelFeeMicros: "150000",
+        providerFeeMicros: "0",
       },
     ],
   });

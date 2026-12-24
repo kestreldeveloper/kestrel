@@ -26,7 +26,7 @@ import { depositoryAbi } from '../checkout/guard';
 import { checkoutSettings, relayCap } from '../checkout/service';
 import { advanceOrder, orderDeps } from '../orders/advance';
 import type { ReceiptView } from '../orders/landed';
-import { updateCardStatus } from '../orders/repository';
+import { transition, updateCardStatus } from '../orders/repository';
 import { closeOrdersQueue } from '../orders/worker';
 import { getProvider, ProviderError } from '../provider';
 import { mockControl, mockProvider, twoStepMockProvider } from '../provider/mock';
@@ -626,10 +626,49 @@ describe('bulk batches', () => {
     const dup = await upload(o.orgId, CSV, o.token);
     expect(dup.status).toBe(409);
     expect(dup.body.error.message).toContain('already uploaded as batch');
+    // what to do about it: the same content is always the same batch, any change makes a new file
+    expect(dup.body.error.message).toContain('can no longer be paid, change any memo in the file');
     // an unknown batch is the route's own 404
     const missing = await get(`/v1/orgs/${o.orgId}/batches/bat_${'0'.repeat(32)}`, o.token);
     expect(missing.status).toBe(404);
     expect(missing.body.error.message).toBe('Batch not found.');
+  });
+
+  test('a payment found after every row expired opens the batch again, and the file is not to be ordered twice', async () => {
+    const o = await newOrg();
+    await post(`/v1/orgs/${o.orgId}/policy`, { approvalThreshold: 0 }, o.token);
+    await post(
+      `/v1/orgs/${o.orgId}/webhooks`,
+      { url: 'https://hooks.example.com/k', events: ['batch.completed'] },
+      o.token,
+    );
+    const batchId = (await upload(o.orgId, CSV, o.token)).body.batch.batchId as string;
+    const at = `/v1/orgs/${o.orgId}/batches/${batchId}`;
+    expect((await post(`${at}/approval`, {}, o.token)).body.decision).toBe('allow');
+    const pay = await post(`${at}/pay`, { buyer: BUYER, atomic: true }, o.token);
+    expect(pay.status).toBe(200);
+    const ids = (pay.body.rows as { orderId: string }[]).map((r) => r.orderId);
+    const state = async () => (await get(at, o.token)).body.batch;
+    const events = () => jobs.filter((j) => j.type === 'batch.completed');
+    for (const id of ids) await transition(id, 'built', 'expired', { actor: 'worker' });
+    const over = await state();
+    expect(over).toMatchObject({ status: 'failed', ok: 0, failed: 3 });
+    expect(events()).toHaveLength(1);
+    expect((await upload(o.orgId, CSV, o.token)).body.error.message).toContain('change any memo');
+
+    for (const id of ids)
+      await transition(id, 'expired', 'review', { actor: 'worker', proof: { latePayment: true } });
+    expect(await state()).toMatchObject({ status: 'delivering', failed: 0, completedAt: over.completedAt });
+    const dup = await upload(o.orgId, CSV, o.token);
+    expect(dup.status).toBe(409);
+    expect(dup.body.error.message).toContain('A payment for it was received');
+    expect(dup.body.error.message).not.toContain('change any memo');
+
+    // refunded: final again, and the event is not sent a second time
+    await getDb().update(orders).set({ status: 'refunded' }).where(eq(orders.batchId, batchId));
+    await rollupBatch(batchId);
+    expect(await state()).toMatchObject({ status: 'failed', failed: 3, completedAt: over.completedAt });
+    expect(events()).toHaveLength(1);
   });
 
   test('the emails of an upload nobody paid are deleted after 30 days; the same file can then be uploaded again', async () => {

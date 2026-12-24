@@ -29,6 +29,8 @@ PayWith = Literal["USDG", "ETH"]
 
 
 class _ProductRules(TypedDict, total=False):
+    #: The part of feeFlatMicros every load pays. Absent for one-step cards and in answers of older API versions.
+    loadFeeFlatMicros: str
     #: The Provider's rules and bank fees, to show before payment. Absent in answers of older API versions.
     rules: str
 
