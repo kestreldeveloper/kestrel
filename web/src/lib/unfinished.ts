@@ -30,6 +30,11 @@ export function describeUnfinished(
       text: "This order closed and no complete payment was seen for it. If your wallet still holds the payment, reject it there: do not sign it any more. If money left your wallet for it, contact support with this order id.",
       canContinue: false,
     };
+  if (seen === "waiting" && !allConfirmed(e) && e.steps.every((s) => s.state !== "sent"))
+    return {
+      text: "This order can no longer be paid from here. If your wallet still holds the payment, reject it there: do not sign it any more. If money left your wallet for it, contact support with this order id.",
+      canContinue: false,
+    };
   if (allConfirmed(e))
     return {
       text: "This payment is on chain and is being matched to the order. Do not pay again.",

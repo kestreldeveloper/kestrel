@@ -60,6 +60,7 @@ export type Product = {
   feeBps: number;
   feeFlatMicros: string;
   applePay: boolean;
+  /** Usual months to expiry, not confirmed for Mastercard: the date on the card is the one that counts. */
   expiryMonths: number;
   /** The Provider's rules and bank fees, to show before payment. Absent in answers of older API versions. */
   rules?: string;
@@ -73,7 +74,11 @@ export type Catalog = {
 export type WireCall = { to: `0x${string}`; data: `0x${string}`; value: string; chainId?: number };
 export type Order = {
   orderId: string;
+  /** The card product. Absent in answers of older API versions. */
+  productId?: string;
   status: string;
+  /** Set only on a StoredOrder, which cannot be paid. */
+  quoteExpired?: false;
   lockedUntil: string;
   fees: {
     cardMicros: string;
@@ -109,6 +114,16 @@ export type Order = {
   topupNote?: string;
   /** GET only: where the order is now; for a two-step card, whether a top-up is due or can be built. */
   progress?: OrderProgress;
+};
+/**
+ * What `Kestrel.order` answers when the quote is no longer kept, or the order is one card of a bulk batch (paid as a
+ * whole). It says where the order is and cannot be paid: `calls` is empty, and every verify function refuses it.
+ */
+export type StoredOrder = Omit<Order, 'quoteExpired' | 'depositId' | 'batchHash' | 'contract'> & {
+  quoteExpired: true;
+  depositId?: undefined;
+  batchHash?: undefined;
+  contract?: undefined;
 };
 export type OrderProgress = {
   status: string;
@@ -212,7 +227,7 @@ export class Kestrel {
     return this.req<Order>('POST', '/v1/checkout/quote', p);
   }
   order(id: string) {
-    return this.req<Order>('GET', `/v1/checkout/${encodeURIComponent(id)}`);
+    return this.req<Order | StoredOrder>('GET', `/v1/checkout/${encodeURIComponent(id)}`);
   }
   /**
    * A top-up of a two-step card (the card order's `progress.topup.available` is true). The first one puts the card's
@@ -247,6 +262,11 @@ function depositIdFor(fromResponse: unknown, expectDepositId?: string): string {
   if (expectDepositId !== undefined && !eq(fromResponse, expectDepositId))
     throw new DecodeRefused('deposit is not for this order');
   return fromResponse;
+}
+
+/** An answer without a quote is never payable, whatever else it carries. */
+function hasQuote(order: Order | StoredOrder): asserts order is Order {
+  if (order.quoteExpired) throw new DecodeRefused('this order has no quote to pay');
 }
 
 /**
@@ -324,7 +344,13 @@ function checkFee(
  * decimal strings; `cardMicros` may be a bigint or a canonical decimal string (SDK-06).
  * Throws DecodeRefused otherwise. Returns the lines to show.
  */
-export function verifyOrder(order: Order, buyer: string, feeSafe: string, expect?: string | VerifyExpect) {
+export function verifyOrder(
+  order: Order | StoredOrder,
+  buyer: string,
+  feeSafe: string,
+  expect?: string | VerifyExpect,
+) {
+  hasQuote(order);
   const e = expectOf(expect);
   const asset = order.pay?.asset;
   if (asset !== 'USDG' && asset !== 'ETH') throw new DecodeRefused('unknown payment asset');
@@ -373,13 +399,14 @@ export function verifyTopup(t: Topup, buyer: string, walletChainId: number, expe
  * fee for this buyer on Robinhood Chain. Throws DecodeRefused otherwise.
  */
 export function verifyContractOrder(
-  order: Order,
+  order: Order | StoredOrder,
   buyer: string,
   feeSafe: string,
   checkout: string,
   call: WireCall | undefined = order.contract?.call,
   expect?: string | VerifyExpect,
 ) {
+  hasQuote(order);
   const e = expectOf(expect);
   const expectDepositId = e.depositId;
   const c = order.contract;
@@ -431,7 +458,12 @@ export type CardTopupExpect = VerifyExpect & {
  * its deposit). A top-up with no fee line passes whatever was paid before.
  * Throws DecodeRefused otherwise. Returns the lines to show.
  */
-export function verifyCardTopup(order: Order, buyer: string, feeSafe: string, expect: CardTopupExpect) {
+export function verifyCardTopup(
+  order: Order | StoredOrder,
+  buyer: string,
+  feeSafe: string,
+  expect: CardTopupExpect,
+) {
   if (order.leg !== 'topup') throw new DecodeRefused('not a top-up payment');
   if (typeof order.parentOrderId !== 'string' || order.parentOrderId !== expect.parentOrderId)
     throw new DecodeRefused('top-up of another card');

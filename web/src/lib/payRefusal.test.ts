@@ -6,7 +6,11 @@ import type { DecodedBatch } from "./decode";
 
 // The pages as a connected buyer sees them, with and without a fee Safe in the site's configuration.
 const SAFE = "0x00000000000000000000000000000000000fee05";
-const site = vi.hoisted(() => ({ feeSafe: undefined as string | undefined }));
+const site = vi.hoisted(() => ({
+  feeSafe: undefined as string | undefined,
+  /** Instead of the catalogue with its one card. */
+  catalog: undefined as object | undefined,
+}));
 vi.mock("../config", async (original) => {
   const m = await original<typeof import("../config")>();
   const config = Object.defineProperty({ ...m.config }, "feeSafe", { get: () => site.feeSafe });
@@ -28,24 +32,26 @@ vi.mock("../kestrel/live/WalletButton", () => ({ WalletButton: () => null }));
 vi.mock("../kestrel/live/TopupPanel", () => ({ TopupPanel: () => null }));
 vi.mock("../kestrel/live/ProductList", async (original) => ({
   ...(await original<object>()),
-  useCatalog: () => ({
-    state: "ready",
-    data: {
-      products: [
-        {
-          id: "p1",
-          network: "Visa",
-          region: "US",
-          minUsdMicros: "10000000",
-          maxUsdMicros: "500000000",
-          feeBps: 300,
-          feeFlatMicros: "100000",
-          expiryMonths: 12,
-          applePay: true,
-        },
-      ],
+  useCatalog: () =>
+    site.catalog ?? {
+      state: "ready",
+      data: {
+        products: [
+          {
+            id: "p1",
+            network: "Visa",
+            region: "US",
+            minUsdMicros: "10000000",
+            maxUsdMicros: "500000000",
+            feeBps: 300,
+            feeFlatMicros: "100000",
+            expiryMonths: 12,
+            applePay: true,
+            rules: "No cash withdrawals.",
+          },
+        ],
+      },
     },
-  }),
 }));
 
 const NONE = "no fee Safe address configured";
@@ -76,6 +82,7 @@ const button = (html: string, label: string) =>
 
 beforeEach(() => {
   site.feeSafe = undefined;
+  site.catalog = undefined;
   vi.stubGlobal("window", { location: { search: "", pathname: "/checkout", href: "" } });
 });
 
@@ -109,6 +116,49 @@ describe("a site with no fee Safe takes no payment", () => {
     const payment = { calls: [], total: "0", fee: "0", rows: [] } as never;
     const allowed = { buyer: "", usdg: "", depositories: [], feeSafe: "" };
     expect(() => verifyBulk(payment, allowed)).toThrow(NONE);
+  });
+});
+
+describe("before a card is loaded", () => {
+  const html = async (props: object) => {
+    site.feeSafe = SAFE;
+    const { CardTopupPanel } = await import("../kestrel/live/CardTopupPanel");
+    return renderToStaticMarkup(createElement(CardTopupPanel, { card: { ...card, ...props } }));
+  };
+  test("the Provider's rules for this card stand above the button", async () => {
+    const page = await html({ productId: "p1" });
+    expect(page).toContain("No cash withdrawals.");
+    expect(page.indexOf("No cash withdrawals.")).toBeLessThan(
+      page.indexOf("Load the card</button>"),
+    );
+  });
+  test("a card whose rules are not known says so", async () => {
+    expect(await html({})).toContain("could not be shown");
+  });
+  test("the rules are still loading: no load is built yet", async () => {
+    site.catalog = { state: "loading" };
+    const page = await html({ productId: "p1" });
+    expect(page).toContain("Loading the Provider");
+    expect(page).not.toContain("could not be shown");
+    expect(button(page, "Load the card")).toContain("disabled");
+  });
+  test("the rules cannot be read: no load is built, and they can be asked for again", async () => {
+    site.catalog = { state: "error", error: new Error("no answer"), reload: () => undefined };
+    const page = await html({ productId: "p1" });
+    expect(page).toContain("no answer");
+    expect(button(page, "Try again")).not.toBe("");
+    expect(button(page, "Load the card")).toContain("disabled");
+  });
+  test("a card type that has left the catalogue: its owner is warned and can still load it", async () => {
+    const page = await html({ productId: "retired" });
+    expect(page).toContain("could not be shown");
+    expect(button(page, "Load the card")).not.toContain("disabled");
+  });
+  test("a card that cannot be loaded now shows neither", async () => {
+    const progress = { ...card.progress, topup: { due: false, available: false, latest: null } };
+    const page = await html({ productId: "p1", progress });
+    expect(page).not.toContain("No cash withdrawals.");
+    expect(button(page, "Load the card")).toBe("");
   });
 });
 

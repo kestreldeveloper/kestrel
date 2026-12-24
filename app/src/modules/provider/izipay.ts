@@ -62,7 +62,7 @@ const BSC_USDT_DECIMALS = 18;
 const RULES =
   'Virtual prepaid card for online use. Bank fees on card activity come from the card balance ' +
   '(cross-border 1 to 2%, 0.30 USD on purchases under 50 USD, 0.40 USD non-USD, 0.20 USD per 3-D Secure check).';
-/** Not stated by izipay; read on the first live card (Visa issued 2026-12, expires 12/28). */
+/** Not stated by izipay; read on the first live card (Visa issued 2026-12, expires 12/28). Not confirmed for Mastercard. */
 const EXPIRY_MONTHS = 24;
 
 const EMAIL = /^[^\s@,]{1,64}@[^\s@,]{1,190}$/;

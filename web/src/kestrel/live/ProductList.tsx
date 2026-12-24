@@ -1,6 +1,6 @@
 import { Link } from "./nav";
 import { api, type Catalog } from "../../lib/api";
-import { cardName } from "../../lib/cardInfo";
+import { cardName, expiryText } from "../../lib/cardInfo";
 import { describeFee, usd } from "../../lib/money";
 import { useApi } from "../../lib/useApi";
 import { ErrorBox, Loading } from "./ui";
@@ -46,7 +46,7 @@ export function ProductList({ catalog }: { catalog: ReturnType<typeof useCatalog
               {describeFee(p.feeBps, p.feeFlatMicros)}
             </td>
             <td data-label="Apple Pay">{p.applePay ? "Yes" : "No"}</td>
-            <td data-label="Expiry">{p.expiryMonths} months</td>
+            <td data-label="Expiry">{expiryText(p)}</td>
             <td className="row-action">
               <Link className="k-button" to={`/checkout?product=${encodeURIComponent(p.id)}`}>
                 Buy

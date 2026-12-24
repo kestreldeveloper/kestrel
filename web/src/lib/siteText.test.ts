@@ -118,7 +118,10 @@ describe("the live site", () => {
       /rows of GET \/v1\/orgs\/\{orgId\}\/batches\/\{batchId\}.*orderStatus issued/,
     );
     expect(await page("/developers")).toContain('id="create-order"');
-    expect(text(await page("/docs"))).toContain("for a card bought in a batch, through the API");
+    expect(dev).toContain("answers with quoteExpired and no calls");
+    expect(text(await page("/docs"))).toContain("can load it again from its order page");
+    for (const p of PAGES)
+      expect(text(await page(p)), p).not.toMatch(/batch, through the API|cannot load a card/);
     const story = text(await page("/case-study"));
     expect(story).not.toMatch(/Fund once|Chosen asset/);
     expect(story).toContain("One USDG payment to issue, then one per card");

@@ -54,9 +54,10 @@ export type PayEntry = {
   settled?: true;
   /**
    * Settled, but not because the server has the payment. closed: the order closed, or the buyer put the payment away.
-   * unkept: it is on chain, and older than the server keeps an order.
+   * unkept: it is on chain, and the server does not know the order. unmatched: it is on chain, the quote is gone, and
+   * the server still has not matched it to the order.
    */
-  end?: "closed" | "unkept";
+  end?: "closed" | "unkept" | "unmatched";
 };
 export type PaySeed = Omit<PayEntry, "steps" | "at" | "aside" | "settled" | "end">;
 

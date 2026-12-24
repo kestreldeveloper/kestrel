@@ -409,6 +409,12 @@ describe('bulk batches', () => {
     const os = await getDb().select().from(orders).where(eq(orders.batchId, batchId));
     expect(os).toHaveLength(3);
     expect(os.every((x) => x.kind === 'batch' && x.orgId === o.orgId && x.status === 'built')).toBe(true);
+    // each card has its order page, by the order id its row names; it is paid with the batch, never from there
+    const listed = (await get(`/v1/orgs/${o.orgId}/batches/${batchId}`, o.token)).body.rows as Body[];
+    expect(listed.map((r) => r.orderId)).toEqual(rows.map((r) => r.orderId));
+    const one = await get(`/v1/checkout/${rows[0]?.orderId}`);
+    expect(one).toMatchObject({ status: 200, body: { quoteExpired: true, calls: [], status: 'built' } });
+    for (const secret of [batchId, o.orgId, 'ana@', 'HYPERLINK']) expect(one.text).not.toContain(secret);
     const after = await getDb().select().from(batchRows).where(eq(batchRows.batchId, batchId));
     expect(after.every((r) => r.emailEnc === null && r.status === 'invoiced')).toBe(true);
 

@@ -16,7 +16,7 @@ import { closeRedis, getRedis } from '../../lib/redis';
 import { windDownSettings } from '../../lib/windDown';
 import { decodeCheckoutBatch } from '../../shared/decode';
 import { advanceOrder, orderDeps, orderSettings } from '../orders/advance';
-import { getOrder, transition } from '../orders/repository';
+import { getOrder, insertBatchOrder, transition } from '../orders/repository';
 import { assertTransition, IllegalTransition, TRANSITIONS } from '../orders/states';
 import { moneyDeps } from '../orders/worker';
 import { httpSettings } from '../provider/http';
@@ -351,6 +351,152 @@ describe('building the top-up payment', () => {
       body: JSON.stringify({ buyer: OTHER }),
     });
     expect(other.status).toBe(404);
+  });
+});
+
+describe('GET /v1/checkout/:id without a quote copy', () => {
+  // biome-ignore lint/suspicious/noExplicitAny: response bodies are read loosely in tests
+  type Body = Record<string, any>;
+  const read = async (id: string) => {
+    const r = await createApp().request(`/v1/checkout/${id}`);
+    const text = await r.text();
+    return { status: r.status, text, body: JSON.parse(text) as Body };
+  };
+  const topup = (id: string, buyer: string) =>
+    createApp().request(`/v1/checkout/${id}/topup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.9' },
+      body: JSON.stringify({ buyer }),
+    });
+  /** The quote copy of an order is dropped after 3 days. */
+  const drop = async (id: string) => expect(await getRedis().del(`checkout:order:${id}`)).toBe(1);
+
+  test('a card order: the same facts as the quote, and nothing to pay with', async () => {
+    const id = await issuedCard();
+    const live = await read(id);
+    await drop(id);
+    const kept = await read(id);
+    expect(kept.status).toBe(200);
+    const { calls, contract, depositId, batchHash, topupEstimate, status, ...same } = live.body;
+    expect(calls).toHaveLength(2);
+    expect(kept.body).toEqual({
+      ...same,
+      // the price lock of this quote still runs: it is over as far as this answer goes
+      lockedUntil: expect.any(String),
+      status: 'issued',
+      quoteExpired: true,
+      calls: [],
+    });
+    expect(same.productId).toBe('visa-us-virtual');
+    expect(Date.parse(live.body.lockedUntil)).toBeGreaterThan(Date.now());
+    expect(Date.parse(kept.body.lockedUntil)).toBeLessThanOrEqual(Date.now());
+    expect(kept.text).not.toContain(depositId);
+    // the payer loads the card from here; nobody else
+    expect((await topup(id, OTHER)).status).toBe(404);
+    expect((await topup(id, BUYER)).status).toBe(201);
+  });
+
+  test('a card of a bulk batch: readable, loadable by its payer only, and nothing of its organization', async () => {
+    const orderId = `ord_${'b1'.repeat(16)}`;
+    const batchId = `bat_${'b2'.repeat(16)}`;
+    const emailHash = `0x${'e3'.repeat(32)}`;
+    const invoice = await twoStepMockProvider.createInvoice({ ...req, idemKey: orderId });
+    const fee = kestrelFee(FACE, config.KESTREL_FEE_BPS);
+    const deposit = { to: DEPOSITORY as Hex, data: '0xfeed' as Hex, value: '0' };
+    await insertBatchOrder(getDb(), {
+      orderId,
+      batchId,
+      payer: BUYER,
+      productId: req.productId,
+      amountMicros: FACE,
+      providerFeeMicros: 10_000_000n,
+      relayFeeMicros: 40_000n,
+      kestrelFeeMicros: fee,
+      amountIn: 10_040_000n,
+      maxTotalMicros: 12_000_000n,
+      relayRequestId: `0x${'d4'.repeat(32)}`,
+      invoiceId: invoice.invoiceId,
+      invoiceExpiresAt: invoice.expiresAt,
+      lockedUntil: new Date(Date.now() + 10 * MIN),
+      recipientEmailHash: emailHash,
+      batchHash: `0x${'f5'.repeat(32)}`,
+      deposit,
+      feeSafe: FEE_SAFE,
+      topupRequired: true,
+      createdAt: new Date(),
+    });
+    const orgId = `org_${'c6'.repeat(16)}`;
+    await getDb().update(orders).set({ orgId }).where(eq(orders.id, orderId));
+    const built = await read(orderId);
+    expect(built.body).toMatchObject({ status: 'built', quoteExpired: true, calls: [] });
+    expect(Date.parse(built.body.lockedUntil)).toBeLessThanOrEqual(Date.now());
+    expect((await topup(orderId, BUYER)).status).toBe(409);
+
+    await force(orderId, ['built', 'landed', 'bridged', 'paid']);
+    await mockControl.markPaid(invoice.invoiceId);
+    expect(await advanceOrder(orderId)).toBe('issued');
+    const issued = await read(orderId);
+    expect(issued.body.progress).toEqual({
+      status: 'issued',
+      leg: 'card',
+      supportId: null,
+      topup: { due: true, available: true, credited: 0, latest: null },
+    });
+    expect(issued.body.topupRequired).toBe(true);
+    // exactly these fields: no payer, email, organization, batch, invoice or built call among them
+    expect(Object.keys(issued.body).sort()).toEqual(
+      'calls fees leg lockedUntil orderId pay productId progress quoteExpired relayRequestId status topupNote topupRequired'.split(
+        ' ',
+      ),
+    );
+    for (const secret of [batchId, orgId, emailHash, invoice.invoiceId, deposit.data, 'f5f5f5', BUYER])
+      expect(issued.text).not.toContain(secret);
+
+    expect((await topup(orderId, OTHER)).status).toBe(404);
+    const paid = await topup(orderId, BUYER);
+    expect(paid.status).toBe(201);
+    // its Kestrel fee was paid with the batch
+    expect(((await paid.json()) as Body).fees.kestrelFeeMicros).toBe('0');
+  });
+
+  test('a load payment, open and then done', async () => {
+    const id = await issuedCard();
+    const leg = await createCardTopup({ parentOrderId: id, buyer: BUYER });
+    await drop(id);
+    await drop(leg.orderId);
+    expect((await read(id)).body.progress.topup).toEqual({
+      due: false,
+      available: false,
+      credited: 0,
+      latest: { orderId: leg.orderId, status: 'built' },
+    });
+    const open = await read(leg.orderId);
+    expect(open.body).toMatchObject({ leg: 'topup', parentOrderId: id, status: 'built', calls: [] });
+    await settle(leg);
+    expect((await read(id)).body.progress).toMatchObject({
+      status: 'fulfilled',
+      topup: { due: false, available: true, credited: 1 },
+    });
+  });
+
+  test('review, refunded and expired orders say so and offer no load', async () => {
+    const id = await issuedCard();
+    await drop(id);
+    for (const status of ['review', 'refunded', 'expired'] as const) {
+      await getDb().update(orders).set({ status, supportId: 'KST-1' }).where(eq(orders.id, id));
+      const { body } = await read(id);
+      expect(body).toMatchObject({ status, quoteExpired: true, calls: [] });
+      expect(body.progress).toMatchObject({ status, supportId: 'KST-1' });
+      expect(body.progress.topup).toMatchObject({ due: false, available: false });
+    }
+  });
+
+  test('an unknown id and a malformed one get the same 404', async () => {
+    for (const id of [`ord_${'0'.repeat(32)}`, 'ord_x']) {
+      const r = await read(id);
+      expect(r.status).toBe(404);
+      expect(r.body.error).toMatchObject({ code: 'NOT_FOUND', message: 'Order not found.' });
+    }
   });
 });
 

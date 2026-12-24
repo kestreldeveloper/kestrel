@@ -89,13 +89,20 @@ class _OrderBase(TypedDict):
     fees: Fees
     pay: Pay
     relayRequestId: str
-    #: The Relay deposit id (protocol order id) every deposit call carries: which Relay order the money pays.
-    depositId: str
-    batchHash: str
     calls: list[WireCall]
 
 
 class Order(_OrderBase, total=False):
+    #: The card product. Absent in answers of older API versions.
+    productId: str
+    #: GET only: the quote is no longer kept, or the order is one card of a bulk batch (paid as a whole). The answer
+    #: then says where the order is and cannot be paid: ``calls`` is empty, ``contract``, ``depositId`` and
+    #: ``batchHash`` are absent, and the verify functions refuse it.
+    quoteExpired: bool
+    #: The Relay deposit id (protocol order id) every deposit call carries: which Relay order the money pays. Always
+    #: set on a quote; absent with ``quoteExpired``, as is ``batchHash``.
+    depositId: str
+    batchHash: str
     ethUsdPrice8: str
     #: Two-step card Provider: "card" is the order you quoted; with ``topupRequired`` it pays the issue invoice only
     #: (no Kestrel fee) and the face value is a second payment (``card_topup``) once the card is issued. "topup" is a
@@ -352,6 +359,8 @@ def verify_order(
     than the amount shown, and a fee no higher than KESTREL_FEE_BPS (or ``max_fee_bps``) of the order (SDK-05). Pass
     ``card_micros`` (the amount you asked for) so the fee is checked against the card itself, and ``asset`` so the unit
     is yours too. Values must be canonical decimal strings. Raises DecodeRefused otherwise."""
+    if isinstance(order, dict) and order.get("quoteExpired"):
+        raise DecodeRefused("this order has no quote to pay")
     want_asset = asset
     pay = order.get("pay") if isinstance(order, dict) else None
     asset = pay.get("asset") if isinstance(pay, dict) else None

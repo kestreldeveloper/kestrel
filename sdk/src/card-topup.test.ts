@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { DecodeRefused } from './decode';
-import { type CardTopupExpect, Kestrel, type Order, verifyCardTopup, verifyOrder } from './index';
+import { type CardTopupExpect, Kestrel, type Order, type StoredOrder, verifyCardTopup, verifyContractOrder, verifyOrder } from './index';
 
 type Vector = {
   name: string;
@@ -53,6 +53,34 @@ describe('verifyCardTopup (shared vectors)', () => {
     });
     expect(d.lines.some((l) => l.kind === 'fee')).toBe(false);
   });
+});
+
+test('an order read without its quote is tolerated and never payable', async () => {
+  const { order, check } = unwire(VECTORS.find((v) => v.expect.ok) as Vector);
+  const { depositId, batchHash, contract, ...rest } = order;
+  const answer = { ...rest, quoteExpired: true, calls: [], progress: { status: 'issued', leg: 'card', supportId: null } };
+  const k = new Kestrel({
+    baseUrl: 'https://api.example.test',
+    fetch: (async () => new Response(JSON.stringify(answer))) as unknown as typeof fetch,
+  });
+  const read = await k.order(order.orderId);
+  expect(read.progress?.status).toBe('issued');
+  // the types: a quote always has its deposit id, and an order read again has one once it is known to have a quote
+  const quoted: string = order.depositId;
+  const again: string | undefined = read.quoteExpired ? read.depositId : read.depositId.toLowerCase();
+  expect([typeof quoted, again]).toEqual(['string', undefined]);
+  const buyer = '0x1111111111111111111111111111111111111111';
+  const safe = '0x00000000000000000000000000000000000fee05';
+  const why = 'this order has no quote to pay';
+  // refused by its mark, even when it carries the calls of a good payment
+  for (const o of [read, { ...order, quoteExpired: true } as unknown as StoredOrder]) {
+    expect(() => verifyOrder(o, buyer, safe)).toThrow(why);
+    expect(() => verifyCardTopup(o, buyer, safe, check)).toThrow(why);
+    expect(() => verifyContractOrder(o, buyer, safe, safe)).toThrow(why);
+  }
+  // and refused without the mark: there is nothing to sign
+  expect(() => verifyOrder({ ...order, calls: [] }, buyer, safe)).toThrow(DecodeRefused);
+  expect(() => verifyOrder({ ...read, quoteExpired: false } as unknown as Order, buyer, safe)).toThrow(DecodeRefused);
 });
 
 test('Kestrel.cardTopup posts to the card order', async () => {

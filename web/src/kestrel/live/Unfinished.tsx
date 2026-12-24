@@ -27,8 +27,12 @@ import { Notice } from "./ui";
 import { WalletButton } from "./WalletButton";
 
 const CHECK_MS = 20_000;
-/** The server keeps an order this long after its quote (ORDER_TTL_SEC in the API). */
+/** The server keeps the quote of an order this long (ORDER_TTL_SEC in the API). */
 const ORDER_KEPT_MS = 3 * 86_400_000;
+
+/** For a payment on chain whose order closed without it and is still kept: its page can be opened. */
+const CLOSED_UNMATCHED =
+  "Your payment for this order is on chain, but the order closed and the payment was not matched to it. See the order below, and contact support with this order id before you pay again.";
 
 /** The order page, with the hashes that are known: they make it say that the payment was sent. */
 const orderPage = (id: string, hashes: string[]) =>
@@ -59,6 +63,13 @@ export const settledNotices = (entries: PayEntry[]) =>
         Your earlier payment for order <span className="mono">{e.id}</span> is on chain, and that
         order is no longer kept here. If the {e.kind === "load" ? "balance" : "card"} did not
         arrive, contact support with this order id. A new one here is a separate payment.
+      </Notice>
+    ) : e.end === "unmatched" ? (
+      <Notice key={e.id} tone="warn">
+        Your earlier payment for order <span className="mono">{e.id}</span> is on chain, and it was
+        not matched to that order.{" "}
+        <Link to={`/order/${encodeURIComponent(e.id)}`}>See that order</Link> and contact support
+        with its id before you pay again. A new one here is a separate payment.
       </Notice>
     ) : (
       <Notice key={e.id} tone="ok">
@@ -207,7 +218,8 @@ export function UnfinishedOrder({
       setError(null);
       if (o !== "gone" && orderSeen(o) === "open") e = await proveDeposit(id, o.calls);
       const hashes = knownHashes(e);
-      if (orderSeen(o) === "open" && hashes.length > 0)
+      // a waiting order cannot be paid from here, and the server still looks for its payment
+      if ((orderSeen(o) === "open" || orderSeen(o) === "waiting") && hashes.length > 0)
         await api.submitted(id, hashes).catch(() => undefined);
       if (orderSeen(o) === "seen") {
         // the server has the payment: from here on the order page tells the rest. Whoever is paying meanwhile (the page
@@ -222,9 +234,10 @@ export function UnfinishedOrder({
         leaving = true;
         navigate(orderPage(id, hashes));
       }
-      // so old that the server has dropped it: nothing will ever settle it, and it must not hold up a new one
-      if (o === "gone" && !onOrderPage && e && allConfirmed(e) && Date.now() - e.at > ORDER_KEPT_MS)
-        settleEntry(id, undefined, "unkept");
+      // so old that the server has dropped its quote: nothing will ever settle it, and it must not hold up a new one
+      const dropped = o === "gone" || (o.quoteExpired && orderSeen(o) !== "seen");
+      if (dropped && !onOrderPage && e && allConfirmed(e) && Date.now() - e.at > ORDER_KEPT_MS)
+        settleEntry(id, undefined, o === "gone" ? "unkept" : "unmatched");
       past.current = false;
     } catch (x) {
       setError((x as Error).message);
@@ -339,6 +352,7 @@ export function UnfinishedOrder({
       entry={entry}
       seen={seen}
       title={load ? "A load payment is not finished" : "A payment is not finished"}
+      text={lost && order !== "gone" ? CLOSED_UNMATCHED : undefined}
       busy={busy}
       error={error}
       onCheck={() => void check()}

@@ -72,7 +72,7 @@ const { dropStep, readEntry, removeEntry, settleEntry } = await import("./payJou
 const { Bulk } = await import("../kestrel/live/Bulk");
 const { CardRules } = await import("../kestrel/live/BuyParts");
 const { Loading } = await import("../kestrel/live/ui");
-const { DAILY_LIMITS, TWO_PAYMENTS } = await import("./batchFacts");
+const { DAILY_LIMITS, LOAD_WHERE, TWO_PAYMENTS } = await import("./batchFacts");
 
 const payment = () =>
   ({
@@ -104,7 +104,11 @@ Object.assign(bulk.bulkApi, {
     if (s.issued)
       return {
         batch: view(id, "delivering"),
-        rows: [{ row: 1, status: "delivering", orderStatus: "issued" }],
+        rows: [
+          { row: 1, status: "delivering", orderStatus: "issued", orderId: "ord_1" },
+          { row: 2, status: "delivered", orderStatus: "fulfilled", orderId: "ord_2" },
+          { row: 3, status: "failed", orderStatus: "refunded", orderId: "ord_3" },
+        ],
         payment: null,
       };
     return {
@@ -199,11 +203,7 @@ test("before the pay button: the limits, the second payment and the rules of eac
   const text = p.text();
   const pay = text.indexOf("Sign and pay");
   expect(pay).toBeGreaterThan(-1);
-  for (const t of [
-    DAILY_LIMITS,
-    TWO_PAYMENTS,
-    "The order page cannot load a card from a batch yet",
-  ]) {
+  for (const t of [DAILY_LIMITS, TWO_PAYMENTS, LOAD_WHERE]) {
     expect(text).toContain(t);
     expect(text.indexOf(t)).toBeLessThan(pay);
   }
@@ -221,6 +221,10 @@ test("a paid batch whose card has no balance yet says so, in its row and above i
   const html = renderToStaticMarkup(createElement(table?.type as never, table?.props));
   expect(html).toContain("Issued, not loaded");
   expect(html).not.toContain("On its way");
+  // each issued card leads to its order page, where it is loaded; a refunded one has nothing to load
+  expect(html).toContain('<a href="/order/ord_1">Load this card</a>');
+  expect(html).toContain('<a href="/order/ord_2">See the order</a>');
+  expect(html).not.toContain("ord_3");
   expect(p.text()).toContain(TWO_PAYMENTS);
   const facts = p.all().filter((e) => e.type === "dd");
   expect(facts[1]?.props.children).toBe("Cards issued, not all loaded");
@@ -266,6 +270,7 @@ test("the catalogue failed: the warning stays, and it can be asked again", async
   const p = await page();
   expect(rulesOf(p)).toEqual([undefined]);
   expect(p.all().find((e) => e.props.error === error)?.props.retry).toBe(reload);
+  expect(p.button("Sign and pay")?.props.disabled).toBe(true);
 });
 
 test("two tabs: the other tab paid and saw it land first", async () => {

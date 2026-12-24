@@ -380,7 +380,7 @@ export function Docs() {
                 ],
                 [
                   "Card use",
-                  "No ATM withdrawals or cash-out. The wallet that paid for a card can load it again, from its order page or, for a card bought in a batch, through the API, within the card’s range and daily limits. Some programs also exclude subscriptions or money transfers.",
+                  "No ATM withdrawals or cash-out. The wallet that paid for a card can load it again from its order page, within the card’s range and daily limits. Some programs also exclude subscriptions or money transfers.",
                 ],
                 [
                   "Identity",

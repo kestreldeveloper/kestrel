@@ -236,6 +236,8 @@ describe('simulated orders', () => {
     expect(done.body.card.status).toBe('delivered');
     expect(done.body.card.last4).toMatch(/^\d{4}$/);
     expect((await call(sandboxApp, 'GET', `/v1/sandbox/orders/${id}`, key)).body).toEqual(done.body);
+    // the public order route does not: this order is read with a key of its organization
+    expect((await call(sandboxApp, 'GET', `/v1/checkout/${id}`)).status).toBe(404);
     // the normal org routes show it too
     const listed = await call(sandboxApp, 'GET', `/v1/orgs/${ORG}/orders`, key);
     expect(listed.body.orders.map((o: Body) => o.orderId)).toEqual([id]);

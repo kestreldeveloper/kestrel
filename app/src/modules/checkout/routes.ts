@@ -1,6 +1,7 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { config } from '../../config';
+import { isSandbox } from '../../lib/environment';
 import { AppError } from '../../lib/errors';
 import type { Env } from '../../lib/http';
 import {
@@ -16,7 +17,7 @@ import { rawJsonBody } from '../auth/http';
 import { reserveTopup } from '../fraud';
 import { countryOf, peerOf } from '../fraud/geofence';
 import { getTopupStatus, onSubmitted } from '../orders';
-import { getOrder } from '../orders/repository';
+import { getOrder, type OrderRow } from '../orders/repository';
 import { getProvider, type Product } from '../provider';
 import { createCardTopup, topupLegsOf } from './card-topup';
 import { type CheckoutOrder, createCheckout, getCheckout } from './service';
@@ -82,6 +83,7 @@ export const TOPUP_NOTE =
 export function view(o: CheckoutOrder) {
   return {
     orderId: o.orderId,
+    productId: o.productId,
     status: o.status,
     lockedUntil: new Date(o.lockedUntil).toISOString(),
     fees: {
@@ -114,14 +116,44 @@ export function view(o: CheckoutOrder) {
 }
 
 /**
+ * The same order from its Postgres row, when there is no quote copy: it is kept for 3 days, and the orders of a bulk
+ * batch never had one. It says what was ordered and never how to pay it: no calls, no contract section, no deposit id
+ * or batch hash, and a price lock that is over. Like the live answer it names no email, organization, batch or memo.
+ */
+export function storedView(row: OrderRow) {
+  return {
+    orderId: row.id,
+    productId: row.productId,
+    status: row.status,
+    quoteExpired: true,
+    lockedUntil: new Date(Math.min(row.lockedUntil.getTime(), Date.now())).toISOString(),
+    fees: {
+      cardMicros: row.amountMicros.toString(),
+      providerFeeMicros: row.providerFeeMicros.toString(),
+      relayFeeMicros: row.relayFeeMicros.toString(),
+      kestrelFeeMicros: row.kestrelFeeMicros.toString(),
+      totalMicros: row.totalMicros.toString(),
+      maxTotalMicros: row.maxTotalMicros.toString(),
+    },
+    pay: { asset: row.payWith, amount: row.total.toString(), decimals: row.payWith === 'ETH' ? 18 : 6 },
+    ...(row.ethUsdPrice8 ? { ethUsdPrice8: row.ethUsdPrice8.toString() } : {}),
+    relayRequestId: row.relayRequestId,
+    calls: [],
+    leg: row.leg,
+    ...(row.parentOrderId ? { parentOrderId: row.parentOrderId } : {}),
+    ...(row.topupRequired ? { topupRequired: true, topupNote: TOPUP_NOTE } : {}),
+  };
+}
+
+/**
  * Where the order is now (from the order record the worker moves; the quote copy above never changes). A two-step
  * card order also says whether its first top-up is due, whether a top-up can be built now, how many were credited, and
  * the latest top-up payment's state. There is no deadline: an issued card stays open for top-ups.
  */
 const OPEN_LEG: ReadonlySet<string> = new Set(['built', 'landed', 'bridged', 'paid', 'review']);
 
-export async function progressOf(orderId: string) {
-  const row = await getOrder(orderId);
+export async function progressOf(orderId: string, known?: OrderRow) {
+  const row = known ?? (await getOrder(orderId));
   if (!row) return null;
   const base = { status: row.status, leg: row.leg, supportId: row.supportId };
   if (row.leg !== 'card' || !row.topupRequired) return base;
@@ -282,8 +314,14 @@ export function checkoutRoutes(app: Hono<Env>): void {
   });
   app.get('/v1/checkout/:id', async (c) => {
     c.header('cache-control', 'no-store');
-    const order = await getCheckout(c.req.param('id'));
-    if (!order) throw new AppError('NOT_FOUND', 'Order not found.');
+    const id = c.req.param('id');
+    const order = await getCheckout(id);
+    if (!order) {
+      // a simulated order is read with its organization's test key only (modules/sandbox)
+      const row = isSandbox() ? null : await getOrder(id);
+      if (!row) throw new AppError('NOT_FOUND', 'Order not found.');
+      return c.json({ ...storedView(row), progress: await progressOf(id, row) });
+    }
     const progress = await progressOf(order.orderId);
     return c.json({ ...view(order), ...(progress ? { progress } : {}) });
   });

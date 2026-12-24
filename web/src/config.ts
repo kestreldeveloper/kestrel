@@ -8,6 +8,10 @@ export const CHAIN_ID = 4663 as const;
 /** The production API. VITE_API_URL overrides it (a local API in development, a staging API on a preview). */
 export const DEFAULT_API_URL = 'https://api.get-kestrel.com';
 
+/** Where link previews take the social image from: they need a full address. VITE_SITE_URL overrides it. */
+export const siteUrl = (raw?: string) => (raw?.trim() || 'https://get-kestrel.com').replace(/\/+$/, '');
+export const SOCIAL_CARD = `${siteUrl(env.VITE_SITE_URL)}/brand/kestrel-social.png`;
+
 export const config = {
   apiUrl: (env.VITE_API_URL?.trim() || DEFAULT_API_URL).replace(/\/+$/, ''),
   /** Sample workspace with fictional data, kept in this browser only. Off unless VITE_DEMO=1; never set it on get-kestrel.com. */

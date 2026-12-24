@@ -198,7 +198,11 @@ export function Developers() {
                 ],
                 [
                   "Two payments in a batch",
-                  "GET /v1/checkout/{orderId} does not answer for the orders of a batch. Read the rows of GET /v1/orgs/{orgId}/batches/{batchId} instead: once a row has orderStatus issued, send its orderId to POST /v1/checkout/{orderId}/topup with the wallet that paid the batch as buyer, then sign that payment.",
+                  "Each card has its own orderId, in the rows of GET /v1/orgs/{orgId}/batches/{batchId}. Once a row has orderStatus issued, send its orderId to POST /v1/checkout/{orderId}/topup with the wallet that paid the batch as buyer, then sign that payment. Or load the card on its order page.",
+                ],
+                [
+                  "Expired quotes",
+                  "GET /v1/checkout/{orderId} answers with quoteExpired and no calls when the quote is no longer kept, and for every card of a batch. That answer cannot be paid; progress still says whether the card can be loaded.",
                 ],
               ]}
             />

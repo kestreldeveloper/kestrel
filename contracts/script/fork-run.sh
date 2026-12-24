@@ -8,7 +8,9 @@
 #
 # Env (optional): ROBINHOOD_RPC_URL (read-only fork source, default the public RPC), ARBITRUM_RPC_URL (default the
 # public RPC; set FORK_RUN_NO_ARBITRUM=1 to skip the top-up leg), FORK_RUN_PORT (18700), FORK_RUN_ARB_PORT (18701),
-# FORK_RUN_PG_PORT (5483), FORK_RUN_REDIS_PORT (6433), FORK_RUN_KEEP=1 to leave the scratch directory.
+# FORK_RUN_PG_PORT (5483), FORK_RUN_REDIS_PORT (6433), FORK_RUN_DB (kestrel_fork), FORK_RUN_KEEP=1 to leave the scratch
+# directory. FORK_RUN_BULK=1 also runs a bulk order end to end (app/scripts/fork-run/bulk.ts): it sets the two-step
+# Provider (FORK_RUN_PROVIDER=live, still answered by the mock) and the prague hardfork its batching wallet needs.
 # Starts its own anvil, Postgres and Redis on those ports and stops each by its pid on exit. Results:
 # contracts/cache/fork-run/result.json and tables.md (gitignored).
 #
@@ -28,6 +30,8 @@ ARB_PORT="${FORK_RUN_ARB_PORT:-18701}"
 PG_PORT="${FORK_RUN_PG_PORT:-5483}"
 REDIS_PORT="${FORK_RUN_REDIS_PORT:-6433}"
 NAME="${FORK_RUN_NAME:-run}"
+DB="${FORK_RUN_DB:-kestrel_fork}"
+if [ "${FORK_RUN_BULK:-0}" = "1" ]; then export FORK_RUN_PROVIDER=live FORK_RUN_HARDFORK=prague; fi
 out="$root/contracts/cache/fork-run"
 work="$root/.fork/$NAME"
 
@@ -93,7 +97,7 @@ echo "fork-run: Postgres on 127.0.0.1:$PG_PORT, Redis on 127.0.0.1:$REDIS_PORT"
 LC_ALL=C LANG=C initdb -D "$work/pg" -U kestrel --auth=trust --locale=C -E UTF8 >"$work/initdb.log" 2>&1
 LC_ALL=C LANG=C pg_ctl -D "$work/pg" -o "-p $PG_PORT -k $work -c listen_addresses=127.0.0.1" -l "$work/pg.log" -w start >/dev/null
 pg_started=1
-createdb -h 127.0.0.1 -p "$PG_PORT" -U kestrel kestrel_fork
+createdb -h 127.0.0.1 -p "$PG_PORT" -U kestrel "$DB"
 redis-server --port "$REDIS_PORT" --bind 127.0.0.1 --save '' --appendonly no --dir "$work" >"$work/redis.log" 2>&1 &
 pids+=($!)
 for _ in $(seq 1 40); do redis-cli -p "$REDIS_PORT" ping >/dev/null 2>&1 && break; sleep 0.25; done
@@ -102,7 +106,7 @@ status=0
 if [ -n "${FORK_RUN_ENTRY:-}" ]; then
   # in the background, so a signal reaches the cleanup above at once
   FORK_URL="http://127.0.0.1:$PORT" FORK_WORK="$work" FORK_BLOCK="$block" \
-    DATABASE_URL="postgres://kestrel@127.0.0.1:$PG_PORT/kestrel_fork" REDIS_URL="redis://127.0.0.1:$REDIS_PORT" \
+    DATABASE_URL="postgres://kestrel@127.0.0.1:$PG_PORT/$DB" REDIS_URL="redis://127.0.0.1:$REDIS_PORT" \
     bash "$FORK_RUN_ENTRY" &
   entry=$!
   pids+=("$entry")
@@ -111,7 +115,7 @@ if [ -n "${FORK_RUN_ENTRY:-}" ]; then
 fi
 echo "fork-run: running every transaction"
 (cd app && FORK_URL="http://127.0.0.1:$PORT" ARB_FORK_URL="$arb_url" FORK_RUN_OUT="$out" \
-  DATABASE_URL="postgres://kestrel@127.0.0.1:$PG_PORT/kestrel_fork" REDIS_URL="redis://127.0.0.1:$REDIS_PORT" \
+  DATABASE_URL="postgres://kestrel@127.0.0.1:$PG_PORT/$DB" REDIS_URL="redis://127.0.0.1:$REDIS_PORT" \
   bun scripts/fork-run/run.ts) || status=$?
 echo "fork-run: anvil fork block $block; results in $out"
 exit "$status"

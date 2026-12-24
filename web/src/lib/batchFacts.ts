@@ -19,7 +19,6 @@ export const TWO_PAYMENTS =
   "The batch payment has the cards issued with a zero balance. " +
   "Each card then needs its own second payment to load its balance.";
 
-// The order page reads the record a single checkout leaves, and the server keeps none for the order of a batch row.
 export const LOAD_WHERE =
-  "For now that second payment is built through the API, from the wallet that paid the batch. " +
-  "The order page cannot load a card from a batch yet.";
+  "Once a card is issued, open its order page from its row in the batch and load it there, " +
+  "from the wallet that paid the batch.";

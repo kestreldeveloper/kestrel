@@ -51,3 +51,7 @@ export function cardSummary(p: Product): string {
   if (!info) return `Virtual prepaid, ${p.region === "GLOBAL" ? "global" : p.region}`;
   return p.applePay ? info.description : `${info.description} No Apple Pay.`;
 }
+
+/** Only the Visa's lifetime was read on a live card, so no number is promised for the others. */
+export const expiryText = (p: { network: string; expiryMonths: number }) =>
+  p.network === "visa" ? `${p.expiryMonths} months after issue` : "The date comes with the card";

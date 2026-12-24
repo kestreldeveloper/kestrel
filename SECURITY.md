@@ -386,6 +386,13 @@ after the first (the face value) its payer may top it up again any number of tim
 
 - **Who can build one.** Only the card order's payer: any other wallet gets the same `404` as an unknown order. The
   order id is the capability (as for `GET /v1/checkout/:id`), and the route is rate limited per IP like a quote.
+- **What an order id shows.** Whoever holds an order id can read the order with no sign-in and no time limit, cards of a
+  bulk batch included. The recipient's card link contains the order id, so the recipient can read it too: the product,
+  the card amount and fees, the status, the support id, the Relay request id, and the id and status of the latest load
+  payment, which can be read the same way. The answer never names an email, organization, batch or memo. For 3 days
+  after a quote it also has the payment data, which shows the paying wallet; after that, and always for a batch card,
+  it has neither. The app sets no rate limit on this GET: an id it does
+  not know costs one Redis read and one database query.
 - **Bound to one card.** Each top-up asks izipay for a top-up of the card stored for that order, with the top-up's own
   order id as idempotency key, and refuses an invoice that would land less than the amount, is already paid, or is
   funded from the izipay balance (`FUNDED_FROM_BALANCE`). One open top-up per card (unique index

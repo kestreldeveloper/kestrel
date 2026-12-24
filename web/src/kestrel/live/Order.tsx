@@ -25,6 +25,9 @@ const STATUS_TEXT: Record<string, string> = {
   review: "Under review. Do not pay again. Contact support with this order id.",
 };
 
+/** For an order that is not paid and whose quote is gone, or that is paid with its batch. */
+const NOT_PAYABLE = "No payment seen yet. It cannot be paid on this page.";
+
 const isHash = (s: string): s is `0x${string}` => /^0x[0-9a-fA-F]{64}$/.test(s);
 
 export function OrderLookup() {
@@ -134,7 +137,11 @@ export function Order() {
                 <span className="muted">
                   {" "}
                   ·{" "}
-                  {STATUS_TEXT[order.data.progress?.status ?? order.data.status] ?? "In progress."}
+                  {order.data.quoteExpired &&
+                  (order.data.progress?.status ?? order.data.status) === "built"
+                    ? NOT_PAYABLE
+                    : (STATUS_TEXT[order.data.progress?.status ?? order.data.status] ??
+                      "In progress.")}
                 </span>
               </dd>
             </div>
@@ -162,10 +169,12 @@ export function Order() {
               <dt>Relay request</dt>
               <dd className="mono addr">{order.data.relayRequestId}</dd>
             </div>
-            <div>
-              <dt>Batch hash</dt>
-              <dd className="mono addr">{order.data.batchHash}</dd>
-            </div>
+            {order.data.batchHash && (
+              <div>
+                <dt>Batch hash</dt>
+                <dd className="mono addr">{order.data.batchHash}</dd>
+              </div>
+            )}
             {txs.length > 0 && (
               <div>
                 <dt>Transactions</dt>
@@ -183,6 +192,7 @@ export function Order() {
           </dl>
           {(order.data.progress?.status ?? order.data.status) === "built" &&
             txs.length === 0 &&
+            !order.data.quoteExpired &&
             msLeft(order.data.lockedUntil, now) > 0 && (
               <LockCountdown
                 until={order.data.lockedUntil}

@@ -73,6 +73,16 @@ describe("what is offered for a payment that was started", () => {
     // no order waits for a top-up from another chain
     expect(blocking([{ ...e, kind: "topup" }])).toBeUndefined();
   });
+  test("the quote is gone and the payment is still looked for: never continued, never said to have closed", () => {
+    const part = describeUnfinished(entry([done(0), done(1)]), "waiting");
+    expect(part.canContinue).toBe(false);
+    expect(part.text).toContain("can no longer be paid from here");
+    const all = describeUnfinished(entry([done(0), done(1), done(2)]), "waiting");
+    expect(all.canContinue).toBe(false);
+    expect(all.text).toContain("being matched to the order. Do not pay again");
+    const sent = describeUnfinished(entry([{ i: 0, state: "sent", hash: h }]), "waiting");
+    expect(sent.text).toContain("Still waiting");
+  });
   test("on chain for an order that is gone: it is not said that nothing was paid", () => {
     const e = entry([done(0), done(1), done(2)]);
     const { text, canContinue } = describeUnfinished(e, "closed");
@@ -90,6 +100,10 @@ describe("what is offered for a payment that was started", () => {
     expect(orderSeen(order("built", "built"))).toBe("open");
     expect(orderSeen(order("expired"))).toBe("closed");
     expect(orderSeen("gone")).toBe("closed");
+    // the server keeps the order and not its quote: it still looks for the payment, and what it has seen still counts
+    expect(orderSeen({ ...order("built", "built"), quoteExpired: true })).toBe("waiting");
+    expect(orderSeen({ ...order("expired", "expired"), quoteExpired: true })).toBe("closed");
+    expect(orderSeen({ ...order("issued", "issued"), quoteExpired: true })).toBe("seen");
     expect(orderSeen(null)).toBeNull();
   });
 });

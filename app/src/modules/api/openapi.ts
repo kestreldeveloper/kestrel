@@ -96,6 +96,7 @@ const Order = {
   ],
   properties: {
     orderId: str,
+    productId: str,
     status: str,
     lockedUntil: { type: 'string', format: 'date-time' },
     fees: {
@@ -122,6 +123,18 @@ const Order = {
   },
 } as const;
 
+/** GET /v1/checkout/{id}: the order, or what is kept of it once its quote is gone. */
+const StoredOrder = {
+  ...Order,
+  description:
+    'With `quoteExpired: true` the answer is read from the order record: the quote is no longer kept (3 days), or the ' +
+    'order is one card of a bulk batch, which is paid as a whole. It then cannot be paid from this answer: `calls` is ' +
+    'empty, `contract`, `depositId` and `batchHash` are absent and `lockedUntil` is not in the future. `progress` ' +
+    'still says where the order is and whether its card can be loaded.',
+  required: Order.required.filter((k) => k !== 'depositId' && k !== 'batchHash'),
+  properties: { ...Order.properties, quoteExpired: { type: 'boolean' }, progress: { type: 'object' } },
+} as const;
+
 const Product = {
   type: 'object',
   properties: {
@@ -133,7 +146,11 @@ const Product = {
     feeBps: { type: 'integer' },
     feeFlatMicros: micros,
     applePay: { type: 'boolean' },
-    expiryMonths: { type: 'integer' },
+    expiryMonths: {
+      type: 'integer',
+      description:
+        'Usual months from issue to expiry, read on a live Visa and not confirmed for Mastercard. The date on the card is the one that counts.',
+    },
     rules: {
       type: 'string',
       description: "The Provider's rules and bank fees for this card. Show them to the buyer before payment.",
@@ -988,7 +1005,7 @@ export function openApiDocument() {
         get: {
           summary: 'An order',
           parameters: [{ name: 'id', in: 'path', required: true, schema: str }],
-          responses: { '200': { description: 'Order', content: json(Order) }, '404': error },
+          responses: { '200': { description: 'Order', content: json(StoredOrder) }, '404': error },
         },
       },
       '/v1/card-link/code': {

@@ -13,6 +13,8 @@ const order = await k.quote({ buyer, productId: 'visa-us-virtual', amountUsd: '5
 const lines = verifyOrder(order, buyer, feeSafe, { cardMicros: 50_000_000n, asset: 'USDG' }); // throws DecodeRefused
 // keep order.depositId; when you fetch the order again, pass it so the deposit cannot move to another Relay order:
 verifyOrder(await k.order(order.orderId), buyer, feeSafe, { depositId: order.depositId, cardMicros: 50_000_000n });
+// after 3 days, and for the cards of a batch, k.order answers with quoteExpired and no calls: read its progress and load
+// the card, but it cannot be paid and verifyOrder refuses it
 // show lines and order.fees, then send order.calls from the buyer's wallet
 
 // the developer sandbox (simulated orders, no money) is another baseUrl with its own kst_test_ API keys; it has no

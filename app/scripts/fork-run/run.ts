@@ -1376,6 +1376,18 @@ async function phaseApp(d: { ownerSafe: Address; feeSafe: Address; checkout: Add
       String(st.unauthorized),
     );
   }
+  // -------- 3h. a bulk order through the HTTP API and the real worker (FORK_RUN_BULK=1, see bulk.ts)
+  if (LIVE_PROVIDER && process.env.FORK_RUN_BULK === '1') {
+    const { bulkFlow } = await import('./bulk');
+    meta.bulk = await bulkFlow({
+      fork,
+      relay,
+      buyer: a.buyerBulk,
+      other: a.stranger,
+      feeSafe: d.feeSafe,
+      sdk,
+    });
+  }
   relay.restore();
   accounts.setAccountsDeps(undefined);
   await closeRedis();

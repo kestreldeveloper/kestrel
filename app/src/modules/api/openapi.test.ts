@@ -38,6 +38,16 @@ describe('OpenAPI document', () => {
       .schema as unknown as { properties: { products: { items: { properties: object } } } };
     expect(Object.keys(schema.properties.products.items.properties)).toEqual(Object.keys(products[0] ?? {}));
   });
+  test('an order without its quote is described: no calls, and no deposit id or batch hash promised', () => {
+    const { schema } = openApiDocument().paths['/v1/checkout/{id}'].get.responses['200'].content[
+      'application/json'
+    ] as unknown as { schema: { description: string; required: string[]; properties: object } };
+    expect(schema.properties).toMatchObject({ quoteExpired: { type: 'boolean' }, productId: {} });
+    expect(schema.required).toContain('calls');
+    expect(schema.required).not.toContain('depositId');
+    expect(schema.required).not.toContain('batchHash');
+    expect(schema.description).toContain('`calls` is empty');
+  });
   test('the batch upload names the daily limits, and the activation event promises nothing', () => {
     const text = JSON.stringify(openApiDocument().paths['/v1/orgs/{id}/batches'].post);
     expect(text).toContain(`${config.VELOCITY_CARDS_PER_DAY} cards and 2000 USD per paying wallet`);

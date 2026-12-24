@@ -27,7 +27,7 @@ vi.mock("../config", async (real) => {
 });
 vi.mock("./api", async (real) => ({
   ...(await real<typeof import("./api")>()),
-  api: { checkout: () => s.order() },
+  api: { checkout: () => s.order(), catalog: async () => ({ products: [] }) },
 }));
 const { ApiError } = await import("./api");
 const { CardTopupPanel } = await import("../kestrel/live/CardTopupPanel");

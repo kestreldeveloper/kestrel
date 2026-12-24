@@ -44,6 +44,8 @@ export type RowView = {
   ok: boolean;
   reason: string | null;
   status: string;
+  /** The row's order, which has its own order page; null before the payment is built. */
+  orderId?: string | null;
   /** The status of the row's order; null before the payment is built. */
   orderStatus?: string | null;
   last4: string | null;

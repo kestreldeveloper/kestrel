@@ -1,5 +1,5 @@
 import type { Checkout, Product } from "../../lib/api";
-import { cardInfo, cardSummary, networkName } from "../../lib/cardInfo";
+import { cardInfo, cardSummary, expiryText, networkName } from "../../lib/cardInfo";
 import { describeFee, usd } from "../../lib/money";
 import { CardArt } from "./CardArt";
 
@@ -93,7 +93,7 @@ export function CardTerms({ product }: { product: Product }) {
         </div>
         <div>
           <dt>Expires</dt>
-          <dd>{product.expiryMonths} months after issue</dd>
+          <dd>{expiryText(product)}</dd>
         </div>
         <div>
           <dt>Apple Pay</dt>

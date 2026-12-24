@@ -45,6 +45,7 @@ export const ROLE = {
   buyerTopup: 54,
   buyerRefund: 55,
   anchorer2: 56,
+  buyerBulk: 57,
 } as const;
 export type Role = keyof typeof ROLE;
 export const account = (role: Role): LocalAccount =>

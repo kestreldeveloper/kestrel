@@ -31,6 +31,14 @@ const s = vi.hoisted(() => ({
   late: null as object | null,
   /** The server does not keep the orders any more. */
   gone: false,
+  /** The server keeps the orders and not their quotes. */
+  quoteless: false,
+  /** The wallet on this page is not the one that paid for the card. */
+  notPayer: false,
+  /** Instead of the catalogue. */
+  catalog: null as object | null,
+  /** The hashes the server was told, by order. */
+  told: [] as [string, string[]][],
   /** The query of the page's address. */
   query: "",
   went: [] as string[],
@@ -99,7 +107,7 @@ const catalog = {
   state: "ready",
   data: { products: [{ ...product, feeFlatMicros: "0" }], payWith: ["USDG"] },
 };
-vi.mock("../kestrel/live/ProductList", () => ({ useCatalog: () => catalog }));
+vi.mock("../kestrel/live/ProductList", () => ({ useCatalog: () => s.catalog ?? catalog }));
 vi.mock("./account", () => ({ chosenOrg: () => null, sessionToken: () => null, orgApi: {} }));
 
 const idOf = (data = "") => s.orders[Number(data)]?.id ?? "?";
@@ -134,14 +142,22 @@ vi.mock("./api", async (real) => ({
   ...(await real<object>()),
   api: {
     quote: () => offer(),
-    cardTopup: () => offer(),
-    submitted: async () => ({}),
+    cardTopup: async () => {
+      const { ApiError } = await import("./api");
+      if (s.notPayer) throw new ApiError("Order not found.", 404);
+      return offer();
+    },
+    submitted: async (id: string, hashes: string[]) => {
+      s.told.push([id, hashes]);
+      return {};
+    },
     checkout: async (id: string) => {
       if (s.hangs) return new Promise<Quote>(() => undefined);
       if (s.offline) throw new Error("The Kestrel API cannot be reached.");
       const { ApiError } = await import("./api");
       if (s.gone) throw new ApiError("No such order.", 404);
-      return view(s.orders.find((o) => o.id === id) as Order);
+      const o = view(s.orders.find((x) => x.id === id) as Order);
+      return s.quoteless ? { ...o, quoteExpired: true, calls: [] } : o;
     },
   },
 }));
@@ -170,8 +186,12 @@ beforeEach(() => {
     silent: false,
     late: null,
     gone: false,
+    quoteless: false,
+    notPayer: false,
+    catalog: null,
     query: "",
   });
+  s.told = [];
   s.went = [];
   s.wallet = async () => undefined;
   s.wait = async () => undefined;
@@ -287,7 +307,10 @@ async function tab() {
     return {
       page,
       shown: () => !!box,
-      text: () => (box ? describeUnfinished(box.props.entry, inner()?.seen ?? null).text : ""),
+      text: () =>
+        box
+          ? (inner()?.text ?? describeUnfinished(box.props.entry, inner()?.seen ?? null).text)
+          : "",
       aside: () => inner()?.aside,
       close: () => box?.run.unmount(),
       draw,
@@ -559,6 +582,7 @@ describe.each([
       const { t, w } = await opened();
       held(w);
       expect(w.text()).toContain("before you pay again");
+      expect(w.text().includes("no longer kept here")).toBe(how === "gone");
       expect(w.aside()?.label).toBe("Hide this");
       w.aside()?.onClick();
       await w.draw();
@@ -587,6 +611,21 @@ describe.each([
     held(w);
     expect(w.aside()).toBeUndefined();
     s.offline = false;
+    s.orders[0]!.status = "landed";
+    await w.wait(CHECK);
+    expect(s.went).toEqual([TO]);
+  });
+
+  test("its quote is gone and it is still looked for: the server is told of it, and it is not said to be closed", async () => {
+    await left();
+    s.quoteless = true;
+    s.told = [];
+    const { t, w } = await opened();
+    held(w);
+    expect(s.told).toContainEqual(["ord_1", [hash]]);
+    expect(w.text()).toContain("being matched to the order. Do not pay again");
+    expect(w.aside()?.label).toBe(screen === "load" ? undefined : "Buy another card as well");
+    expect(t.journal.readEntry("ord_1")?.settled).toBeUndefined();
     s.orders[0]!.status = "landed";
     await w.wait(CHECK);
     expect(s.went).toEqual([TO]);
@@ -646,23 +685,33 @@ describe.each([
     expect(w.page.text()).not.toContain(ARRIVED);
   });
 
-  test("the order is older than the server keeps it: settled with a word on it, and nothing is held up", async () => {
-    await left();
-    s.gone = true;
-    vi.setSystemTime(Date.now() + 3 * DAY - 60_000);
-    const { w: before } = await opened();
-    held(before);
-    before.close();
-    vi.setSystemTime(Date.now() + 2 * 60_000);
-    const { t, w } = await opened();
-    expect(w.shown()).toBe(false);
-    expect(free(w)).toBe(true);
-    expect(w.page.text()).toContain("is no longer kept here");
-    expect(w.page.text()).toContain("ord_1");
-    expect(w.page.text()).not.toContain(ARRIVED);
-    expect(t.journal.readEntry("ord_1")).toMatchObject({ settled: true, end: "unkept" });
-    expect(s.went).toEqual([]);
-  });
+  test.each(["gone", "quoteless"] as const)(
+    "the order is older than its quote is kept (%s): settled with a word on it, and nothing is held up",
+    async (how) => {
+      await left();
+      s[how] = true;
+      vi.setSystemTime(Date.now() + 3 * DAY - 60_000);
+      const { w: before } = await opened();
+      held(before);
+      before.close();
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+      const { t, w } = await opened();
+      expect(w.shown()).toBe(false);
+      expect(free(w)).toBe(true);
+      // an order that is still kept has its page, and is not said to be gone
+      const kept = how === "quoteless";
+      expect(w.page.text().includes("is no longer kept here")).toBe(!kept);
+      expect(w.page.text().includes("was not matched to that order")).toBe(kept);
+      expect(w.page.all().some((e) => e.props.to === "/order/ord_1")).toBe(kept);
+      expect(w.page.text()).toContain("ord_1");
+      expect(w.page.text()).not.toContain(ARRIVED);
+      expect(t.journal.readEntry("ord_1")).toMatchObject({
+        settled: true,
+        end: kept ? "unmatched" : "unkept",
+      });
+      expect(s.went).toEqual([]);
+    },
+  );
 
   test("the order page says it too, unless its address already does", async () => {
     await left();
@@ -674,6 +723,28 @@ describe.each([
     expect(await says()).toBe(true);
     s.query = `tx=${hash}`;
     expect(await says()).toBe(false);
+  });
+});
+
+describe("loading a card from its page", () => {
+  test("another wallet than the payer's: it is told which wallet to use, not that the order is unknown", async () => {
+    s.notPayer = true;
+    const p = await (await tab()).load();
+    const error = p.all().find((e) => e.props.error instanceof Error)?.props.error as Error;
+    expect(error.message).toContain("Only the wallet that paid for this card can load it");
+    expect(error.message).toContain("the wallet that paid the batch");
+    expect(error.message).not.toContain("not found");
+  });
+  test("the Provider's rules cannot be read: a load is neither built nor signed", async () => {
+    s.catalog = { state: "error", error: new Error("no answer") };
+    const p = await (await tab()).cardPage();
+    expect(p.button("Load the card")?.props.disabled).toBe(true);
+    s.catalog = null;
+    const built = await (await tab()).load();
+    expect(built.button(SIGN.load)?.props.disabled).toBe(false);
+    s.catalog = { state: "error", error: new Error("no answer") };
+    await built.settle();
+    expect(built.button(SIGN.load)?.props.disabled).toBe(true);
   });
 });
 

@@ -9,10 +9,8 @@ import {
 } from "@tanstack/react-router";
 import { type ReactNode } from "react";
 
+import { SOCIAL_CARD } from "../config";
 import appCss from "../styles.css?url";
-
-const siteUrl = import.meta.env["VITE_SITE_URL"]?.replace(/\/+$/, "") || "";
-const socialCard = siteUrl + "/brand/kestrel-social.png";
 
 function NotFoundComponent() {
   return (
@@ -104,11 +102,11 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
       { property: "og:site_name", content: "Kestrel" },
-      { property: "og:image", content: socialCard },
+      { property: "og:image", content: SOCIAL_CARD },
       { property: "og:image:width", content: "1200" },
       { property: "og:image:height", content: "630" },
       { property: "og:image:alt", content: "Kestrel prepaid card held in a beam of amber light" },
-      { name: "twitter:image", content: socialCard },
+      { name: "twitter:image", content: SOCIAL_CARD },
       { name: "twitter:image:alt", content: "Kestrel. Prepaid cards by email." },
       { name: "theme-color", content: "#0b0d0c" },
     ],

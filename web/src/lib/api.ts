@@ -51,7 +51,11 @@ export type Topup = {
 
 export type Checkout = {
   orderId: string;
+  /** The card product. An older API does not send it. */
+  productId?: string;
   status: string;
+  /** The answer is what is kept of the order, not a quote: it has no calls and nothing can be paid from it. */
+  quoteExpired?: boolean;
   lockedUntil: string;
   fees: Fees;
   /** What actually leaves the wallet, in base units of the asset (USDG micros or wei). */
@@ -61,7 +65,8 @@ export type Checkout = {
   relayRequestId: string;
   /** The Relay deposit id every deposit call carries: which Relay order the money pays (SDK-02). */
   depositId?: string;
-  batchHash: `0x${string}`;
+  /** Not sent with `quoteExpired`. */
+  batchHash?: `0x${string}`;
   calls: ApiCall[];
   /** KestrelCheckout path (USDG, once the contract is live): one permit signature, then one transaction. */
   contract?: CheckoutContract;

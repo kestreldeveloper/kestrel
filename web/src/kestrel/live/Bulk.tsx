@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAccount } from "wagmi";
 import { CardRules } from "./BuyParts";
+import { Link } from "./nav";
 import { useCatalog } from "./ProductList";
 import { ErrorBox, Loading, Notice } from "./ui";
 import { UnfinishedBox } from "./Unfinished";
@@ -86,6 +87,7 @@ function RowsTable({ rows }: { rows: RowView[] }) {
             <th scope="col">Status</th>
             <th scope="col">Last 4</th>
             <th scope="col">Support id</th>
+            <th scope="col">Order</th>
           </tr>
         </thead>
         <tbody>
@@ -103,6 +105,15 @@ function RowsTable({ rows }: { rows: RowView[] }) {
               </td>
               <td className="mono">{r.last4 ?? "-"}</td>
               <td className="mono">{r.supportId ?? "-"}</td>
+              <td>
+                {r.orderId && (r.orderStatus === "issued" || r.orderStatus === "fulfilled") ? (
+                  <Link to={`/order/${encodeURIComponent(r.orderId)}`}>
+                    {r.orderStatus === "issued" ? "Load this card" : "See the order"}
+                  </Link>
+                ) : (
+                  "-"
+                )}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -466,7 +477,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
 
               {(beforePay || rows.some(notLoaded)) && (
                 <Notice tone="warn">
-                  {TWO_PAYMENTS} {LOAD_WHERE} See <a href="/developers#create-order">Developers</a>.
+                  {TWO_PAYMENTS} {LOAD_WHERE}
                 </Notice>
               )}
               {beforePay && catalog.state === "loading" && (
@@ -517,7 +528,13 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                   type="button"
                   className="k-button live-block"
                   disabled={
-                    !canBuy || !isConnected || wrongChain || !address || !allowed || busy !== null
+                    !canBuy ||
+                    !isConnected ||
+                    wrongChain ||
+                    !address ||
+                    !allowed ||
+                    busy !== null ||
+                    catalog.state !== "ready"
                   }
                   onClick={() =>
                     void run("build", async () => {
@@ -543,7 +560,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                     <button
                       type="button"
                       className="k-button live-block"
-                      disabled={busy !== null || wrongChain || catalog.state === "loading"}
+                      disabled={busy !== null || wrongChain || catalog.state !== "ready"}
                       onClick={() => void pay(batch.batchId, payment, address)}
                     >
                       Sign and pay {usdg(decoded.totalOut)}

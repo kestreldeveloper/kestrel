@@ -54,6 +54,31 @@ class CardTopupParity(unittest.TestCase):
             with self.subTest(v["name"]):
                 self.assertEqual(_run(v), v["expect"])
 
+    def test_an_order_without_its_quote_is_never_payable(self) -> None:
+        v = next(v for v in VECTORS if "ok" in v["expect"])
+        order, check = _unwire(v)
+        gone = {k: x for k, x in order.items() if k not in ("depositId", "batchHash", "contract")}
+        answer = {**gone, "quoteExpired": True, "calls": [], "progress": {"status": "issued"}}
+        k = Kestrel("https://api.example.test", transport=lambda *_: Response(200, json.dumps(answer).encode()))
+        read = k.order(order["orderId"])
+        self.assertEqual(read["progress"]["status"], "issued")
+        # refused by its mark, even when it carries the calls of a good payment
+        for o in (read, {**order, "quoteExpired": True}):
+            with self.assertRaisesRegex(DecodeRefused, "no quote to pay"):
+                verify_order(o, v["buyer"], v["feeSafe"])
+            with self.assertRaisesRegex(DecodeRefused, "no quote to pay"):
+                verify_card_topup(
+                    o,
+                    v["buyer"],
+                    v["feeSafe"],
+                    parent_order_id=check["parentOrderId"],
+                    card_micros=check["cardMicros"],
+                )
+        # and refused without the mark: there is nothing to sign
+        for o in ({**order, "calls": []}, gone | {"calls": []}):
+            with self.assertRaises(DecodeRefused):
+                verify_order(o, v["buyer"], v["feeSafe"])
+
     def test_card_payment_with_no_fee_passes_verify_order(self) -> None:
         v = next(v for v in VECTORS if v["name"] == "not a top-up (the card payment)")
         order, _ = _unwire(v)

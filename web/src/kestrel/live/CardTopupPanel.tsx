@@ -19,10 +19,11 @@ import { linkedLoad } from "../../lib/linkedLoad";
 import { inJournal } from "../../lib/payJournal";
 import { blocking, useArrived, useStartedPayments } from "../../lib/unfinished";
 import { useApi, useNow } from "../../lib/useApi";
-import { AmountChips } from "./BuyParts";
+import { AmountChips, CardRules } from "./BuyParts";
 import { LockCountdown, msLeft } from "./Countdown";
 import { DecodedLines } from "./DecodedLines";
 import { FeeTable } from "./FeeTable";
+import { useCatalog } from "./ProductList";
 import { ErrorBox, Loading, Notice } from "./ui";
 import { settledNotices, takenNotice, UnfinishedOrder } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
@@ -44,6 +45,9 @@ const OPEN_LOAD: ReadonlySet<string> = new Set([
 export const LOAD_LOCK_ENDED =
   "This load payment can no longer be signed. You can start a new one as soon as it has closed.";
 
+const NOT_THE_PAYER =
+  "Only the wallet that paid for this card can load it. For a card from a batch, that is the wallet that paid the batch. Switch to that wallet.";
+
 export function CardTopupPanel({ card }: { card: Checkout }) {
   const navigate = useNavigate();
   const { address, chainId, isConnected } = useAccount();
@@ -61,6 +65,7 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
   const [amount, setAmount] = useState(faceValue);
   const loadMicros = parseUsd(amount);
   const now = useNow(1000);
+  const catalog = useCatalog();
   const lockEnded = !!leg && msLeft(leg.lockedUntil, now) <= 0;
   // a load of this card that was started and not finished is checked and continued, never offered again as a new one
   const loads = useStartedPayments("load");
@@ -161,7 +166,9 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
       );
       setAsked(loadMicros);
     } catch (e) {
-      setError(e as Error);
+      // the order is on screen, so the API's "not found" can only mean that another wallet paid for it
+      const notPayer = e instanceof ApiError && e.status === 404;
+      setError(notPayer ? new Error(NOT_THE_PAYER) : (e as Error));
     } finally {
       setBusy(false);
     }
@@ -298,11 +305,21 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
       {due && status !== "issued" && isConnected && !leg && (
         <AmountChips amount={amount} disabled={busy} onPick={setAmount} />
       )}
+      {(due || leg) && catalog.state === "loading" && (
+        <Loading label="Loading the Provider's rules" />
+      )}
+      {(due || leg) && catalog.state === "error" && (
+        <ErrorBox error={catalog.error} retry={catalog.reload} />
+      )}
+      {/* a card type that has left the catalogue has no rules to show: its owner is warned and can still load it */}
+      {(due || leg) && catalog.state === "ready" && (
+        <CardRules product={catalog.data.products.find((p) => p.id === card.productId)} />
+      )}
       {due && isConnected && !leg && (
         <button
           type="button"
           className="k-button"
-          disabled={busy || chainId !== CHAIN_ID || !config.feeSafe}
+          disabled={busy || chainId !== CHAIN_ID || !config.feeSafe || catalog.state !== "ready"}
           onClick={() => void build()}
         >
           {busy ? "Building the payment…" : "Load the card"}
@@ -355,7 +372,13 @@ export function CardTopupPanel({ card }: { card: Checkout }) {
               type="button"
               className="k-button"
               disabled={
-                busy || !decode || !("ok" in decode) || chainId !== CHAIN_ID || short || lockEnded
+                busy ||
+                !decode ||
+                !("ok" in decode) ||
+                chainId !== CHAIN_ID ||
+                short ||
+                lockEnded ||
+                catalog.state !== "ready"
               }
               onClick={() => void pay()}
             >

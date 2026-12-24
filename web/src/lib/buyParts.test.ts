@@ -2,7 +2,9 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import { CardTerms, estimate, orderSteps } from "../kestrel/live/BuyParts";
+import { siteUrl, SOCIAL_CARD } from "../config";
 import type { Product } from "./api";
+import { expiryText } from "./cardInfo";
 
 const visa: Product = {
   id: "visa_online",
@@ -49,4 +51,19 @@ test("the card terms show the Provider's rules as they are, and say so when ther
   expect(html({ ...visa, rules })).not.toContain("before you pay");
   // the answer of an older API
   expect(html(visa)).toMatch(/could not be shown\. Ask support before\s+you pay/);
+});
+
+test("the lifetime is stated for the card it was read on, and not promised for the others", () => {
+  expect(expiryText(visa)).toBe("24 months after issue");
+  expect(expiryText({ ...visa, network: "mastercard" })).toBe("The date comes with the card");
+  const html = renderToStaticMarkup(
+    createElement(CardTerms, { product: { ...visa, network: "mastercard" } }),
+  );
+  expect(html).not.toContain("24 months");
+});
+
+test("link previews get a full address for the picture, with or without VITE_SITE_URL", () => {
+  expect(SOCIAL_CARD).toBe("https://get-kestrel.com/brand/kestrel-social.png");
+  expect(siteUrl("")).toBe("https://get-kestrel.com");
+  expect(siteUrl("https://x.test/")).toBe("https://x.test");
 });
