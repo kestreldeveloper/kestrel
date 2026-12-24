@@ -1,5 +1,5 @@
 // The words of /terms and /privacy. Every statement about data matches the code: change both together (legal.test.ts).
-export const LEGAL_UPDATED = "Last updated December 22, 2026";
+export const LEGAL_UPDATED = "Last updated December 24, 2026";
 export const LEGAL_CONTACT = "hello@get-kestrel.com";
 
 export const terms = {
@@ -10,7 +10,7 @@ export const terms = {
     {
       heading: "What Kestrel does",
       body: [
-        "Kestrel is software for buying and sending prepaid Visa and Mastercard cards with USDG or ETH on Robinhood Chain. In these terms, “Kestrel”, “we” and “us” mean the operator of this service.",
+        "Kestrel is software for buying and sending prepaid Visa and Mastercard cards with USDG or ETH on Robinhood Chain. In these terms, “Kestrel”, “we” and “us” mean Kestrel, the operator of this service. The servers that handle your orders and account are in Lithuania.",
         "Kestrel is not a bank and does not issue cards. Cards are issued by the card Provider’s sponsoring bank under Visa or Mastercard rules. The Provider’s card terms also apply to every card, including its limits, regions, expiry and permitted uses.",
         "Kestrel does not hold customer balances. Your wallet pays the Provider’s invoice through Relay, a separate payment service.",
       ],

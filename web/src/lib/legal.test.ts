@@ -15,6 +15,10 @@ describe("terms and privacy", () => {
       expect(new Set(d.sections.map((s) => s.heading)).size).toBe(d.sections.length);
     }
   });
+  test("the terms name the operator and the country of the servers", () => {
+    expect(text(terms)).toContain("mean Kestrel, the operator of this service");
+    expect(text(terms)).toContain("are in Lithuania");
+  });
   test("the policy says the recipient's email goes to the card Provider, and the code does send it", () => {
     expect(text(privacy)).toContain("The card Provider receives the recipient’s email address");
     expect(app("modules/provider/izipay.ts")).toContain("cardholder_email: email");
