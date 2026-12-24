@@ -65,7 +65,11 @@ const page = (order: Checkout) => {
   s.order = order;
   return renderToStaticMarkup(createElement(Order));
 };
-const buttons = (html: string) => [...html.matchAll(/<button[^>]*>([^<]*)/g)].map((m) => m[1]);
+/** The buttons that lead to a payment; the page may have others (copy, print). */
+const buttons = (html: string) =>
+  [...html.matchAll(/<button[^>]*>([^<]*)/g)]
+    .map((m) => m[1] ?? "")
+    .filter((label) => /pay|load|sign|continue|buy/i.test(label));
 
 beforeEach(() => {
   vi.stubGlobal("window", { location: { search: "", pathname: "/order/ord_1", href: "" } });
