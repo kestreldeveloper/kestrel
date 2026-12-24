@@ -488,6 +488,10 @@ const BatchPayment = {
   },
 } as const;
 
+/** Cards a day one buyer gets: their share of the Provider's day (izipay-daily.ts), or our own limit when lower. */
+const dayShare = (pct: number, own: number) =>
+  Math.min(own, Math.max(1, Math.floor((config.IZIPAY_DAILY_CARD_LIMIT * pct) / 100)));
+
 function batchPaths() {
   const batchId = pathId('batchId');
   const csvColumns = 'Columns: product, amount (USD), recipient_email, memo?, cost_center?, region?';
@@ -500,8 +504,10 @@ function batchPaths() {
           'Re-uploading the same rows while the batch is building refreshes its report. Accepts Idempotency-Key. ' +
           `Daily limits apply when it is paid: ${config.VELOCITY_CARDS_PER_DAY} cards and ` +
           `${config.VELOCITY_USD_PER_DAY / 1_000_000n} USD per paying wallet, ${config.VELOCITY_CARDS_PER_EMAIL_DAY} ` +
-          `cards per recipient email, ${config.VELOCITY_CARDS_PER_IP_DAY} per network and ` +
-          `${config.VELOCITY_CARDS_PER_ORG_DAY} per organization. The Provider's own daily limit can be lower.`,
+          `cards per recipient email, ${dayShare(config.IZIPAY_DAILY_SHARE_NET_PCT, config.VELOCITY_CARDS_PER_IP_DAY)} per ` +
+          'network for a first order and ' +
+          `${dayShare(config.IZIPAY_DAILY_SHARE_PAID_ORG_PCT, config.VELOCITY_CARDS_PER_ORG_DAY)} for an organization ` +
+          `that has paid before. The Provider issues at most ${config.IZIPAY_DAILY_CARD_LIMIT} cards a day in all.`,
         parameters: [orgId],
         requestBody: {
           required: true,

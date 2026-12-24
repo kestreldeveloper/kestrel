@@ -52,7 +52,7 @@ describe('OpenAPI document', () => {
     const text = JSON.stringify(openApiDocument().paths['/v1/orgs/{id}/batches'].post);
     expect(text).toContain(`${config.VELOCITY_CARDS_PER_DAY} cards and 2000 USD per paying wallet`);
     expect(text).toContain(`${config.VELOCITY_CARDS_PER_EMAIL_DAY} cards per recipient email`);
-    expect(text).toContain(`${config.VELOCITY_CARDS_PER_ORG_DAY} per organization`);
+    expect(text).toContain('5 per network for a first order and 25 for an organization that has paid before');
     expect(JSON.stringify(webhookEvents()['card.activated'])).toContain('does not report activation');
   });
   test('says which coin is bridged from which chain', () => {

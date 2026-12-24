@@ -74,12 +74,13 @@ export NODE_ENV=development LOG_LEVEL=warn CHAIN_ID=4663 RPC_URLS="$FORK_URL" PU
   PROVIDER_WEBHOOK_SECRET="$hook" MAIL_API_KEY="local-only" MAIL_FROM="Kestrel <cards@kestrel.test>" \
   BATCH_EMAIL_KEY="$email_key" CARD_LINK_ORIGIN="$site" WEB_ORIGINS="$site" \
   SPONSOR_ENABLED=false ALERT_WEBHOOK_URL='' TELEGRAM_BOT_TOKEN='' BUNDLER_URL='' RECEIPT_ANCHOR_ADDRESS='' \
-  ETH_PRICE_MAX_AGE_SEC=86400 PROVIDER_RATE_PER_MIN=240 \
+  ETH_PRICE_MAX_AGE_SEC=86400 PROVIDER_RATE_PER_MIN=240 IZIPAY_DAILY_SHARE_NET_PCT=100 IZIPAY_DAILY_SHARE_NET48_PCT=100 \
   STANDIN_URL="$standins" STANDIN_PORT="$FORK_SITE_STANDIN_PORT" PROVIDER_API_KEY_COPY="$key" \
   PROVIDER_API_SECRET_COPY="$sec" PROVIDER_WEBHOOK_SECRET_COPY="$hook" PROVIDER_WEBHOOK_URL="$api/v1/webhooks/provider"
 # ETH_PRICE_MAX_AGE_SEC: the copy's price feed stops at the forked block, so a stack left running keeps its last price.
 # PROVIDER_RATE_PER_MIN: every purchase comes from this one machine, and one client gets a quarter of the public budget
 # (at the default 24 a minute the third purchase in a minute is refused). fork-run/run.ts raises it for the same reason.
+# IZIPAY_DAILY_SHARE_*: likewise, one network may take only 5 of the Provider's 50 cards a day.
 
 up() { # name url
   for _ in $(seq 1 120); do

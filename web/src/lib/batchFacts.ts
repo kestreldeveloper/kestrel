@@ -4,14 +4,17 @@ export const LIMITS = {
   walletCards: 10,
   walletUsd: 2000,
   emailCards: 3,
-  networkCards: 20,
-  orgCards: 50,
+  // the Provider issues 50 cards a day to Kestrel as a whole; these are the shares of it (izipay-daily.ts)
+  dayCards: 50,
+  newBuyerCards: 5,
+  paidOrgCards: 25,
 };
 
 export const DAILY_LIMITS =
   `Daily limits also apply: ${LIMITS.walletCards} cards and $${LIMITS.walletUsd.toLocaleString("en-US")} per paying wallet, ` +
-  `${LIMITS.emailCards} cards per recipient email, ${LIMITS.networkCards} cards per network and ` +
-  `${LIMITS.orgCards} cards per organization. The Provider’s own daily limit can be lower. ` +
+  `${LIMITS.emailCards} cards per recipient email, ${LIMITS.newBuyerCards} cards per network for a first order and ` +
+  `${LIMITS.paidOrgCards} for an organization that has paid before. ` +
+  `The Provider issues at most ${LIMITS.dayCards} cards a day to all buyers together. ` +
   "A batch over any of them is refused as a whole, before payment.";
 
 /** Said before a batch is paid: what that payment buys, and what it does not. */

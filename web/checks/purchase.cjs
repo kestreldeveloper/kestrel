@@ -8,6 +8,7 @@
 //
 // The wallet is an EIP-1193 provider in the page whose requests are signed here with a fresh key funded on the copy.
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const viem = require("viem");
@@ -414,6 +415,20 @@ async function purchase(browser, name, width, { asset, batches }) {
     await checkFees(page.locator(".page"), first, "issued order");
     await clean(page, errors, "issued order");
     await shot(page, `${name}-2-issued`);
+
+    // the buyer comes back days later: the quote is gone, and the stored order still loads the card
+    if (batches && asset === "USDG") {
+      const gone = execFileSync("redis-cli", [
+        ...["-u", need("REDIS_URL"), "DEL", `checkout:order:${first.orderId}`],
+      ]);
+      assert.equal(String(gone).trim(), "1", "the quote was not there to remove");
+      await page.reload();
+      await waitStatus(page, "issued", "card order without its quote");
+      const stored = await json(`${API}/v1/checkout/${first.orderId}`);
+      assert.deepEqual([stored.quoteExpired, stored.calls], [true, []]);
+      await clean(page, errors, "order without its quote");
+      await shot(page, `${name}-2b-later`);
+    }
 
     // 3. the second payment
     const panel = page.locator(".topup-leg");
