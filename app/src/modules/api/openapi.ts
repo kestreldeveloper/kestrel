@@ -122,6 +122,25 @@ const Order = {
   },
 } as const;
 
+const Product = {
+  type: 'object',
+  properties: {
+    id: str,
+    network: { enum: ['visa', 'mastercard'] },
+    region: str,
+    minUsdMicros: micros,
+    maxUsdMicros: micros,
+    feeBps: { type: 'integer' },
+    feeFlatMicros: micros,
+    applePay: { type: 'boolean' },
+    expiryMonths: { type: 'integer' },
+    rules: {
+      type: 'string',
+      description: "The Provider's rules and bank fees for this card. Show them to the buyer before payment.",
+    },
+  },
+} as const;
+
 const Topup = {
   type: 'object',
   properties: {
@@ -461,7 +480,11 @@ function batchPaths() {
         summary: 'Upload a bulk batch (CSV or JSON rows, at most 200 rows and 256 KB); every row is checked',
         description:
           `${csvColumns}. Strict RFC 4180 CSV. A buyer or owner, or an API key with batches:write. ` +
-          'Re-uploading the same rows while the batch is building refreshes its report. Accepts Idempotency-Key.',
+          'Re-uploading the same rows while the batch is building refreshes its report. Accepts Idempotency-Key. ' +
+          `Daily limits apply when it is paid: ${config.VELOCITY_CARDS_PER_DAY} cards and ` +
+          `${config.VELOCITY_USD_PER_DAY / 1_000_000n} USD per paying wallet, ${config.VELOCITY_CARDS_PER_EMAIL_DAY} ` +
+          `cards per recipient email, ${config.VELOCITY_CARDS_PER_IP_DAY} per network and ` +
+          `${config.VELOCITY_CARDS_PER_ORG_DAY} per organization. The Provider's own daily limit can be lower.`,
         parameters: [orgId],
         requestBody: {
           required: true,
@@ -701,7 +724,7 @@ export function webhookEvents() {
     'card.activated': webhookEvent(
       'card.activated',
       cardEventData('activated'),
-      'The recipient activated the card.',
+      'The Provider reported that the card is active. The current Provider does not report activation, so this event is not sent.',
     ),
     'card.failed': webhookEvent(
       'card.failed',
@@ -923,8 +946,16 @@ export function openApiDocument() {
       '/health': { get: { summary: 'Service health', responses: { '200': { description: 'OK' } } } },
       '/v1/catalog': {
         get: {
-          summary: 'Card products, the Kestrel fee and the ways to pay',
-          responses: { '200': { description: 'Catalog', content: json({ type: 'object' }) } },
+          summary: 'Card products with their rules and bank fees, the Kestrel fee and the ways to pay',
+          responses: {
+            '200': {
+              description: 'Catalog',
+              content: json({
+                type: 'object',
+                properties: { products: { type: 'array', items: Product } },
+              }),
+            },
+          },
         },
       },
       '/v1/checkout/quote': {
@@ -1084,7 +1115,7 @@ export function openApiDocument() {
       '/v1/topup/quote': {
         post: {
           summary:
-            'Move USDC or USDT from Base, Arbitrum, Ethereum or BNB Chain into USDG on Robinhood Chain',
+            'Move USDC from Base, Arbitrum or Ethereum, or USDT from BNB Chain, into USDG on Robinhood Chain',
           requestBody: {
             required: true,
             content: json({

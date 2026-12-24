@@ -63,6 +63,20 @@ function NetworkMark({ network }: { network: string }) {
   );
 }
 
+/** The Provider's own words, or a plain warning when the catalogue did not send them. */
+export function CardRules({ product }: { product?: Product }) {
+  return product?.rules ? (
+    <p className="small">
+      <strong>Provider rules and bank fees:</strong> {product.rules}
+    </p>
+  ) : (
+    <p className="small warn-text">
+      The Provider&apos;s rules and bank fees for this card could not be shown. Ask support before
+      you pay.
+    </p>
+  );
+}
+
 export function CardTerms({ product }: { product: Product }) {
   return (
     <>
@@ -86,6 +100,7 @@ export function CardTerms({ product }: { product: Product }) {
           <dd>{product.applePay ? "Yes" : "No"}</dd>
         </div>
       </dl>
+      <CardRules product={product} />
       <p className="small muted">
         Card terms (limits, regions, prohibited uses such as ATM or cash) are the Provider&apos;s.
         The first digits can differ when the Provider has run out of a range.

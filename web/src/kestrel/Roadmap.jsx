@@ -38,7 +38,7 @@ const milestones = [
     name: "Checkout",
     icon: Route,
     title: "More ways to fund a card",
-    text: "Pay with ETH on Robinhood Chain or bridge USDC or USDT from Base, Arbitrum, Ethereum or BNB Chain through Relay.",
+    text: "Pay with ETH on Robinhood Chain or bridge USDC from Base, Arbitrum or Ethereum, or USDT from BNB Chain, through Relay.",
     details: ["Bridge fees shown before signing", "Payments settled on Robinhood Chain"],
     link: "/docs#providers",
     action: "Review provider requirements",

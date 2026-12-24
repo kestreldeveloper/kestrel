@@ -1,5 +1,7 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
-import { estimate, orderSteps } from "../kestrel/live/BuyParts";
+import { CardTerms, estimate, orderSteps } from "../kestrel/live/BuyParts";
 import type { Product } from "./api";
 
 const visa: Product = {
@@ -38,4 +40,13 @@ test("an order's steps follow its status, and an order off the usual path has no
   expect(order("fulfilled")?.done).toBe(4);
   expect(order("bridged", { leg: "topup" })).toMatchObject({ done: 2, steps: { length: 3 } });
   for (const s of ["refunded", "expired", "review", "something_new"]) expect(order(s)).toBeNull();
+});
+
+test("the card terms show the Provider's rules as they are, and say so when there are none", () => {
+  const html = (product: Product) => renderToStaticMarkup(createElement(CardTerms, { product }));
+  const rules = "Online use only. Bank fees come from the card balance (cross-border 1 to 2%).";
+  expect(html({ ...visa, rules })).toContain(rules);
+  expect(html({ ...visa, rules })).not.toContain("before you pay");
+  // the answer of an older API
+  expect(html(visa)).toMatch(/could not be shown\. Ask support before\s+you pay/);
 });

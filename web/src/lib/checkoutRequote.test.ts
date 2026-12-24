@@ -69,6 +69,7 @@ vi.mock("./api", () => ({
   },
 }));
 const { Checkout } = await import("../kestrel/live/Checkout");
+const { CardTerms } = await import("../kestrel/live/BuyParts");
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -129,4 +130,11 @@ test("an automatic quote that fails leaves the form, ready to ask again", async 
   expect(s.quotes).toBe(2);
   expect(p.button("Pay and sign")).toBeUndefined();
   expect(p.button("Get a quote")?.props.disabled).toBe(false);
+});
+
+test("the card's terms come before the pay button", async () => {
+  const p = await reviewing();
+  const at = p.all().findIndex((e) => e.type === CardTerms);
+  expect(at).toBeGreaterThan(-1);
+  expect(at).toBeLessThan(p.all().indexOf(p.button("Pay and sign")!));
 });

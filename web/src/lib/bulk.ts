@@ -250,7 +250,7 @@ export const STATUS_TEXT: Record<BatchStatus, string> = {
   awaiting_approval: 'Waiting for approvers',
   awaiting_payment: 'Waiting for the payment',
   paid: 'Paid, cards being bought',
-  delivering: 'Cards on their way',
+  delivering: 'Cards in progress',
   completed: 'Every card delivered',
   partial: 'Finished, some cards failed',
   failed: 'Finished, no card delivered',
@@ -266,6 +266,13 @@ export const ROW_TEXT: Record<string, string> = {
   review: 'Being checked by support',
   failed: 'Failed',
 };
+
+/** The card exists with a zero balance: its own second payment has not loaded it. */
+export const notLoaded = (r: RowView) => r.status === 'delivering' && r.orderStatus === 'issued';
+
+/** What a row's status cell says; a card without its balance reads as in the workspace's order list. */
+export const rowText = (r: RowView): string =>
+  notLoaded(r) ? 'Issued, not loaded' : (ROW_TEXT[r.status] ?? r.status);
 
 export const SAMPLE_CSV =
   'product,amount,recipient_email,memo,cost_center,region\r\n' +

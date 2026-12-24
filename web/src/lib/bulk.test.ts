@@ -1,10 +1,11 @@
 import { encodeFunctionData, erc20Abi, type Hex, pad, parseAbi } from 'viem';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('wagmi/actions', () => ({}));
 vi.mock('./wagmi', () => ({ wagmiConfig: {} }));
 
-const { bulkLineLabels, verifyBulk } = await import('./bulk');
+const { bulkLineLabels, rowText, verifyBulk } = await import('./bulk');
 type BatchPayment = import('./bulk').BatchPayment;
 
 const buyer = '0x1111111111111111111111111111111111111111';
@@ -77,4 +78,12 @@ describe('bulk payment check', () => {
       'fee differs from the summed fee',
     );
   });
+});
+
+it('a card issued without its balance reads as in the order list, not as on its way', () => {
+  const row = (status: string, orderStatus: string) => rowText({ status, orderStatus } as never);
+  const list = readFileSync(new URL('../kestrel/live/Workspace.jsx', import.meta.url), 'utf8');
+  expect(row('delivering', 'issued')).toBe(/ issued: \["([^"]+)"/.exec(list)?.[1]);
+  expect(row('delivering', 'paid')).toBe('On its way');
+  expect(row('delivered', 'fulfilled')).toBe('Delivered');
 });

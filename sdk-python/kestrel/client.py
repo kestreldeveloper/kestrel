@@ -28,7 +28,12 @@ from .decode import (
 PayWith = Literal["USDG", "ETH"]
 
 
-class Product(TypedDict):
+class _ProductRules(TypedDict, total=False):
+    #: The Provider's rules and bank fees, to show before payment. Absent in answers of older API versions.
+    rules: str
+
+
+class Product(_ProductRules):
     id: str
     network: str
     region: str

@@ -204,6 +204,7 @@ export function checkoutRoutes(app: Hono<Env>): void {
         feeFlatMicros: p.feeFlatMicros.toString(),
         applePay: p.applePay,
         expiryMonths: p.expiryMonths,
+        rules: p.rules,
       })),
       kestrelFeeBps: config.KESTREL_FEE_BPS,
       payWith: ['USDG', 'ETH'],

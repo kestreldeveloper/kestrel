@@ -12,6 +12,8 @@ export type Product = {
   feeFlatMicros: string;
   applePay: boolean;
   expiryMonths: number;
+  /** The Provider's rules and bank fees, shown as they are. An older API does not send them. */
+  rules?: string;
 };
 
 export type TopupSource = {

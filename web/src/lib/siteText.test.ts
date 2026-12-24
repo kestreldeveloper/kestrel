@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DAILY_LIMITS, LOAD_WHERE, TWO_PAYMENTS } from "./batchFacts";
 
 // What the public pages say about the live product. The sample workspace is described only by a build that has it.
 type Page = ComponentType<Record<string, unknown>>;
@@ -74,6 +75,54 @@ describe("the live site", () => {
       for (const re of [...FALSE, /Try a sample|Open sandbox/]) expect(t, f).not.toMatch(re);
     }
     expect(text(read("template/pricing.html"))).toContain("Order lookup");
+  });
+
+  it("says which coin comes from which chain, and promises neither activation nor Apple Pay", async () => {
+    const roadmap = read("Roadmap.jsx");
+    const all = await Promise.all(PAGES.map(async (p) => text(await page(p))));
+    for (const t of [
+      ...all,
+      roadmap,
+      ...["pricing.html", "home.html"].map((f) => text(read(`template/${f}`))),
+    ]) {
+      expect(t).not.toMatch(/USDC or USDT|(from|Bridge from) Base, Arbitrum, Ethereum or BNB/);
+      const sentences = t.split(".");
+      for (const [i, one] of sentences.entries())
+        if (/\bactivat(ed|ion)/i.test(one))
+          expect(sentences.slice(i, i + 3).join(".")).toMatch(/does not report activation/);
+    }
+    expect(all[0]).toMatch(/USDC from Base, Arbitrum or Ethereum, or USDT from BNB Chain/);
+    const row = /Apple Pay \/ Google Pay(.*?)Provider fees/.exec(
+      text(read("template/pricing.html")),
+    );
+    expect(row?.[1].trim()).toMatch(/^(Not available ?)+$/);
+  });
+
+  it("the catalogue answers with what the docs say it does", async () => {
+    const said = "Browse products with their region, amounts, fees, expiry and provider rules";
+    expect(text(await page("/docs"))).toContain(said);
+    // the app's openapi.test.ts holds the answer itself to these fields
+  });
+
+  it("the bulk guide and the docs state the daily limits and the second payment of each card", async () => {
+    for (const p of ["/docs", "/blog/bulk-payouts"]) {
+      const t = text(await page(p));
+      expect(t).toContain("at most 200 cards");
+      for (const fact of [DAILY_LIMITS, TWO_PAYMENTS, LOAD_WHERE]) expect(t, p).toContain(fact);
+    }
+  });
+
+  it("says how the cards of a batch are loaded, and never that one payment is enough", async () => {
+    const dev = text(await page("/developers"));
+    expect(dev).toMatch(
+      /rows of GET \/v1\/orgs\/\{orgId\}\/batches\/\{batchId\}.*orderStatus issued/,
+    );
+    expect(await page("/developers")).toContain('id="create-order"');
+    expect(text(await page("/docs"))).toContain("for a card bought in a batch, through the API");
+    const story = text(await page("/case-study"));
+    expect(story).not.toMatch(/Fund once|Chosen asset/);
+    expect(story).toContain("One USDG payment to issue, then one per card");
+    expect(story).toContain("then load each card with its own payment");
   });
 
   it("names only API paths that the API serves", () => {

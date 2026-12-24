@@ -339,7 +339,7 @@ export function CaseStudy() {
             {[
               ["01", "Prepare recipients", "CSV checked before funding"],
               ["02", "Approve the batch", "$3,000 face value · fees quoted separately"],
-              ["03", "Fund once", "Chosen asset and network in the quote"],
+              ["03", "Pay, then load", "One USDG payment to issue, then one per card"],
               ["04", "Reconcile deliveries", "Per-recipient status and ledger export"],
             ].map(([num, t, p]) => (
               <div className="case-step" key={num}>

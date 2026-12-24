@@ -25,6 +25,7 @@ import {
 import { money, toCSV } from "./workspace.js";
 import { LEGAL_CONTACT, LEGAL_UPDATED, privacy as privacyPolicy, terms } from "./legal";
 import { config } from "../config";
+import { DAILY_LIMITS, LIMITS, LOAD_WHERE, TWO_PAYMENTS } from "../lib/batchFacts";
 import { Docs } from "./Docs.jsx";
 import { Developers } from "./Developers.jsx";
 // The workspace the guides link to is the live one; a build with the sample workspace (VITE_DEMO=1) says so instead.
@@ -70,7 +71,7 @@ const guides = {
       ],
       [
         "03 · Review funding",
-        "Checkout accepts USDG or ETH on Robinhood Chain. Relay swaps ETH into USDG, or bridges USDC or USDT from Base, Arbitrum, Ethereum or BNB Chain into USDG. The quote locks the price for 15 minutes. Review the card value, provider fee, Relay fee, Kestrel fee, total and maximum charge.",
+        "Checkout accepts USDG or ETH on Robinhood Chain. Relay swaps ETH into USDG, or bridges USDC from Base, Arbitrum or Ethereum, or USDT from BNB Chain, into USDG. The quote locks the price for 15 minutes. Review the card value, provider fee, Relay fee, Kestrel fee, total and maximum charge.",
       ],
       [
         "04 · Follow fulfilment",
@@ -95,12 +96,13 @@ const guides = {
       ],
       [
         "Validate before reviewing",
-        "Kestrel checks each row for the product, amount, email, region and your policy, and flags a repeat of the same card for the same recipient. A file holds at most 200 cards.",
+        `Kestrel checks each row for the product, amount, email, region and your policy, and flags a repeat of the same card for the same recipient. A file holds at most ${LIMITS.batchRows} cards. ${DAILY_LIMITS}`,
       ],
       [
         "Approve the batch as a whole",
         "Review the face value and fees. A batch can require approval even when every card falls below the threshold. Drawing from a card pool is planned for phase 2 and depends on provider support.",
       ],
+      ["Pay twice: issue, then load", `${TWO_PAYMENTS} ${LOAD_WHERE}`],
       [
         "Recover one row at a time",
         "Each recipient has a separate status. If the provider fails to deliver after payment, the row goes to review. Refunds for unfulfilled rows return to the paying wallet in USDG on Robinhood Chain. Keep the batch report alongside the ledger to reconcile each outcome.",
@@ -286,6 +288,7 @@ function CaseDetail() {
             <li>Prepare the recipient CSV and validate names, emails, and values.</li>
             <li>Review the $3,000 face value and the separate provider, Relay and Kestrel fees.</li>
             <li>Route the whole batch through the organization’s approval policy.</li>
+            <li>Pay for the batch to issue the cards, then load each card with its own payment.</li>
             <li>Track each delivery, review failed rows and export the ledger.</li>
           </ol>
         </section>

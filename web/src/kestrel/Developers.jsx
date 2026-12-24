@@ -196,6 +196,10 @@ export function Developers() {
                   "Two payments",
                   "If the answer has topupRequired, this payment issues the card. Once GET /v1/checkout/{orderId} shows progress.topup.due, build the second payment with POST /v1/checkout/{orderId}/topup and sign it too.",
                 ],
+                [
+                  "Two payments in a batch",
+                  "GET /v1/checkout/{orderId} does not answer for the orders of a batch. Read the rows of GET /v1/orgs/{orgId}/batches/{batchId} instead: once a row has orderStatus issued, send its orderId to POST /v1/checkout/{orderId}/topup with the wallet that paid the batch as buyer, then sign that payment.",
+                ],
               ]}
             />
           </Topic>
@@ -276,7 +280,10 @@ export function Developers() {
                 ["order.paid", "data: orderId, status"],
                 ["order.review", "data: orderId, status, supportId when there is one"],
                 ["card.delivered", "data: orderId, status, cardId, last4 and supportId when known"],
-                ["card.activated", "Same fields as card.delivered."],
+                [
+                  "card.activated",
+                  "Same fields as card.delivered. The current Provider does not report activation, so it is not sent.",
+                ],
                 ["card.failed", "Same fields as card.delivered."],
                 ["batch.completed", "data: batchId, status, rows, ok, failed"],
               ]}

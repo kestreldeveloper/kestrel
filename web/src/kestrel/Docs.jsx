@@ -23,6 +23,7 @@ import {
 import { Button, CopyButton } from "./components.jsx";
 import { sampleCSV } from "./workspace.js";
 import { config, isConfiguredAddress } from "../config";
+import { DAILY_LIMITS, LIMITS, LOAD_WHERE, TWO_PAYMENTS } from "../lib/batchFacts";
 
 // The guide describes the live product. The parts about the sample workspace (fictional data kept in the browser) are
 // shown only by a build that has it (VITE_DEMO=1).
@@ -230,7 +231,11 @@ const batchCSV = [
 
 // Paths the API serves (docs.test.ts checks them against its OpenAPI description).
 const routes = [
-  ["GET", "/v1/catalog", "Browse products, eligibility and provider rules"],
+  [
+    "GET",
+    "/v1/catalog",
+    "Browse products with their region, amounts, fees, expiry and provider rules",
+  ],
   ["POST", "/v1/orgs/{id}/checkout/quote", "Build a card order for your organization to sign"],
   ["GET", "/v1/checkout/{id}", "Follow an order by its ID"],
   ["GET", "/v1/ledger", "Retrieve organization ledger entries"],
@@ -375,7 +380,7 @@ export function Docs() {
                 ],
                 [
                   "Card use",
-                  "No ATM withdrawals or cash-out. The wallet that paid for a card can load it again from its order page, within the card’s range and daily limits. Some programs also exclude subscriptions or money transfers.",
+                  "No ATM withdrawals or cash-out. The wallet that paid for a card can load it again, from its order page or, for a card bought in a batch, through the API, within the card’s range and daily limits. Some programs also exclude subscriptions or money transfers.",
                 ],
                 [
                   "Identity",
@@ -410,8 +415,8 @@ export function Docs() {
                   " If the Chainlink ETH/USD price and the Relay quote differ by more than 0.5%, checkout requests a fresh price.",
                 ],
                 [
-                  "USDC or USDT",
-                  "Bridge from Base, Arbitrum, Ethereum or BNB Chain via Relay. The funds arrive as USDG on Robinhood Chain. Relay handles confirmation on the origin network.",
+                  "Other chains",
+                  "Bridge USDC from Base, Arbitrum or Ethereum, or USDT from BNB Chain, via Relay. The funds arrive as USDG on Robinhood Chain. Relay handles confirmation on the origin network.",
                 ],
               ]}
             />
@@ -489,8 +494,8 @@ export function Docs() {
             />
             <p>
               Provider card states are <code>pending</code>, <code>delivered</code>,{" "}
-              <code>activated</code>, <code>cancelled</code> and <code>failed</code>. Delivery time
-              depends on the provider.
+              <code>activated</code>, <code>cancelled</code> and <code>failed</code>. The current
+              Provider does not report activation. Delivery time depends on the provider.
             </p>
             <p>
               Kestrel stores a receipt for each order that lands: its transaction, amount and fee.{" "}
@@ -592,7 +597,7 @@ export function Docs() {
                   Upload a CSV with <code>product</code>, <code>amount</code> and{" "}
                   <code>recipient_email</code>. The columns <code>memo</code>,{" "}
                   <code>cost_center</code> and <code>region</code> are optional. A file holds at
-                  most 200 cards. Product ids come from the catalog.
+                  most {LIMITS.batchRows} cards. Product ids come from the catalog. {DAILY_LIMITS}
                 </p>
                 <Sample name="Batch CSV" text={batchCSV} />
                 <p>These three $250 cards total $750 before fees.</p>
@@ -607,6 +612,9 @@ export function Docs() {
               <li>
                 Review the total. If your policy asks for approval, approvers sign for the whole
                 batch. Then the buyer pays it from a wallet.
+              </li>
+              <li>
+                {TWO_PAYMENTS} {LOAD_WHERE}
               </li>
               <li>
                 Use the batch report and webhooks to reconcile results. A paid row that fails enters{" "}
@@ -676,7 +684,10 @@ export function Docs() {
                 ["order.paid", "The provider invoice has been paid."],
                 ["order.review", "The order requires investigation."],
                 ["card.delivered", "The provider has delivered the card."],
-                ["card.activated", "The provider reports activation."],
+                [
+                  "card.activated",
+                  "The current Provider does not report activation, so this event is not sent.",
+                ],
                 ["card.failed", "The provider reports a failed card."],
                 ["batch.completed", "The report is ready. Check every row for its outcome."],
               ]}

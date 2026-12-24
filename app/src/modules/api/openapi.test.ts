@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createApp } from '../../app';
+import { config } from '../../config';
 import { closeRedis } from '../../lib/redis';
-import { openApiDocument } from './openapi';
+import { getProvider } from '../provider';
+import { openApiDocument, webhookEvents } from './openapi';
 
 afterAll(closeRedis);
 
@@ -25,5 +27,28 @@ describe('OpenAPI document', () => {
         expect(`${method} ${path} ${r.status}`).not.toContain(' 405');
       }
     }
+  });
+  test('the catalog answers with the rules of every product, and each field it sends is described', async () => {
+    const res = await createApp().request('/v1/catalog');
+    const { products } = (await res.json()) as { products: { id: string; rules?: string }[] };
+    const rules = (await getProvider().catalog()).map((p) => [p.id, p.rules]);
+    expect(rules.every(([, text]) => text)).toBe(true);
+    expect(products.map((p) => [p.id, p.rules as string])).toEqual(rules as string[][]);
+    const schema = openApiDocument().paths['/v1/catalog'].get.responses['200'].content['application/json']
+      .schema as unknown as { properties: { products: { items: { properties: object } } } };
+    expect(Object.keys(schema.properties.products.items.properties)).toEqual(Object.keys(products[0] ?? {}));
+  });
+  test('the batch upload names the daily limits, and the activation event promises nothing', () => {
+    const text = JSON.stringify(openApiDocument().paths['/v1/orgs/{id}/batches'].post);
+    expect(text).toContain(`${config.VELOCITY_CARDS_PER_DAY} cards and 2000 USD per paying wallet`);
+    expect(text).toContain(`${config.VELOCITY_CARDS_PER_EMAIL_DAY} cards per recipient email`);
+    expect(text).toContain(`${config.VELOCITY_CARDS_PER_ORG_DAY} per organization`);
+    expect(JSON.stringify(webhookEvents()['card.activated'])).toContain('does not report activation');
+  });
+  test('says which coin is bridged from which chain', () => {
+    expect(openApiDocument().paths['/v1/topup/quote'].post.summary).toContain(
+      'USDC from Base, Arbitrum or Ethereum, or USDT from BNB Chain,',
+    );
+    expect(JSON.stringify(openApiDocument())).not.toContain('USDC or USDT');
   });
 });

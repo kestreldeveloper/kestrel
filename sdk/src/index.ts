@@ -61,6 +61,8 @@ export type Product = {
   feeFlatMicros: string;
   applePay: boolean;
   expiryMonths: number;
+  /** The Provider's rules and bank fees, to show before payment. Absent in answers of older API versions. */
+  rules?: string;
 };
 export type Catalog = {
   products: Product[];

@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from kestrel import DecodeRefused, Kestrel, KestrelApiError, Response, verify_order, verify_topup
+from kestrel import DecodeRefused, Kestrel, KestrelApiError, Product, Response, verify_order, verify_topup
 
 VECTORS = {v["name"]: v for v in json.loads((Path(__file__).parent / "vectors.json").read_text())}
 BUYER = "0x1111111111111111111111111111111111111111"
@@ -46,6 +46,10 @@ class ClientTests(unittest.TestCase):
         self.assertEqual((method, url, body), ("GET", "https://api.example.test/v1/catalog", None))
         self.assertEqual(headers["authorization"], "Bearer test-key")
         self.assertNotIn("content-type", headers)
+
+    def test_product_rules_are_optional(self) -> None:
+        self.assertIn("rules", Product.__optional_keys__)
+        self.assertIn("expiryMonths", Product.__required_keys__)
 
     def test_quote_body_and_idempotency_key(self) -> None:
         t = Recorder(body={"orderId": "ord_1"})

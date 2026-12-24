@@ -10,6 +10,7 @@ import {
   KestrelApiError,
   type Order,
   PERMIT_TYPES,
+  type Product,
   ROBINHOOD,
   verifyContractOrder,
   verifyOrder,
@@ -178,4 +179,20 @@ describe('sdk: KestrelCheckout path', () => {
     expect(() => verifyContractOrder(more, BUYER, SAFE, CHECKOUT)).toThrow('deposit plus fee');
     expect(() => verifyContractOrder(order(), BUYER, SAFE, CHECKOUT)).toThrow('no contract payment');
   });
+});
+
+test('the rules of a product are typed, and an answer without them still fits', () => {
+  const old: Product = {
+    id: 'p',
+    network: 'visa',
+    region: 'GLOBAL',
+    minUsdMicros: '5000000',
+    maxUsdMicros: '1000000000',
+    feeBps: 250,
+    feeFlatMicros: '10100000',
+    applePay: false,
+    expiryMonths: 24,
+  };
+  const now: Product = { ...old, rules: 'Online use only.' };
+  expect([old.rules, now.rules]).toEqual([undefined, 'Online use only.']);
 });

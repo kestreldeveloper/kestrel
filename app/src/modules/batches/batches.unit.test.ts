@@ -277,6 +277,8 @@ describe('roll-up', () => {
   test('row states and the batch status', () => {
     expect(rowState(null, null, false)).toBe('invalid');
     expect(rowState({ status: 'built', supportId: null }, null, true)).toBe('awaiting_payment');
+    // issued, not loaded: the site tells it from a card on its way by the row's orderStatus
+    expect(rowState({ status: 'issued', supportId: null }, { status: 'delivered' }, true)).toBe('delivering');
     expect(rowState({ status: 'fulfilled', supportId: null }, { status: 'pending' }, true)).toBe(
       'delivering',
     );

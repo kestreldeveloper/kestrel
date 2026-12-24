@@ -1,3 +1,5 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { BatchPayment } from "./bulk";
 import { mount } from "./testHooks";
@@ -15,6 +17,11 @@ const s = vi.hoisted(() => ({
   gone: false,
   /** The batch closed with no payment matched to it. */
   closed: false,
+  /** The Provider issued the card, and nothing has loaded it. */
+  issued: false,
+  /** A row that failed the check, with a product id that does not exist. */
+  mistyped: false,
+  catalog: {} as object,
   /** Runs while the paying page waits for the batch to be on chain. */
   wait: (async () => undefined) as () => Promise<void>,
   /** What the wallet says when a page asks what became of the payment. */
@@ -53,12 +60,19 @@ vi.mock("./decode", async (real) => ({
   decodeBulkBatch: () => ({ lines: [], totalOut: 5n }),
 }));
 
+vi.mock("../kestrel/live/ProductList", () => ({
+  useCatalog: () => s.catalog,
+}));
+
 const store = new Map<string, string>();
 const listeners = new Set<(e: unknown) => void>();
 const bulk = await import("./bulk");
 const { ApiError } = await import("./api");
 const { dropStep, readEntry, removeEntry, settleEntry } = await import("./payJournal");
 const { Bulk } = await import("../kestrel/live/Bulk");
+const { CardRules } = await import("../kestrel/live/BuyParts");
+const { Loading } = await import("../kestrel/live/ui");
+const { DAILY_LIMITS, TWO_PAYMENTS } = await import("./batchFacts");
 
 const payment = () =>
   ({
@@ -75,6 +89,7 @@ Object.assign(bulk.bulkApi, {
     batches: [view("bat_A", "awaiting_payment"), view("bat_B", "awaiting_payment")],
   }),
   submitted: async () => ({}),
+  upload: async () => ({ batch: view("bat_A", "building"), report: [] }),
   get: async (_: unknown, id: string) => {
     if (s.offline) throw new Error("offline");
     if (s.gone) throw new ApiError("No such batch.", 404);
@@ -86,9 +101,22 @@ Object.assign(bulk.bulkApi, {
         rows: [{ row: 1, orderStatus: "expired" }],
         payment: null,
       };
+    if (s.issued)
+      return {
+        batch: view(id, "delivering"),
+        rows: [{ row: 1, status: "delivering", orderStatus: "issued" }],
+        payment: null,
+      };
     return {
       batch: view(id, landed ? "paid" : "awaiting_payment"),
-      rows: [{ row: 1, orderStatus: landed ? "landed" : id === "bat_A" ? "built" : null }],
+      rows: [
+        {
+          row: 1,
+          productId: "visa_online",
+          orderStatus: landed ? "landed" : id === "bat_A" ? "built" : null,
+        },
+        ...(s.mistyped ? [{ row: 2, productId: "viza", status: "invalid" }] : []),
+      ],
       payment: id === "bat_A" ? payment() : null,
     };
   },
@@ -104,6 +132,12 @@ beforeEach(() => {
     offline: false,
     gone: false,
     closed: false,
+    issued: false,
+    mistyped: false,
+    catalog: {
+      state: "ready",
+      data: { products: [{ id: "visa_online", rules: "Online use only." }] },
+    },
     wait: async () => undefined,
     wallet: "pending",
     hold: {},
@@ -159,6 +193,80 @@ const otherTab = () =>
 const heard = () => {
   for (const f of listeners) f({ key: KEY, newValue: store.get(KEY) ?? null });
 };
+
+test("before the pay button: the limits, the second payment and the rules of each card type", async () => {
+  const p = await page();
+  const text = p.text();
+  const pay = text.indexOf("Sign and pay");
+  expect(pay).toBeGreaterThan(-1);
+  for (const t of [
+    DAILY_LIMITS,
+    TWO_PAYMENTS,
+    "The order page cannot load a card from a batch yet",
+  ]) {
+    expect(text).toContain(t);
+    expect(text.indexOf(t)).toBeLessThan(pay);
+  }
+  const rules = p.all().filter((e) => e.type === CardRules);
+  expect(rules.map((e) => e.props.product)).toEqual([
+    { id: "visa_online", rules: "Online use only." },
+  ]);
+  expect(p.all().indexOf(rules[0])).toBeLessThan(p.all().indexOf(p.button("Sign and pay")!));
+});
+
+test("a paid batch whose card has no balance yet says so, in its row and above it", async () => {
+  s.issued = true;
+  const p = await page();
+  const table = p.all().find((e) => Array.isArray(e.props.rows));
+  const html = renderToStaticMarkup(createElement(table?.type as never, table?.props));
+  expect(html).toContain("Issued, not loaded");
+  expect(html).not.toContain("On its way");
+  expect(p.text()).toContain(TWO_PAYMENTS);
+  const facts = p.all().filter((e) => e.type === "dd");
+  expect(facts[1]?.props.children).toBe("Cards issued, not all loaded");
+  expect(Object.values(bulk.STATUS_TEXT).join()).not.toContain("on their way");
+});
+
+const rulesOf = (p: Awaited<ReturnType<typeof page>>) =>
+  p
+    .all()
+    .filter((e) => e.type === CardRules)
+    .map((e) => e.props.product);
+
+test("the rows of a checked file could not be read: the buyer is told to ask before paying", async () => {
+  const p = await page(null);
+  s.offline = true;
+  await p.act(
+    p.all().find((e) => e.type === "form"),
+    "onSubmit",
+    { preventDefault: () => undefined },
+  );
+  await p.wait();
+  expect(p.button("Request approval")).toBeDefined();
+  expect(rulesOf(p)).toEqual([undefined]);
+});
+
+test("a row that failed the check adds no card type to the rules", async () => {
+  s.mistyped = true;
+  expect(rulesOf(await page())).toMatchObject([{ id: "visa_online" }]);
+});
+
+test("the catalogue is loading: no false warning, and no payment before the rules", async () => {
+  s.catalog = { state: "loading" };
+  const p = await page();
+  expect(rulesOf(p)).toEqual([]);
+  expect(p.all().some((e) => e.type === Loading)).toBe(true);
+  expect(p.button("Sign and pay")?.props.disabled).toBe(true);
+});
+
+test("the catalogue failed: the warning stays, and it can be asked again", async () => {
+  const reload = vi.fn();
+  const error = new Error("no catalogue");
+  s.catalog = { state: "error", error, reload };
+  const p = await page();
+  expect(rulesOf(p)).toEqual([undefined]);
+  expect(p.all().find((e) => e.props.error === error)?.props.retry).toBe(reload);
+});
 
 test("two tabs: the other tab paid and saw it land first", async () => {
   const p = await page();

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAccount } from "wagmi";
-import { ErrorBox, Notice } from "./ui";
+import { CardRules } from "./BuyParts";
+import { useCatalog } from "./ProductList";
+import { ErrorBox, Loading, Notice } from "./ui";
 import { UnfinishedBox } from "./Unfinished";
 import { WalletButton } from "./WalletButton";
 import { CHAIN_ID, config } from "../../config";
 import { ApiError } from "../../lib/api";
+import { DAILY_LIMITS, LIMITS, LOAD_WHERE, TWO_PAYMENTS } from "../../lib/batchFacts";
 import {
   BATCH_TAKEN,
   batchSeen,
@@ -13,10 +16,11 @@ import {
   bulkApi,
   bulkHashes,
   bulkLineLabels,
+  notLoaded,
   type Org,
-  ROW_TEXT,
   type RowReport,
   type RowView,
+  rowText,
   SAMPLE_CSV,
   STATUS_TEXT,
   sendBulk,
@@ -25,6 +29,7 @@ import {
 } from "../../lib/bulk";
 import type { OrderSeen } from "../../lib/orderSeen";
 import type { DecodedBatch } from "../../lib/decode";
+import { cardName } from "../../lib/cardInfo";
 import { usdg } from "../../lib/money";
 import { NO_FEE_SAFE, walletError } from "../../lib/pay";
 import { allConfirmed, settleEntry } from "../../lib/payJournal";
@@ -94,7 +99,7 @@ function RowsTable({ rows }: { rows: RowView[] }) {
                   r.status === "failed" || r.status === "invalid" ? "warn-text" : undefined
                 }
               >
-                {r.status === "invalid" && r.reason ? r.reason : (ROW_TEXT[r.status] ?? r.status)}
+                {r.status === "invalid" && r.reason ? r.reason : rowText(r)}
               </td>
               <td className="mono">{r.last4 ?? "-"}</td>
               <td className="mono">{r.supportId ?? "-"}</td>
@@ -156,6 +161,8 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
   const [note, setNote] = useState<string | null>(null);
   const [step, setStep] = useState<string | null>(null);
   const { address, chainId, isConnected } = useAccount();
+  const catalog = useCatalog();
+  const products = catalog.state === "ready" ? catalog.data.products : [];
 
   const allowed = useMemo(
     () =>
@@ -280,6 +287,10 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
 
   const canPay =
     batch && (batch.status === "awaiting_payment" || batch.status === "awaiting_approval");
+  const beforePay = !!batch && !FINAL.has(batch.status) && seen !== "seen";
+  const cardTypes = [
+    ...new Set(rows.flatMap((r) => (r.status !== "invalid" && r.productId) || [])),
+  ];
   const wrongChain = isConnected && chainId !== CHAIN_ID;
 
   const pay = (batchId: string, p: BatchPayment, from: `0x${string}`) =>
@@ -319,7 +330,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
       <div className="page-head">
         <p className="muted">
           Columns: product, amount (USD), recipient_email, and optionally memo, cost_center and
-          region. At most 200 rows and 256 KB per file.
+          region. At most {LIMITS.batchRows} rows and 256 KB per file. {DAILY_LIMITS}
         </p>
       </div>
 
@@ -435,7 +446,11 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                 </div>
                 <div>
                   <dt>Status</dt>
-                  <dd>{STATUS_TEXT[batch.status]}</dd>
+                  <dd>
+                    {rows.some(notLoaded)
+                      ? "Cards issued, not all loaded"
+                      : STATUS_TEXT[batch.status]}
+                  </dd>
                 </div>
                 <div>
                   <dt>Cards</dt>
@@ -448,6 +463,28 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                   <dd>{batch.totalUsd} USD</dd>
                 </div>
               </dl>
+
+              {(beforePay || rows.some(notLoaded)) && (
+                <Notice tone="warn">
+                  {TWO_PAYMENTS} {LOAD_WHERE} See <a href="/developers#create-order">Developers</a>.
+                </Notice>
+              )}
+              {beforePay && catalog.state === "loading" && (
+                <Loading label="Loading the Provider's rules" />
+              )}
+              {beforePay && catalog.state === "error" && (
+                <ErrorBox error={catalog.error} retry={catalog.reload} />
+              )}
+              {/* the rows of the batch could not be read, so its card types are not known */}
+              {beforePay && rows.length === 0 && busy !== "upload" && <CardRules />}
+              {beforePay &&
+                catalog.state !== "loading" &&
+                cardTypes.map((id) => (
+                  <div key={id}>
+                    <h3>{cardName(id)}</h3>
+                    <CardRules product={products.find((p) => p.id === id)} />
+                  </div>
+                ))}
 
               {batch.status === "building" && batch.failed === 0 && (
                 <button
@@ -506,7 +543,7 @@ export function Bulk({ org, canBuy }: { org: Org; canBuy: boolean }) {
                     <button
                       type="button"
                       className="k-button live-block"
-                      disabled={busy !== null || wrongChain}
+                      disabled={busy !== null || wrongChain || catalog.state === "loading"}
                       onClick={() => void pay(batch.batchId, payment, address)}
                     >
                       Sign and pay {usdg(decoded.totalOut)}
